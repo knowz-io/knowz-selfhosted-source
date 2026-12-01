@@ -25,11 +25,18 @@ public static class SelfHostedToolVisibility
     public static readonly IReadOnlySet<string> HiddenTools = new HashSet<string>(StringComparer.Ordinal)
     {
         "graph_query",
+        // Platform backfill jobs require the portable Postgres worker; the public edition has no route.
+        "git_hub_summaries",
+        "git_code_graph_scope",
         "list_todos", "get_todo_summary", "create_todo", "update_todo_status",
         "inspect_document_map", "get_document_window", "search_document_text",
         "amend_knowledge_async", "get_amend_request_status",
         // Agent Workspace is a hosted control-plane feature, absent from the public API.
         "get_agent", "list_agents", "send_agent_message", "wake_agent",
+        // Knowledge Compiler pages, vault map and findings are a hosted capability: Knowz.SelfHosted.API
+        // exposes no /pages, /map, /findings or /brief routes.
+        "list_pages", "get_page", "find_pages", "create_page", "compile_page",
+        "get_brief", "get_vault_map", "list_findings",
     };
 
     /// <summary>

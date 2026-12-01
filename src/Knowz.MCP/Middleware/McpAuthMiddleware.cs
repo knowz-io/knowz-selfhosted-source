@@ -245,6 +245,11 @@ public class McpAuthMiddleware
         var apiKey = ResolveOpaqueAccessToken(ExtractApiKeyFromRequest(context), sessionStore);
         var sessionId = context.Request.Headers["Mcp-Session-Id"].FirstOrDefault();
 
+        // MCP 2026-07-28 removed sessions: the client re-sends its credentials on every request, so a
+        // stateless request never mints, binds or refreshes an app session (that would write a 30-day
+        // key per request). An id the client still holds from a handshake is honoured read-only.
+        var statelessProtocol = Config.McpProtocolSetup.IsStatelessProtocolRequest(context);
+
         // Cookie fallback: some MCP clients (including Claude Code) don't send the
         // Mcp-Session-Id header on subsequent requests after the initial handshake.
         if (string.IsNullOrWhiteSpace(sessionId))
@@ -275,9 +280,18 @@ public class McpAuthMiddleware
             context.Items["ApiKey"] = apiKey;
             _logger.LogInformation("API key set in HttpContext.Items for path {Path}", context.Request.Path);
 
-            if (!string.IsNullOrWhiteSpace(sessionId))
+            if (!statelessProtocol && !string.IsNullOrWhiteSpace(sessionId))
             {
-                sessionStore.StoreApiKey(sessionId, apiKey);
+                // Never re-bind a session id that already belongs to a different key (someone else's
+                // session id presented with the caller's key): issue the caller a fresh id instead.
+                var boundSessionId = McpSessionBinding.BindOrRotate(sessionStore, sessionId, apiKey)!;
+                if (boundSessionId != sessionId)
+                {
+                    _logger.LogWarning(
+                        "Session {SessionId} is bound to a different API key; issued a fresh session {NewSessionId}",
+                        sessionId, boundSessionId);
+                    sessionId = boundSessionId;
+                }
 
                 // Sliding cookie extension: refresh the session cookie on every authenticated request
                 // so active clients never have their cookies expire mid-use
@@ -301,24 +315,20 @@ public class McpAuthMiddleware
             _logger.LogWarning("No API key found in request for path {Path}", context.Request.Path);
         }
 
-        if (!string.IsNullOrWhiteSpace(sessionId))
+        if (!statelessProtocol && !string.IsNullOrWhiteSpace(sessionId))
         {
             context.Items["McpSessionId"] = sessionId;
         }
 
-        // Deployment resilience: if the client sends a Mcp-Session-Id that the SDK
-        // doesn't recognize (container restarted), strip it so the SDK creates a new
-        // session instead of returning 404. Auth is preserved via Redis-backed session store.
-        if (context.Items["ApiKey"] is string && !string.IsNullOrWhiteSpace(sessionId))
+        // The SDK runs stateless (Config/McpTransportSetup.cs) and answers 400 "Mcp-Session-Id header is not
+        // supported in stateless mode" to any request that carries one. The app session id is already in
+        // Items (handshake clients) and auth is resolved, so the header must never reach the SDK — not only
+        // after a deploy: a second request on a session whose first request is still running on this copy
+        // used to keep the header and fail (spec MCP_Protocol_2026_07_28 R3). An unauthenticated request is
+        // answered 401 before the SDK and keeps the header so the 401 diagnostic can still name the session.
+        if (context.Items["ApiKey"] is string && context.Request.Path.StartsWithSegments("/mcp"))
         {
-            var tracker = context.RequestServices.GetService<IActiveSessionTracker>();
-            if (tracker != null && !tracker.IsKnown(sessionId))
-            {
-                context.Request.Headers.Remove("Mcp-Session-Id");
-                _logger.LogInformation(
-                    "Stripped stale Mcp-Session-Id {SessionId} after deployment — forcing transparent session re-creation",
-                    sessionId);
-            }
+            context.Request.Headers.Remove("Mcp-Session-Id");
         }
 
         // Vault scoping

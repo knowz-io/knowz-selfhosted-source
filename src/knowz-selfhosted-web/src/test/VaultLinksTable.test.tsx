@@ -280,7 +280,7 @@ describe('VaultLinksTable — run-result banner (S5, VERIFY-SH-2..4)', () => {
   it('Should_ShowAmberPartialBanner_WhenRunHitsItemCap', async () => {
     const user = userEvent.setup()
     mockRunSync.mockResolvedValue(
-      syncResult({ direction: 'PullOnly', pullAccepted: 100, partial: true }),
+      syncResult({ direction: 'PullOnly', pullAccepted: 100, partial: true, reachedItemLimit: true }),
     )
     renderTable()
     await user.click(screen.getByRole('button', { name: /^pull$/i }))
@@ -290,6 +290,16 @@ describe('VaultLinksTable — run-result banner (S5, VERIFY-SH-2..4)', () => {
     expect(banner.textContent).toContain('Run again')
     expect(banner.textContent).toContain('100 accepted')
     expect(banner.className).toMatch(/amber/)
+  })
+
+  it('names a missing file without claiming that the item cap was reached', async () => {
+    mockRunSync.mockResolvedValue(syncResult({ direction: 'PullOnly', partial: true, bytesTransferred: 321,
+      details: ['File 123 was missing.'] }))
+    renderTable()
+    await userEvent.setup().click(screen.getByRole('button', { name: /^pull$/i }))
+    await waitFor(() => expect(screen.getByTestId('sync-run-banner')).toHaveTextContent('File 123 was missing.'))
+    expect(screen.getByTestId('sync-run-banner')).not.toHaveTextContent('100-item')
+    expect(screen.getByTestId('sync-run-banner')).toHaveTextContent('321 bytes')
   })
 
   it('Should_PromoteSkipReasons_OutOfCollapsedDetails_WhenFullRunIsPartial', async () => {

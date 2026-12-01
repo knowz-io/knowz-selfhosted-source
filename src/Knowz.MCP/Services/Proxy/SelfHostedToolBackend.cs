@@ -314,6 +314,7 @@ public class SelfHostedToolBackend : IToolBackend
         try
         {
             var response = await client.SendAsync(request, cancellationToken);
+
             var responseBody = await response.Content.ReadAsStringAsync(cancellationToken);
 
             if (!response.IsSuccessStatusCode)

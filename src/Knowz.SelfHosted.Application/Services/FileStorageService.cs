@@ -370,7 +370,7 @@ public class FileStorageService
         var comment = await _db.Comments.AsNoTracking()
             .FirstOrDefaultAsync(c => c.Id == commentId, ct)
             .ConfigureAwait(false);
-        if (comment == null)
+        if (comment == null || !OrdinaryCommentVisibility.IsVisible(comment.PlatformData))
             throw new InvalidOperationException($"Comment {commentId} does not exist");
         if (await _db.ShSealedKnowledge.AnyAsync(s => s.KnowledgeId == comment.KnowledgeId, ct).ConfigureAwait(false))
             throw new SealedItemLockedException();
@@ -569,6 +569,7 @@ public class FileStorageService
     public async Task<bool> DetachFromCommentAsync(
         Guid fileRecordId, Guid commentId, CancellationToken ct = default)
     {
+        if (!await IsCommentVisibleAsync(commentId, ct)) return false;
         var attachment = await _db.FileAttachments
             .FirstOrDefaultAsync(fa => fa.FileRecordId == fileRecordId && fa.CommentId == commentId, ct)
             .ConfigureAwait(false);
@@ -613,6 +614,7 @@ public class FileStorageService
     public async Task<List<FileMetadataDto>> GetAttachmentsForCommentAsync(
         Guid commentId, CancellationToken ct = default)
     {
+        if (!await IsCommentVisibleAsync(commentId, ct)) return [];
         var fileRecords = await _db.FileAttachments
             .Where(fa => fa.CommentId == commentId)
             .Include(fa => fa.FileRecord)
@@ -622,6 +624,12 @@ public class FileStorageService
             .ConfigureAwait(false);
 
         return fileRecords.Select(MapToDto).ToList();
+    }
+
+    private async Task<bool> IsCommentVisibleAsync(Guid commentId, CancellationToken ct)
+    {
+        var data = await _db.Comments.AsNoTracking().Where(c => c.Id == commentId).Select(c => new { c.PlatformData }).SingleOrDefaultAsync(ct);
+        return data != null && OrdinaryCommentVisibility.IsVisible(data.PlatformData);
     }
 
     private async Task RequireOrdinaryFileAsync(FileRecord file, CancellationToken ct)

@@ -78,11 +78,12 @@ public static class AttachmentContextBuilder
                 && !db.ShSealedComments.IgnoreQueryFilters().Any(s => s.TenantId == c.TenantId && s.KnowledgeId == c.KnowledgeId
                     && (s.Id == c.Id || s.LineageScope == "" && s.OriginalCommentId == c.Id)))
             .OrderBy(c => c.CreatedAt)
-            .Select(c => new { c.Id, c.AuthorName, c.Body })
+            .Select(c => new { c.Id, c.AuthorName, c.Body, c.PlatformData })
             .ToListAsync(ct);
 
         foreach (var comment in comments)
         {
+            if (!OrdinaryCommentVisibility.IsVisible(comment.PlatformData)) continue;
             if (totalChars >= maxChars)
                 break;
 

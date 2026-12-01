@@ -314,23 +314,7 @@ public class PortableExportService : IPortableExportService
             return dto;
         }).ToList();
 
-        var portableComments = comments.Select(c =>
-        {
-            var dto = new PortableKnowledgeComment
-            {
-                Id = c.Id,
-                KnowledgeId = c.KnowledgeId,
-                ParentCommentId = c.ParentCommentId,
-                AuthorName = c.AuthorName,
-                Body = c.Body,
-                IsAnswer = c.IsAnswer,
-                Sentiment = c.Sentiment,
-                CreatedAt = c.CreatedAt,
-                UpdatedAt = c.UpdatedAt
-            };
-            MergePlatformData(c.PlatformData, d => dto.ExtensionData = d);
-            return dto;
-        }).ToList();
+        var portableComments = comments.Select(VaultScopedExportService.MapComment).ToList();
 
         var portableFiles = new List<PortableFileRecord>();
         var maxBinarySize = _options.MaxBinaryFileSizeMB * 1024L * 1024L;
@@ -387,9 +371,7 @@ public class PortableExportService : IPortableExportService
             MergePlatformData(f.PlatformData, d => dto.ExtensionData = d);
             if (dto.ExtensionData?.Remove(PortableImportService.AttachmentMetadataKey, out var attachmentMetadata) == true)
             {
-                var stored = attachmentMetadata.Deserialize<List<PortableFileAttachmentLink>>() ?? new();
-                dto.Attachments = dto.Attachments.Select(link => stored.FirstOrDefault(a =>
-                    a.KnowledgeId == link.KnowledgeId && a.CommentId == link.CommentId) ?? link).ToList();
+                dto.Attachments = ApplyAttachmentMetadata(dto.Attachments, attachmentMetadata);
                 if (dto.ExtensionData.Count == 0) dto.ExtensionData = null;
             }
 
@@ -535,4 +517,10 @@ public class PortableExportService : IPortableExportService
         if (dict is { Count: > 0 })
             setter(dict);
     }
+    internal static List<PortableFileAttachmentLink> ApplyAttachmentMetadata(List<PortableFileAttachmentLink> links, JsonElement metadata)
+    {
+        var stored = metadata.Deserialize<List<PortableFileAttachmentLink>>() ?? [];
+        return links.Select(link => stored.FirstOrDefault(a => a.KnowledgeId == link.KnowledgeId && a.CommentId == link.CommentId) ?? link).ToList();
+    }
+
 }

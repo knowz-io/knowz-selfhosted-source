@@ -16,7 +16,7 @@ using Microsoft.Extensions.Logging;
 /// Flow: Pull (remote → local) → Push (local → remote) → Update cursors.
 /// Selfhosted always initiates; platform is passive.
 /// </summary>
-public class VaultSyncOrchestrator : IVaultSyncOrchestrator
+public partial class VaultSyncOrchestrator : IVaultSyncOrchestrator
 {
     /// <summary>
     /// Hard cap on the number of knowledge items a single SyncAsync run will process (V-SEC-09).
@@ -52,7 +52,7 @@ public class VaultSyncOrchestrator : IVaultSyncOrchestrator
     private readonly ITenantProvider _tenantProvider;
     private readonly IPlatformSyncClient _platformClient;
     private readonly VaultScopedExportService _exportService;
-    private readonly FileSyncService _fileSyncService;
+    private readonly IFileSyncService _fileSyncService;
     private readonly IPlatformAuditLog? _auditLog;
     private readonly IPortableImportService? _importService;
     private readonly IPlatformSyncRateLimiter? _rateLimiter;
@@ -64,7 +64,7 @@ public class VaultSyncOrchestrator : IVaultSyncOrchestrator
         ITenantProvider tenantProvider,
         IPlatformSyncClient platformClient,
         VaultScopedExportService exportService,
-        FileSyncService fileSyncService,
+        IFileSyncService fileSyncService,
         ILogger<VaultSyncOrchestrator> logger,
         IPlatformAuditLog? auditLog = null,
         IPortableImportService? importService = null,
@@ -90,6 +90,8 @@ public class VaultSyncOrchestrator : IVaultSyncOrchestrator
         var sw = Stopwatch.StartNew();
         var result = new VaultSyncResult { Direction = direction };
 
+        await SyncVaultGrants.RequireCallerAsync(_db, _tenantProvider.TenantId, localVaultId, direction != SyncDirection.PushOnly, ct);
+
         // Find sync link
         var link = await _db.VaultSyncLinks
             .FirstOrDefaultAsync(l => l.LocalVaultId == localVaultId, ct);
@@ -102,22 +104,35 @@ public class VaultSyncOrchestrator : IVaultSyncOrchestrator
             return result;
         }
 
-        if (!link.SyncEnabled)
+        await using var lease = await VaultSyncLease.TryAcquireAsync(_db, link.Id, ct);
+        if (lease == null)
         {
-            result.Success = false;
+            result.Error = "Sync is already in progress";
+            result.Duration = sw.Elapsed;
+            return result;
+        }
+        using var runLifetime = CancellationTokenSource.CreateLinkedTokenSource(ct, lease.Lost);
+        ct = runLifetime.Token;
+        await _db.Entry(link).ReloadAsync(ct);
+        if (_db.Entry(link).State == EntityState.Detached || !link.SyncEnabled)
+        {
             result.Error = "Sync is disabled for this vault";
             result.Duration = sw.Elapsed;
             return result;
         }
 
-        // Prevent concurrent sync
-        if (link.LastSyncStatus == VaultSyncStatus.InProgress)
+        // Only the new exclusive owner may close an interrupted run's history. Entity
+        // checkpoints already committed remain available to the normal next sync.
+        var interrupted = await _db.PlatformSyncRuns.Where(r => r.TenantId == _tenantProvider.TenantId &&
+            r.VaultSyncLinkId == link.Id && r.Status == PlatformSyncRunStatus.InProgress &&
+            (r.Operation == PlatformSyncOperation.PullVault || r.Operation == PlatformSyncOperation.PushVault)).ToListAsync(ct);
+        foreach (var previous in interrupted)
         {
-            result.Success = false;
-            result.Error = "Sync is already in progress";
-            result.Duration = sw.Elapsed;
-            return result;
+            previous.Status = PlatformSyncRunStatus.Failed;
+            previous.CompletedAt = DateTime.UtcNow;
+            previous.ErrorMessage = "The previous sync ended before reporting completion.";
         }
+        if (interrupted.Count > 0) await _db.SaveChangesAsync(ct);
 
         // V-SEC-09: rate limit check BEFORE any platform HTTP call (cheap fail-fast).
         Guid? rateLimitOpId = null;
@@ -157,7 +172,7 @@ public class VaultSyncOrchestrator : IVaultSyncOrchestrator
             try
             {
                 auditRunId = await _auditLog.StartAsync(new PlatformSyncRunStart(
-                    UserId: Guid.Empty,
+                    UserId: _db.PortableActorId ?? Guid.Empty,
                     UserEmail: null,
                     Operation: auditOp,
                     Direction: auditDir,
@@ -169,14 +184,13 @@ public class VaultSyncOrchestrator : IVaultSyncOrchestrator
             }
         }
 
-        // Mark as in progress
-        link.LastSyncStatus = VaultSyncStatus.InProgress;
-        link.LastSyncError = null;
-        link.UpdatedAt = DateTime.UtcNow;
-        await _db.SaveChangesAsync(ct);
-
         try
         {
+            link.LastSyncStatus = VaultSyncStatus.InProgress;
+            link.LastSyncError = null;
+            link.UpdatedAt = DateTime.UtcNow;
+            await _db.SaveChangesAsync(ct);
+
             // Step 0: Schema compatibility check
             var schema = await _platformClient.GetSchemaAsync(link, ct);
             if (!CoreSchema.CanRead(schema.Version))
@@ -186,6 +200,7 @@ public class VaultSyncOrchestrator : IVaultSyncOrchestrator
             }
 
             var itemBudget = BulkItemCap;
+            var capped = false;
 
             // Step 1: Pull (remote → local)
             if (direction is SyncDirection.Full or SyncDirection.PullOnly)
@@ -195,9 +210,9 @@ public class VaultSyncOrchestrator : IVaultSyncOrchestrator
                 result.PullSkipped = pullResult.Skipped;
                 result.TombstonesApplied += pullResult.TombstonesApplied;
                 result.Details.AddRange(pullResult.Details);
-                itemBudget -= pullResult.Accepted + pullResult.Skipped;
-                if (pullResult.HitItemCap)
-                    result.Partial = true;
+                itemBudget -= pullResult.ProcessedKnowledge;
+                capped = pullResult.HitItemCap;
+                result.Partial = capped || pullResult.HasConflicts;
             }
 
             // Step 2: Push (local → remote). Skip when budget already exhausted.
@@ -207,38 +222,35 @@ public class VaultSyncOrchestrator : IVaultSyncOrchestrator
                 result.PushAccepted = pushResult.Accepted;
                 result.PushSkipped = pushResult.Skipped;
                 result.Details.AddRange(pushResult.Details);
-                if (pushResult.HitItemCap)
-                    result.Partial = true;
+                capped |= pushResult.HitItemCap;
+                result.Partial |= capped || pushResult.HasConflicts;
             }
             else if (direction is SyncDirection.Full or SyncDirection.PushOnly)
             {
+                capped = true;
                 result.Partial = true;
                 result.Details.Add(PushSkippedDetail);
             }
 
             // Step 3: File sync (after entity sync). Skipped on partial runs to keep the run
             // bounded — and the skip is always reported, never silent (G7 / #1044).
-            if (direction != SyncDirection.Full)
-            {
-                result.Details.Add(FilesNotSyncedDirectionDetail);
-            }
-            else if (result.Partial)
+            result.ReachedItemLimit = capped;
+            if (capped)
             {
                 result.Details.Add(FilesSkippedPartialDetail);
+                result.Details.Add($"Reached {BulkItemCap}-item limit. Run again to continue.");
             }
             else
             {
-                var fileResult = await _fileSyncService.SyncFilesAsync(link, ct);
-                result.Details.Add($"Files: {fileResult.Downloaded} downloaded, {fileResult.Uploaded} uploaded, {fileResult.Skipped} skipped");
-                if (fileResult.Errors.Count > 0)
-                    result.Details.AddRange(fileResult.Errors.Select(e => $"File error: {e}"));
+                var files = await _fileSyncService.SyncFilesAsync(link, ct, direction);
+                result.Details.Add($"Files: {files.Downloaded} downloaded, {files.Uploaded} uploaded, {files.Skipped} skipped.");
+                result.Details.AddRange(files.Errors);
+                result.BytesTransferred = files.BytesTransferred;
+                result.Partial |= !files.Success || files.Skipped > 0;
             }
 
-            if (result.Partial)
-                result.Details.Add($"Reached {BulkItemCap}-item limit — run again to continue.");
-
             // Step 4: Finalize
-            link.LastSyncStatus = VaultSyncStatus.Succeeded;
+            link.LastSyncStatus = result.Partial ? VaultSyncStatus.Partial : VaultSyncStatus.Succeeded;
             link.LastSyncCompletedAt = DateTime.UtcNow;
             link.LastSyncError = null;
             link.UpdatedAt = DateTime.UtcNow;
@@ -258,8 +270,9 @@ public class VaultSyncOrchestrator : IVaultSyncOrchestrator
                         auditRunId.Value,
                         new PlatformSyncRunResult(
                             ItemCount: total,
-                            BytesTransferred: 0,
-                            Status: PlatformSyncRunStatus.Succeeded),
+                            BytesTransferred: result.BytesTransferred,
+                            Status: result.Partial ? PlatformSyncRunStatus.Partial : PlatformSyncRunStatus.Succeeded,
+                            Report: new(direction, capped, result.Details)),
                         ct);
                 }
                 catch (Exception auditEx)
@@ -272,30 +285,48 @@ public class VaultSyncOrchestrator : IVaultSyncOrchestrator
         {
             _logger.LogError(ex, "Vault sync failed for {VaultId}", localVaultId);
 
-            link.LastSyncStatus = VaultSyncStatus.Failed;
-            link.LastSyncError = ex.Message;
-            link.UpdatedAt = DateTime.UtcNow;
-            await _db.SaveChangesAsync(ct);
-
+            // A failed SaveChanges can leave an entire entity batch tracked. Persist only the
+            // failure status from a fresh read, with a short cleanup budget independent of HTTP cancellation.
+            _db.ChangeTracker.Clear();
             result.Success = false;
-            result.Error = ex.Message;
-
-            if (_auditLog != null && auditRunId.HasValue)
+            result.Error = ex switch
             {
-                try
+                HttpRequestException when ex.Message.Contains("Connection refused", StringComparison.OrdinalIgnoreCase) =>
+                    "Connection refused. Check the peer and run again.",
+                HttpRequestException => "The peer request did not complete. Check the connection and run again.",
+                OperationCanceledException => "The transfer was interrupted. Run again to continue.",
+                InvalidDataException => "A remote record failed validation",
+                UnauthorizedAccessException => "Access to the sync scope changed. Review the linked vault permissions.",
+                InvalidOperationException when ex.Message.StartsWith("Platform schema v", StringComparison.Ordinal) =>
+                    "The peer schema is not compatible with this workspace.",
+                _ => "The sync did not complete. Check the connection and retry."
+            };
+            using var cleanup = CancellationTokenSource.CreateLinkedTokenSource(lease.Lost);
+            cleanup.CancelAfter(TimeSpan.FromSeconds(15));
+            try
+            {
+                var failedLink = await _db.VaultSyncLinks.SingleOrDefaultAsync(l => l.Id == link.Id, cleanup.Token);
+                if (failedLink != null)
                 {
-                    await _auditLog.FailAsync(auditRunId.Value, ex.Message, ct);
+                    failedLink.LastSyncStatus = VaultSyncStatus.Failed;
+                    failedLink.LastSyncError = result.Error;
+                    failedLink.LastSyncCompletedAt = failedLink.UpdatedAt = DateTime.UtcNow;
+                    await _db.SaveChangesAsync(cleanup.Token);
                 }
-                catch (Exception auditEx)
-                {
-                    _logger.LogWarning(auditEx, "PlatformAuditLog.FailAsync failed for run {RunId}", auditRunId);
-                }
+                if (_auditLog != null && auditRunId.HasValue)
+                    await _auditLog.FailAsync(auditRunId.Value, result.Error, cleanup.Token, new(
+                        result.PullAccepted + result.PushAccepted + result.PullSkipped + result.PushSkipped,
+                        result.BytesTransferred, PlatformSyncRunStatus.Failed, new(direction, result.ReachedItemLimit, result.Details)));
+            }
+            catch (Exception statusError)
+            {
+                _logger.LogWarning(statusError, "Could not persist the failed sync for vault {VaultId}; the next owner will recover it.", localVaultId);
             }
         }
         finally
         {
             if (_rateLimiter != null && rateLimitOpId.HasValue)
-                await _rateLimiter.CompleteOperationAsync(rateLimitOpId.Value, ct);
+                await _rateLimiter.CompleteOperationAsync(rateLimitOpId.Value, CancellationToken.None);
         }
 
         result.Duration = sw.Elapsed;
@@ -306,60 +337,92 @@ public class VaultSyncOrchestrator : IVaultSyncOrchestrator
         VaultSyncLink link, CancellationToken ct, int itemBudget = int.MaxValue)
     {
         var totalResult = new SyncDeltaImportResult { Success = true };
-        var page = 1;
-        DateTime? newCursor = null;
-
-        // Paginated pull
-        while (true)
+        var known = await _db.VaultSyncItemStates.Where(s => s.VaultSyncLinkId == link.Id).ToDictionaryAsync(s => s.RemoteId, ct);
+        DateTime? cursor = null;
+        var seen = new HashSet<Guid>();
+        for (var page = 1; ; page++)
         {
-            if (itemBudget <= 0)
+            // A changed comment or relationship need not touch the note timestamp. Compare whole pages against the saved revisions.
+            await SyncVaultGrants.RequireCallerAsync(_db, _tenantProvider.TenantId, link.LocalVaultId, true, ct);
+            var package = await _platformClient.ExportDeltaAsync(link, null, page, 500, ct);
+            await SyncVaultGrants.RequireCallerAsync(_db, _tenantProvider.TenantId, link.LocalVaultId, true, ct);
+            var sourceRevisions = PackageRevisions(package);
+            cursor ??= package.SyncCursor;
+            var lastPage = IsLastPage(package, seen);
+            var deletions = (package.Tombstones ?? []).Where(t => t.EntityType == "Knowledge").ToList();
+            var involved = package.Data.KnowledgeItems.Select(i => i.Id).Concat(deletions.Select(t => t.EntityId));
+            var local = await ReadLocalDigestsAsync(involved.Select(id => known.TryGetValue(id, out var state) ? state.LocalId : id), ct);
+            foreach (var deletion in deletions)
             {
-                totalResult.HitItemCap = true;
-                break;
+                var remoteId = deletion.EntityId;
+                known.TryGetValue(remoteId, out var state);
+                var localId = state?.LocalId ?? remoteId;
+                if (state != null && local.TryGetValue(localId, out var current) && current.Graph != state.LocalDigest)
+                {
+                    totalResult.HasConflicts = true;
+                    totalResult.Details.Add($"Peer deleted item {remoteId} while its local copy had edits.");
+                    package.Tombstones!.Remove(deletion);
+                }
+                else if (!await _db.KnowledgeVaults.AnyAsync(v => v.KnowledgeId == localId && v.VaultId == link.LocalVaultId, ct))
+                    package.Tombstones!.Remove(deletion);
+                else deletion.EntityId = localId;
             }
-
-            var package = await _platformClient.ExportDeltaAsync(link, link.LastPullCursor, page, 500, ct);
-
-            if (package.Data.KnowledgeItems.Count == 0 &&
-                (package.Tombstones == null || package.Tombstones.Count == 0) &&
-                page > 1)
-                break;
-
-            // Apply remaining budget — truncate so import never exceeds the cap.
-            if (package.Data.KnowledgeItems.Count > itemBudget)
+            var selected = new List<global::Knowz.Core.Portability.PortableKnowledge>();
+            foreach (var item in package.Data.KnowledgeItems)
             {
-                package.Data.KnowledgeItems = package.Data.KnowledgeItems.Take(itemBudget).ToList();
-                totalResult.HitItemCap = true;
+                var remoteHash = sourceRevisions[item.Id];
+                known.TryGetValue(item.Id, out var state);
+                local.TryGetValue(state?.LocalId ?? item.Id, out var localHash);
+                var localId = state?.LocalId ?? item.Id;
+                var inScope = localHash != null && await _db.KnowledgeVaults.AnyAsync(v =>
+                    v.VaultId == link.LocalVaultId && v.KnowledgeId == localId, ct);
+                if (localHash != null && !inScope && !await CanAddMembershipAsync(link, localId, link.LocalVaultId, ct))
+                {
+                    totalResult.HasConflicts = true;
+                    totalResult.Details.Add($"Existing item {item.Id} requires permission on its current vaults before linking.");
+                    continue;
+                }
+                if (inScope && state != null && state.RemoteDigest == remoteHash.Graph) continue;
+                if (state != null && localHash == null ||
+                    localHash != null && (state == null ? localHash.Body != remoteHash.Body : state.LocalDigest != localHash.Graph))
+                {
+                    totalResult.HasConflicts = true;
+                    totalResult.Details.Add($"Conflict on item {item.Id}. Changes on both sides were preserved.");
+                    continue;
+                }
+                if (selected.Count == itemBudget) { totalResult.HitItemCap = true; break; }
+                selected.Add(item);
             }
-
-            // Import using last-write-wins
-            var importResult = await ImportSyncDeltaLocallyAsync(package, link.LocalVaultId, ct);
-            totalResult.Accepted += importResult.Accepted;
-            totalResult.Skipped += importResult.Skipped;
-            totalResult.TombstonesApplied += importResult.TombstonesApplied;
-            totalResult.Details.AddRange(importResult.Details);
-            itemBudget -= (importResult.Accepted + importResult.Skipped);
-
-            // Track cursor from first page
-            if (page == 1 && package.SyncCursor.HasValue)
-                newCursor = package.SyncCursor;
-
-            // If we got fewer items than page size, we're done
-            if (package.Data.KnowledgeItems.Count < 500)
-                break;
-
-            if (totalResult.HitItemCap)
-                break;
-
-            page++;
+            SelectItems(package, selected);
+            if (selected.Count > 0 || package.Tombstones?.Count > 0)
+            {
+                var imported = await ImportSyncDeltaLocallyAsync(package, link.LocalVaultId, ct, link);
+                if (!imported.Success) throw new InvalidOperationException(imported.Error ?? "The destination rejected the pull.");
+                totalResult.Accepted += imported.Accepted;
+                totalResult.Skipped += imported.Skipped;
+                totalResult.TombstonesApplied += imported.TombstonesApplied;
+                totalResult.Details.AddRange(imported.Details);
+                var stored = await ReadLocalDigestsAsync(imported.KnowledgeMappings.Values, ct);
+                foreach (var item in selected)
+                {
+                    var localId = imported.KnowledgeMappings[item.Id];
+                    if (stored[localId].Body != ItemDigest(item))
+                    {
+                        totalResult.HasConflicts = true;
+                        totalResult.Details.Add($"Destination could not verify the content of item {item.Id}.");
+                        continue;
+                    }
+                    RememberItem(known, link, item.Id, localId, sourceRevisions[item.Id].Graph, stored[localId].Graph);
+                }
+                await _db.SaveChangesAsync(ct);
+                totalResult.ProcessedKnowledge += selected.Count;
+                itemBudget -= selected.Count;
+            }
+            if (totalResult.HitItemCap || lastPage) break;
         }
-
-        // Update pull cursor only when a full pass completed (no partial truncation).
-        // A partial run keeps the previous cursor so the next invocation re-pulls the
-        // items that were skipped.
-        if (newCursor.HasValue && !totalResult.HitItemCap)
+        if (cursor.HasValue && !totalResult.HitItemCap && !totalResult.HasConflicts)
         {
-            link.LastPullCursor = AsUtc(newCursor.Value);
+            link.LastPullCursor = AsUtc(cursor.Value);
             await _db.SaveChangesAsync(ct);
         }
 
@@ -373,7 +436,8 @@ public class VaultSyncOrchestrator : IVaultSyncOrchestrator
         var result = new SyncDeltaImportResult { Success = true };
 
         // Export local delta
-        var package = await _exportService.ExportDeltaAsync(link.LocalVaultId, link.LastPushCursor, link, ct);
+        var package = await _exportService.ExportDeltaAsync(link.LocalVaultId, null, link, ct);
+        var localRevisions = PackageRevisions(package);
 
         if (package.Data.KnowledgeItems.Count == 0 &&
             (package.Tombstones == null || package.Tombstones.Count == 0))
@@ -382,39 +446,91 @@ public class VaultSyncOrchestrator : IVaultSyncOrchestrator
             return result;
         }
 
-        // V-SEC-09: apply remaining item budget. Truncate and mark Partial so the caller
-        // leaves the cursor where the remaining items can be picked up on the next run.
-        if (package.Data.KnowledgeItems.Count > itemBudget)
+        var byRemote = await _db.VaultSyncItemStates.Where(s => s.VaultSyncLinkId == link.Id).ToDictionaryAsync(s => s.RemoteId, ct);
+        var byLocal = byRemote.Values.ToDictionary(s => s.LocalId);
+        var changed = package.Data.KnowledgeItems.Where(k => !byLocal.TryGetValue(k.Id, out var state) || state.LocalDigest != localRevisions[k.Id].Graph).ToList();
+        var selected = new List<global::Knowz.Core.Portability.PortableKnowledge>();
+        var deletions = (package.Tombstones ?? []).Where(t => t.EntityType == "Knowledge").ToList();
+        var checkRemote = changed.Count > 0 || deletions.Any(t => byLocal.ContainsKey(t.EntityId));
+        var remote = checkRemote ? await ReadRemoteDigestsAsync(link, ct) : new Dictionary<Guid, ItemRevision>();
+        foreach (var deletion in deletions)
         {
-            package.Data.KnowledgeItems = package.Data.KnowledgeItems.Take(itemBudget).ToList();
-            package.Metadata.TotalKnowledgeItems = package.Data.KnowledgeItems.Count;
-            result.HitItemCap = true;
+            if (!byLocal.TryGetValue(deletion.EntityId, out var state)) continue;
+            if (remote.TryGetValue(state.RemoteId, out var current) && current.Graph != state.RemoteDigest)
+            {
+                result.HasConflicts = true;
+                result.Details.Add($"Local deletion conflicts with peer edits to {state.RemoteId}.");
+                package.Tombstones!.Remove(deletion);
+            }
+            else deletion.EntityId = state.RemoteId;
         }
-
-        // Push to platform
-        var platformResponse = await _platformClient.ImportDeltaAsync(link, package, ct);
-        result.Accepted = platformResponse.Accepted;
-        result.Skipped = platformResponse.Skipped;
+        var remoteIds = new Dictionary<Guid, Guid>();
+        foreach (var item in changed)
+        {
+            var hash = localRevisions[item.Id];
+            byLocal.TryGetValue(item.Id, out var state);
+            var remoteId = state?.RemoteId ?? item.Id;
+            var exists = remote.TryGetValue(remoteId, out var remoteHash);
+            if ((exists && (state == null ? remoteHash!.Body != hash.Body : state.RemoteDigest != remoteHash!.Graph))
+                || !exists && state != null)
+            {
+                result.HasConflicts = true;
+                result.Details.Add($"Conflict on item {item.Id}. Review the peer's changes before pushing.");
+                continue;
+            }
+            if (selected.Count == itemBudget) { result.HitItemCap = true; break; }
+            remoteIds[item.Id] = remoteId;
+            selected.Add(item);
+        }
+        SelectItems(package, selected);
+        foreach (var comment in package.Data.Comments) comment.KnowledgeId = remoteIds[comment.KnowledgeId];
+        foreach (var file in package.Data.FileRecords)
+            foreach (var owner in file.Attachments)
+                if (owner.KnowledgeId.HasValue) owner.KnowledgeId = remoteIds.GetValueOrDefault(owner.KnowledgeId.Value, owner.KnowledgeId.Value);
+        var revisions = selected.Select(i => (LocalId: i.Id, RemoteId: remoteIds[i.Id], Digest: localRevisions[i.Id])).ToList();
+        foreach (var item in selected) item.Id = remoteIds[item.Id];
+        if (selected.Count > 0 || package.Tombstones?.Count > 0)
+        {
+            await SyncVaultGrants.RequireCallerAsync(_db, _tenantProvider.TenantId, link.LocalVaultId, false, ct);
+            var response = await _platformClient.ImportDeltaAsync(link, package, ct);
+            if (!response.Success) throw new InvalidDataException("The peer rejected the item transfer.");
+            result.Accepted = response.Accepted;
+            result.Skipped = response.Skipped;
+            var stored = revisions.Count > 0 ? await ReadRemoteDigestsAsync(link, ct) : new Dictionary<Guid, ItemRevision>();
+            foreach (var record in revisions)
+            {
+                if (!stored.TryGetValue(record.RemoteId, out var storedHash) || storedHash.Body != record.Digest.Body)
+                {
+                    result.HasConflicts = true;
+                    result.Details.Add($"Peer could not verify item {record.RemoteId} after transfer.");
+                    continue;
+                }
+                RememberItem(byRemote, link, record.RemoteId, record.LocalId, storedHash.Graph, record.Digest.Graph);
+            }
+        }
 
         // Mark tombstones as propagated
         var unpropagated = await _db.SyncTombstones
             .Where(st => st.VaultSyncLinkId == link.Id && !st.Propagated)
             .ToListAsync(ct);
 
+        var sent = (package.Tombstones ?? []).Select(t => (t.EntityType, t.EntityId, t.DeletedAt)).ToHashSet();
         foreach (var st in unpropagated)
         {
+            var remoteId = st.RemoteEntityId ?? (byLocal.TryGetValue(st.LocalEntityId, out var prior) ? prior.RemoteId : st.LocalEntityId);
+            if (!sent.Contains((st.EntityType, remoteId, st.DeletedAt))) continue;
             st.Propagated = true;
             st.PropagatedAt = DateTime.UtcNow;
         }
 
         // Update push cursor only when a full pass completed. A partial run keeps the
         // previous cursor so the next invocation re-exports the remaining items.
-        if (!result.HitItemCap)
+        if (!result.HitItemCap && !result.HasConflicts)
         {
-            link.LastPushCursor = DateTime.UtcNow;
-            await _db.SaveChangesAsync(ct);
+            link.LastPushCursor = package.SyncCursor ?? package.ExportedAt;
         }
 
+        await _db.SaveChangesAsync(ct);
         result.Details.Add($"Push complete: {result.Accepted} accepted, {result.Skipped} skipped");
         return result;
     }
@@ -423,7 +539,7 @@ public class VaultSyncOrchestrator : IVaultSyncOrchestrator
     /// Import a sync delta package using last-write-wins conflict resolution.
     /// </summary>
     private async Task<SyncDeltaImportResult> ImportSyncDeltaLocallyAsync(
-        global::Knowz.Core.Portability.PortableExportPackage package, Guid localVaultId, CancellationToken ct)
+        global::Knowz.Core.Portability.PortableExportPackage package, Guid localVaultId, CancellationToken ct, VaultSyncLink? sourceLink = null)
     {
         if (SelfHostedInlineSyncPolicy.HasProtectedGraph(package) || await SelfHostedInlineSyncPolicy.IsProtectedVaultAsync(_db, _tenantProvider.TenantId, localVaultId, ct))
             return new SyncDeltaImportResult { Success = false, Error = SelfHostedInlineSyncPolicy.Message };
@@ -443,15 +559,14 @@ public class VaultSyncOrchestrator : IVaultSyncOrchestrator
             {
             // Import reference entities (last-write-wins)
             result.Accepted += await SyncEntities(package.Data.Topics, _db.Topics, tenantId,
-                (pt, existing) => { existing.Name = pt.Name; existing.Description = pt.Description; }, ct);
-            result.Accepted += await SyncEntities(package.Data.Tags, _db.Tags, tenantId,
-                (pt, existing) => { existing.Name = pt.Name; }, ct);
+                (pt, existing) => { existing.Name = pt.Name; existing.Description = pt.Description; existing.PlatformData = ExtensionJson(pt.ExtensionData); }, ct);
+            var tagMap = await ResolveTagsAsync(package.Data.Tags, tenantId, ct);
             result.Accepted += await SyncEntities(package.Data.Persons, _db.Persons, tenantId,
-                (pp, existing) => { existing.Name = pp.Name; }, ct);
+                (pp, existing) => { existing.Name = pp.Name; existing.PlatformData = ExtensionJson(pp.ExtensionData); }, ct);
             result.Accepted += await SyncEntities(package.Data.Locations, _db.Locations, tenantId,
-                (pl, existing) => { existing.Name = pl.Name; }, ct);
+                (pl, existing) => { existing.Name = pl.Name; existing.PlatformData = ExtensionJson(pl.ExtensionData); }, ct);
             result.Accepted += await SyncEntities(package.Data.Events, _db.Events, tenantId,
-                (pe, existing) => { existing.Name = pe.Name; }, ct);
+                (pe, existing) => { existing.Name = pe.Name; existing.PlatformData = ExtensionJson(pe.ExtensionData); }, ct);
 
             await _db.SaveChangesAsync(ct);
 
@@ -482,11 +597,21 @@ public class VaultSyncOrchestrator : IVaultSyncOrchestrator
                 if (existing != null)
                 {
                     importedKnowledgeIdMap[pk.Id] = existing.Id;
+                    if (sourceLink != null && !await _db.KnowledgeVaults.AnyAsync(v => v.KnowledgeId == existing.Id && v.VaultId == localVaultId, ct))
+                    {
+                        if (!await CanAddMembershipAsync(sourceLink, existing.Id, localVaultId, ct))
+                            throw new UnauthorizedAccessException($"Cannot add vault membership for item {pk.Id}.");
+                        _db.KnowledgeVaults.Add(new() { KnowledgeId = existing.Id, VaultId = localVaultId, TenantId = tenantId });
+                    }
                     if (pk.UpdatedAt > existing.UpdatedAt)
                     {
                         existing.Title = pk.Title;
                         existing.Content = pk.Content;
                         existing.Summary = pk.Summary;
+                        existing.BriefSummary = pk.BriefSummary;
+                        existing.Type = pk.Type;
+                        existing.FilePath = pk.FilePath;
+                        existing.PlatformData = ExtensionJson(PortableKnowledgeLinks.PublicExtensions(pk.ExtensionData));
                         existing.Source = pk.Source;
                         existing.TopicId = pk.TopicId;
                         existing.UpdatedAt = AsUtc(pk.UpdatedAt);
@@ -509,6 +634,9 @@ public class VaultSyncOrchestrator : IVaultSyncOrchestrator
                         Title = pk.Title,
                         Content = pk.Content,
                         Summary = pk.Summary,
+                        BriefSummary = pk.BriefSummary,
+                        OriginalItemId = pk.OriginalItemId,
+                        PlatformData = ExtensionJson(PortableKnowledgeLinks.PublicExtensions(pk.ExtensionData)),
                         Source = pk.Source,
                         Type = pk.Type,
                         FilePath = pk.FilePath,
@@ -527,6 +655,7 @@ public class VaultSyncOrchestrator : IVaultSyncOrchestrator
                         _db.KnowledgeVaults.Add(new global::Knowz.Core.Entities.KnowledgeVault
                         {
                             KnowledgeId = localId,
+                            TenantId = tenantId,
                             VaultId = localVaultId,
                             IsPrimary = true,
                         });
@@ -535,29 +664,39 @@ public class VaultSyncOrchestrator : IVaultSyncOrchestrator
                     result.Accepted++;
                 }
 
-                // Sync person junctions
-                if (pk.PersonLinks != null)
+                var item = existing ?? _db.KnowledgeItems.Local.Single(k => k.Id == importedKnowledgeIdMap[pk.Id]);
+                if (existing != null && pk.TagIds.Count > 0)
+                    await _db.Entry(item).Collection(k => k.Tags).LoadAsync(ct);
+                foreach (var id in pk.TagIds)
+                    if (tagMap.TryGetValue(id, out var tag) && !item.Tags.Contains(tag))
+                        item.Tags.Add(tag);
+
+                var people = (pk.PersonLinks ?? []).DistinctBy(p => p.EntityId).ToDictionary(p => p.EntityId);
+                foreach (var personId in pk.PersonIds.Concat(people.Keys).Distinct())
                 {
-                    var junctionKnowledgeId = importedKnowledgeIdMap[pk.Id];
-                    foreach (var link in pk.PersonLinks)
+                    var row = await _db.KnowledgePersons.FindAsync([item.Id, personId], ct);
+                    if (row == null)
                     {
-                        var exists = await _db.KnowledgePersons
-                            .IgnoreQueryFilters()
-                            .AnyAsync(kp => kp.KnowledgeId == junctionKnowledgeId && kp.PersonId == link.EntityId, ct);
-                        if (!exists)
-                        {
-                            _db.KnowledgePersons.Add(new global::Knowz.Core.Entities.KnowledgePerson
-                            {
-                                KnowledgeId = junctionKnowledgeId,
-                                PersonId = link.EntityId,
-                                RelationshipContext = link.RelationshipContext,
-                                Role = link.Role,
-                                Mentions = link.Mentions,
-                                ConfidenceScore = link.ConfidenceScore ?? 0.0,
-                            });
-                        }
+                        row = new() { KnowledgeId = item.Id, PersonId = personId };
+                        _db.KnowledgePersons.Add(row);
+                    }
+                    if (people.TryGetValue(personId, out var details))
+                    {
+                        row.RelationshipContext = details.RelationshipContext;
+                        row.Role = details.Role;
+                        row.Mentions = details.Mentions;
+                        row.ConfidenceScore = details.ConfidenceScore;
                     }
                 }
+                var locations = pk.LocationIds.Concat((pk.LocationLinks ?? []).Select(l => l.EntityId)).Distinct().ToDictionary(id => id);
+                foreach (var id in locations.Keys)
+                    if (await _db.KnowledgeLocations.FindAsync([item.Id, id], ct) == null)
+                        _db.KnowledgeLocations.Add(new() { KnowledgeId = item.Id, LocationId = id });
+                var events = pk.EventIds.Concat((pk.EventLinks ?? []).Select(e => e.EntityId)).Distinct().ToDictionary(id => id);
+                foreach (var id in events.Keys)
+                    if (await _db.KnowledgeEvents.FindAsync([item.Id, id], ct) == null)
+                        _db.KnowledgeEvents.Add(new() { KnowledgeId = item.Id, EventId = id });
+                PortableKnowledgeLinks.Store(item, pk, locations, events, merge: false);
             }
 
             // Persist knowledge items + junctions so the relationship resolver below
@@ -583,9 +722,14 @@ public class VaultSyncOrchestrator : IVaultSyncOrchestrator
                     {
                         existing.Body = pc.Body;
                         existing.AuthorName = pc.AuthorName;
+                        existing.IsAnswer = pc.IsAnswer;
+                        existing.Sentiment = pc.Sentiment;
+                        existing.PlatformData = CommentModeration.PreserveIfUnspecified(existing.PlatformData, ExtensionJson(pc.ExtensionData));
                         existing.UpdatedAt = AsUtc(pc.UpdatedAt);
                         result.Accepted++;
                     }
+                    else if (AsUtc(pc.UpdatedAt) == AsUtc(existing.UpdatedAt) && CommentModeration.ApplyStatusAtSameTimestamp(existing, pc.ExtensionData))
+                        result.Accepted++;
                     else result.Skipped++;
                 }
                 else
@@ -594,9 +738,12 @@ public class VaultSyncOrchestrator : IVaultSyncOrchestrator
                     {
                         Id = pc.Id,
                         TenantId = tenantId,
-                        KnowledgeId = pc.KnowledgeId,
+                        KnowledgeId = importedKnowledgeIdMap.GetValueOrDefault(pc.KnowledgeId, pc.KnowledgeId),
                         ParentCommentId = pc.ParentCommentId,
                         AuthorName = pc.AuthorName,
+                        IsAnswer = pc.IsAnswer,
+                        Sentiment = pc.Sentiment,
+                        PlatformData = ExtensionJson(pc.ExtensionData),
                         Body = pc.Body,
                         CreatedAt = AsUtc(pc.CreatedAt),
                         UpdatedAt = AsUtc(pc.UpdatedAt),
@@ -604,6 +751,8 @@ public class VaultSyncOrchestrator : IVaultSyncOrchestrator
                     result.Accepted++;
                 }
             }
+
+            foreach (var (source, dest) in importedKnowledgeIdMap) result.KnowledgeMappings[source] = dest;
 
             // Process tombstones
             if (package.Tombstones != null)
@@ -796,6 +945,32 @@ public class VaultSyncOrchestrator : IVaultSyncOrchestrator
             _ => DateTime.SpecifyKind(value, DateTimeKind.Utc),
         };
 
+    private async Task<Dictionary<Guid, global::Knowz.Core.Entities.Tag>> ResolveTagsAsync(
+        List<global::Knowz.Core.Portability.PortableTag> incoming, Guid tenantId, CancellationToken ct)
+    {
+        var ids = incoming.Select(t => t.Id).ToArray();
+        var names = incoming.Select(t => t.Name).Distinct().ToArray();
+        var existing = await _db.Tags.Where(t => t.TenantId == tenantId && (ids.Contains(t.Id) || names.Contains(t.Name))).ToListAsync(ct);
+        var byId = existing.ToDictionary(t => t.Id);
+        var byName = existing.ToDictionary(t => t.Name, StringComparer.Ordinal);
+        foreach (var source in incoming)
+        {
+            if (byId.ContainsKey(source.Id)) continue;
+            if (!byName.TryGetValue(source.Name, out var tag))
+            {
+                tag = new() { Id = source.Id, Name = source.Name, TenantId = tenantId,
+                    CreatedAt = AsUtc(source.CreatedAt), UpdatedAt = AsUtc(source.UpdatedAt), PlatformData = ExtensionJson(source.ExtensionData) };
+                _db.Tags.Add(tag);
+                byName.Add(tag.Name, tag);
+            }
+            byId[source.Id] = tag;
+        }
+        return byId;
+    }
+
+    private static string? ExtensionJson(Dictionary<string, System.Text.Json.JsonElement>? extensions) =>
+        extensions is { Count: > 0 } ? System.Text.Json.JsonSerializer.Serialize(extensions) : null;
+
     private async Task<int> SyncEntities<TPortable, TEntity>(
         List<TPortable> incoming,
         DbSet<TEntity> dbSet,
@@ -825,18 +1000,13 @@ public class VaultSyncOrchestrator : IVaultSyncOrchestrator
             }
             else
             {
-                var name = (string?)item.GetType().GetProperty("Name")?.GetValue(item) ?? "";
                 var createdAt = AsUtc((DateTime)item.GetType().GetProperty("CreatedAt")!.GetValue(item)!);
                 var newEntity = (TEntity)Activator.CreateInstance(typeof(TEntity))!;
                 newEntity.Id = id;
                 newEntity.TenantId = tenantId;
                 newEntity.CreatedAt = createdAt;
                 newEntity.UpdatedAt = updatedAt;
-                // Set name via reflection
-                newEntity.GetType().GetProperty("Name")?.SetValue(newEntity, name);
-                // Set description if available
-                var desc = item.GetType().GetProperty("Description")?.GetValue(item);
-                newEntity.GetType().GetProperty("Description")?.SetValue(newEntity, desc);
+                updateAction(item, newEntity);
                 dbSet.Add(newEntity);
                 count++;
             }
@@ -924,9 +1094,11 @@ public class VaultSyncOrchestrator : IVaultSyncOrchestrator
         };
     }
 
-    public async Task<List<VaultSyncStatusDto>> ListLinksAsync(CancellationToken ct = default)
+    public async Task<List<VaultSyncStatusDto>> ListLinksAsync(CancellationToken ct = default, IReadOnlyCollection<Guid>? readableVaults = null)
     {
-        var links = await _db.VaultSyncLinks.ToListAsync(ct);
+        var query = _db.VaultSyncLinks.AsNoTracking();
+        if (readableVaults != null) query = query.Where(l => readableVaults.Contains(l.LocalVaultId));
+        var links = await query.ToListAsync(ct);
         var vaultIds = links.Select(l => l.LocalVaultId).ToList();
         var vaults = await _db.Vaults
             .Where(v => vaultIds.Contains(v.Id))
@@ -969,7 +1141,7 @@ public class VaultSyncOrchestrator : IVaultSyncOrchestrator
             try
             {
                 auditRunId = await _auditLog.StartAsync(new PlatformSyncRunStart(
-                    UserId: Guid.Empty,
+                    UserId: _db.PortableActorId ?? Guid.Empty,
                     UserEmail: null,
                     Operation: PlatformSyncOperation.Connect,
                     Direction: PlatformSyncDirection.None,
@@ -1104,7 +1276,7 @@ public class VaultSyncOrchestrator : IVaultSyncOrchestrator
                     request.PlatformApiUrl,
                     DisplayName: null,
                     ApiKey: request.ApiKey),
-                createdByUserId: Guid.Empty,
+                createdByUserId: _db.PortableActorId ?? Guid.Empty,
                 ct);
 
             return await _db.PlatformConnections
@@ -1175,6 +1347,7 @@ public class VaultSyncOrchestrator : IVaultSyncOrchestrator
             };
         }
 
+        await SyncVaultGrants.RequireCallerAsync(_db, _tenantProvider.TenantId, link.LocalVaultId, direction == SyncItemDirection.Pull, ct);
         if (!link.SyncEnabled)
         {
             return new SyncItemResult
@@ -1213,7 +1386,7 @@ public class VaultSyncOrchestrator : IVaultSyncOrchestrator
             try
             {
                 auditRunId = await _auditLog.StartAsync(new PlatformSyncRunStart(
-                    UserId: Guid.Empty,
+                    UserId: _db.PortableActorId ?? Guid.Empty,
                     UserEmail: null,
                     Operation: direction == SyncItemDirection.Pull
                         ? PlatformSyncOperation.PullItem
@@ -1354,6 +1527,7 @@ public class VaultSyncOrchestrator : IVaultSyncOrchestrator
         var strategy = overwriteLocal ? ImportConflictStrategy.Overwrite : ImportConflictStrategy.Skip;
         if (_importService != null)
         {
+            await SyncVaultGrants.RequireCallerAsync(_db, tenantId, link.LocalVaultId, true, ct);
             var importResult = await _importService.ImportAsync(package, strategy, ct);
             if (!importResult.Success)
             {
@@ -1425,6 +1599,7 @@ public class VaultSyncOrchestrator : IVaultSyncOrchestrator
             };
         }
 
+        await SyncVaultGrants.RequireCallerAsync(_db, _tenantProvider.TenantId, link.LocalVaultId, false, ct);
         var platformResponse = await _platformClient.ImportDeltaAsync(link, package, ct);
 
         return new SyncItemResult

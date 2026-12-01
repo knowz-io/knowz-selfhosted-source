@@ -30,6 +30,7 @@ public class PlatformSyncBulkConflictTests : IDisposable
     private readonly SelfHostedDbContext _db;
     private readonly ITenantProvider _tenantProvider;
     private readonly IPlatformSyncClient _platformClient;
+    private readonly IFileSyncService _files = Substitute.For<IFileSyncService>();
     private readonly IPortableImportService _importService;
     private readonly PlatformSyncRateLimiter _rateLimiter;
 
@@ -48,6 +49,8 @@ public class PlatformSyncBulkConflictTests : IDisposable
         _platformClient = Substitute.For<IPlatformSyncClient>();
         _importService = Substitute.For<IPortableImportService>();
 
+        _files.SyncFilesAsync(Arg.Any<VaultSyncLink>(), Arg.Any<CancellationToken>(), Arg.Any<SyncDirection>())
+            .Returns(new FileSyncResult { Success = true });
         _rateLimiter = new PlatformSyncRateLimiter(
             Substitute.For<ILogger<PlatformSyncRateLimiter>>());
 
@@ -70,7 +73,7 @@ public class PlatformSyncBulkConflictTests : IDisposable
 
     private VaultSyncOrchestrator CreatePullOnlyOrchestrator() =>
         new(_db, _tenantProvider, _platformClient,
-            exportService: null!, fileSyncService: null!,
+            exportService: null!, fileSyncService: _files,
             Substitute.For<ILogger<VaultSyncOrchestrator>>(),
             auditLog: null, importService: _importService, rateLimiter: _rateLimiter);
 
@@ -82,7 +85,7 @@ public class PlatformSyncBulkConflictTests : IDisposable
 
         return new VaultSyncOrchestrator(
             _db, _tenantProvider, _platformClient,
-            exportService, fileSyncService: null!,
+            exportService, fileSyncService: _files,
             Substitute.For<ILogger<VaultSyncOrchestrator>>(),
             auditLog: null, importService: _importService, rateLimiter: _rateLimiter);
     }

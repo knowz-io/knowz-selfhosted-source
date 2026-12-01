@@ -166,6 +166,7 @@ builder.Services.AddSingleton(sp =>
 
 // Auth and admin services
 builder.Services.AddScoped<IAuthService, AuthService>();
+builder.Services.AddScoped<Knowz.SelfHosted.API.Helpers.SyncCallerVaultAccess>();
 builder.Services.AddScoped<ITenantManagementService, TenantManagementService>();
 builder.Services.AddScoped<IUserManagementService, UserManagementService>();
 

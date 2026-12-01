@@ -91,6 +91,7 @@ public static class ApplicationServiceExtensions
         services.AddSingleton<IPlatformSyncRateLimiter, PlatformSyncRateLimiter>();
         services.AddScoped<VaultScopedExportService>();
         services.AddScoped<FileSyncService>();
+        services.AddScoped<IFileSyncService>(sp => sp.GetRequiredService<FileSyncService>());
 
         // Content extraction — composite pattern (routes by content type)
         // Order: local-first (anydoc), then AI-powered (they return CanExtract=false when NoOp),

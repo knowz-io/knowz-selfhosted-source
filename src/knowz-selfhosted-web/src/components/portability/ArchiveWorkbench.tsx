@@ -3,11 +3,16 @@ import { PortableCryptoError, PortableKeyring, PORTABLE_LIMITS, decryptPayload, 
 import { openBrowserArchive, protectBrowserArchive, saveLocalDownload } from '../../lib/archive-browser';
 import type { ArchivePlan, ArchiveReceipt, ArchiveTransport } from './archive-types';
 import './archive-workbench.css';
-export interface ArchiveWorkbenchProps { transport?: ArchiveTransport; scopeKey?: string; vaultId?: string; openArchive?: typeof openBrowserArchive }
+export interface ArchiveWorkbenchProps { mode?: 'both' | 'restore' | 'export'; selectedFile?: File | null; transport?: ArchiveTransport; scopeKey?: string; vaultId?: string; openArchive?: typeof openBrowserArchive }
 const safeError = (error: unknown) => error instanceof PortableCryptoError ? error.message : 'The operation could not be completed. Check the archive and your access, then retry.';
 const stableJson = (value: unknown) => JSON.stringify(value, (_key, child) => child && typeof child === 'object' && !Array.isArray(child) ? Object.fromEntries(Object.keys(child).sort().map(key => [key, child[key]])) : child);
-export function ArchiveWorkbench({ transport, scopeKey = 'offline', vaultId, openArchive = openBrowserArchive }: ArchiveWorkbenchProps) {
-  const [file, setFile] = useState<File | null>(null); const [password, setPassword] = useState(''); const [pin, setPin] = useState('');
+export function ArchiveWorkbench(props: ArchiveWorkbenchProps) {
+  const file = props.selectedFile;
+  const scope = JSON.stringify([props.scopeKey, props.vaultId, file?.name, file?.size, file?.lastModified]);
+  return <ScopedArchiveWorkbench key={scope} {...props} />;
+}
+function ScopedArchiveWorkbench({ mode = 'both', selectedFile, transport, scopeKey = 'offline', vaultId, openArchive = openBrowserArchive }: ArchiveWorkbenchProps) {
+  const [file, setFile] = useState<File | null>(selectedFile ?? null); const [password, setPassword] = useState(''); const [pin, setPin] = useState('');
   const [opened, setOpened] = useState<OpenedPortableArchive | null>(null); const [blob, setBlob] = useState<Blob | null>(null);
   const [busy, setBusy] = useState(''); const [error, setError] = useState(''); const [status, setStatus] = useState('');
   const [context, setContext] = useState(''); const [keyText, setKeyText] = useState(''); const [keyLoaded, setKeyLoaded] = useState(false); const [keyPassphrase, setKeyPassphrase] = useState(''); const [derivation, setDerivation] = useState('');
@@ -15,13 +20,25 @@ export function ArchiveWorkbench({ transport, scopeKey = 'offline', vaultId, ope
   const [legacyCandidates, setLegacyCandidates] = useState<string[]>([]); const [legacyAttribution, setLegacyAttribution] = useState<LegacyAttribution | null>(null);
   const [selected, setSelected] = useState(0); const [plaintext, setPlaintext] = useState<string | null>(null);
   const [allowPartial, setAllowPartial] = useState(false); const [strategy, setStrategy] = useState('skip'); const [target, setTarget] = useState(vaultId ?? '');
+  const [expiredPlanId, setExpiredPlanId] = useState('');
   const [plan, setPlan] = useState<ArchivePlan | null>(null); const [reviewed, setReviewed] = useState(false); const [receipt, setReceipt] = useState<ArchiveReceipt | null>(null);
   const [protect, setProtect] = useState(false); const [exportPassword, setExportPassword] = useState(''); const [confirmPassword, setConfirmPassword] = useState('');
   const operation = useRef<AbortController | null>(null); const epoch = useRef(0); const ring = useRef<PortableKeyring | null>(null); const activeArchive = useRef<OpenedPortableArchive | null>(null); const planRef = useRef<ArchivePlan | null>(null); const keyInput = useRef<HTMLInputElement>(null); const fileInput = useRef<HTMLInputElement>(null);
   const invalidatePlan = () => { const old = planRef.current; planRef.current = null; setPlan(null); setReviewed(false); setReceipt(null); if (old) void transport?.cancel(old.planId).catch(() => {}); };
   const cancel = () => { setLegacyAttribution(null); const pendingCommit = busy === 'Preserving archive in the destination…'; ++epoch.current; operation.current?.abort(); operation.current = null; setBusy(''); setPassword(''); setKeyText(''); setKeyLoaded(false); setKeyPassphrase(''); setDerivation(''); setExportPassword(''); setConfirmPassword(''); ring.current?.lock(); setPlaintext(null); setVerification(null); setStatus(pendingCommit ? 'Stopped waiting for the destination. The import may have committed; retry this reviewed plan to obtain its receipt before starting another import.' : 'Cancelled. No incomplete local result was accepted.'); };
   const clear = () => { cancel(); setLegacyCandidates([]); ring.current?.dispose(); ring.current = null; void activeArchive.current?.close(); activeArchive.current = null; setOpened(null); setBlob(null); setFile(null); if (fileInput.current) fileInput.current.value = ''; if (keyInput.current) keyInput.current.value = ''; setUnlocked([]); setError(''); setStatus(''); invalidatePlan(); };
-  useEffect(() => { clear(); return () => { ++epoch.current; operation.current?.abort(); ring.current?.dispose(); void activeArchive.current?.close(); const old = planRef.current; if (old) void transport?.cancel(old.planId).catch(() => {}); }; }, [scopeKey]); // Account/tenant/session changes invalidate all local secrets and work.
+  useEffect(() => () => {
+    ++epoch.current;
+    operation.current?.abort();
+    ring.current?.dispose();
+    void activeArchive.current?.close();
+    if (planRef.current) void transport?.cancel(planRef.current.planId).catch(() => {});
+  }, [transport]);
+  useEffect(() => {
+    if (!plan) return;
+    const timer = window.setTimeout(() => setExpiredPlanId(plan.planId), Math.max(0, Date.parse(plan.expiresAt) - Date.now()));
+    return () => window.clearTimeout(timer);
+  }, [plan]);
   const run = async (label: string, work: (signal: AbortSignal, current: () => boolean) => Promise<void>) => {
     if (operation.current) return; const controller = new AbortController(); operation.current = controller; const version = ++epoch.current;
     const current = () => version === epoch.current && !controller.signal.aborted;
@@ -64,6 +81,7 @@ export function ArchiveWorkbench({ transport, scopeKey = 'offline', vaultId, ope
     planRef.current = prepared; setPlan(prepared);
   });
   const commit = () => transport && plan && reviewed && run('Preserving archive in the destination…', async (signal, current) => {
+    if (Date.parse(plan.expiresAt) <= Date.now()) throw new PortableCryptoError('plan-expired', 'This review expired. Prepare another import plan.');
     if (opened) validateArchivePlanBinding(opened, plan, { allowPartial });
     const result = await transport.commit(plan.planId, signal);
     if (!current()) return;
@@ -114,20 +132,23 @@ export function ArchiveWorkbench({ transport, scopeKey = 'offline', vaultId, ope
     try { if (current()) saveLocalDownload(new Blob([new Uint8Array(bytes)], { type: 'application/octet-stream' }), name); }
     finally { bytes.fill(0); }
   });
-  return <section className="archive-workbench" aria-label="Original-key archive recovery">
-    <header><h2>Complete vault archives</h2><p>Preserve plain content and encrypted content with its original key generations. Keys and passwords stay in this browser.</p></header>
-    {transport && <details className="archive-panel"><summary>Export {vaultId ? 'this vault' : 'this tenant'}</summary><p>Browser downloads are limited to 128 MiB; use the CLI to stream larger exports. The archive includes plaintext metadata and any plain records. An optional archive password protects the whole download; it does not replace your original vault keys.</p>
+  const ExportSection = mode === 'both' ? 'details' : 'div';
+  return <section className="archive-workbench" aria-label={mode === 'export' ? 'Complete archive export' : 'Original-key archive recovery'}>
+    {mode === 'both' && <header><h2>Complete vault archives</h2><p>Preserve plain content and encrypted content with its original key generations. Keys and passwords stay in this browser.</p></header>}
+    {transport && mode !== 'restore' && <ExportSection className="archive-panel">{mode === 'both' && <summary>Export {vaultId ? 'this vault' : 'this tenant'}</summary>}<p>Browser downloads are limited to 128 MiB; use the CLI to stream larger exports. The archive includes plaintext metadata and any plain records. An optional archive password protects the whole download; it does not replace your original vault keys.</p>
       <label className="archive-check"><input type="checkbox" checked={protect} disabled={!!busy} onChange={e => { setProtect(e.target.checked); setExportPassword(''); setConfirmPassword(''); }} />Protect the entire archive with a password</label>
       {protect && <><label>Archive password<input type="password" autoComplete="new-password" value={exportPassword} onChange={e => setExportPassword(e.target.value)} /></label><label>Confirm archive password<input type="password" autoComplete="new-password" value={confirmPassword} onChange={e => setConfirmPassword(e.target.value)} /></label><p>Browser password archives are limited to 128 MiB. Use the CLI for larger archives.</p></>}
-      <button type="button" disabled={!!busy || (protect && (!exportPassword || exportPassword !== confirmPassword))} onClick={() => void exportArchive()}>Export complete archive</button></details>}
-    <div className="archive-panel"><h3>Inspect and recover</h3>
-      <label>Archive file<input ref={fileInput} type="file" disabled={!!busy} onChange={e => { const selectedFile = e.target.files?.[0] ?? null; clear(); setFile(selectedFile); }} /></label>
+      <details><summary>Export options</summary><label className="archive-check"><input type="checkbox" checked={allowPartial}
+        disabled={!!busy} onChange={e => setAllowPartial(e.target.checked)} />Allow a partial archive with listed omissions</label></details>
+      <button type="button" disabled={!!busy || (protect && (!exportPassword || exportPassword !== confirmPassword))} onClick={() => void exportArchive()}>Export complete archive</button></ExportSection>}
+    {mode !== 'export' && <div className="archive-panel"><h3>Inspect and recover</h3>
+      {!selectedFile && <label>Archive file<input ref={fileInput} type="file" disabled={!!busy} onChange={e => { const selectedFile = e.target.files?.[0] ?? null; clear(); setFile(selectedFile); }} /></label>}
       {file && <p>Selected archive: {file.name}</p>}
       <label>Archive password, if protected<input type="password" autoComplete="off" value={password} disabled={!!busy} onChange={e => setPassword(e.target.value)} /></label>
       <label>Trusted exporter fingerprint, from a separate source receipt<input type="text" spellCheck={false} autoComplete="off" value={pin} maxLength={64} disabled={!!busy || !!opened} onChange={e => setPin(e.target.value)} placeholder="Optional: full 64-character fingerprint" /></label>
       <p className="archive-muted">A signature included in an archive alone does not prove who exported it. Do not use its embedded fingerprint as your independent trust pin.</p>
       <div className="archive-actions"><button type="button" disabled={!file || !!busy} onClick={() => void inspect()}>Inspect archive</button><button type="button" onClick={clear}>Lock and clear</button>{busy && <button type="button" onClick={cancel}>Cancel</button>}</div>
-    </div>
+    </div>}
     {busy && <p role="status" aria-live="polite">{busy}</p>}{error && <p className="archive-error" role="alert">{error}</p>}{status && <p role="status">{status}</p>}
     {opened && <>
       <div className="archive-panel"><h3>{opened.sourceTrust === 'trusted' ? 'Source identity verified' : 'Source identity unverified'}</h3><p>{opened.manifest.preservationState === 'complete' ? 'Complete ciphertext preservation' : 'Partial preservation — some dependencies or content are omitted'}. Every listed member passed its size and hash checks.</p>
@@ -168,7 +189,7 @@ export function ArchiveWorkbench({ transport, scopeKey = 'offline', vaultId, ope
         <label>Conflict strategy<select value={strategy} disabled={!!busy} onChange={e => { invalidatePlan(); setStrategy(e.target.value); }}><option value="skip">Keep existing records</option><option value="merge">Merge missing data</option><option value="overwrite">Overwrite matching records</option></select></label>
         <label className="archive-check"><input type="checkbox" checked={allowPartial} disabled={!!busy} onChange={e => { invalidatePlan(); setAllowPartial(e.target.checked); }} />I accept an explicitly partial archive, including its listed omissions</label>
         <button type="button" disabled={!!busy || (opened.manifest.preservationState === 'partial' && !allowPartial)} onClick={() => void makePlan()}>Prepare import plan</button>
-        {plan && <><h4>Review destination plan</h4><dl><dt>Destination tenant</dt><dd>{plan.destinationTenantId}</dd><dt>Preservation</dt><dd>{plan.preservationState}</dd><dt>Conflicts</dt><dd>{plan.conflicts.length}</dd><dt>Expires</dt><dd>{plan.expiresAt}</dd></dl><details><summary>Vault mapping and conflicts</summary><pre>{JSON.stringify({ mapping: plan.mapping, conflicts: plan.conflicts, omissions: plan.omissions }, null, 2)}</pre></details><label className="archive-check"><input type="checkbox" checked={reviewed} onChange={e => setReviewed(e.target.checked)} />I reviewed this destination, mapping, conflicts and omissions</label><button type="button" disabled={!!busy || !reviewed || plan.preservationState === 'blocked' || plan.preservationState === 'partial' && !allowPartial || Date.parse(plan.expiresAt) <= Date.now()} onClick={() => void commit()}>Commit reviewed import</button></>}
+        {plan && <><h4>Review destination plan</h4><dl><dt>Destination tenant</dt><dd>{plan.destinationTenantId}</dd><dt>Preservation</dt><dd>{plan.preservationState}</dd><dt>Conflicts</dt><dd>{plan.conflicts.length}</dd><dt>Expires</dt><dd>{plan.expiresAt}</dd></dl><details><summary>Vault mapping and conflicts</summary><pre>{JSON.stringify({ mapping: plan.mapping, conflicts: plan.conflicts, omissions: plan.omissions }, null, 2)}</pre></details><label className="archive-check"><input type="checkbox" checked={reviewed} onChange={e => setReviewed(e.target.checked)} />I reviewed this destination, mapping, conflicts and omissions</label><button type="button" disabled={!!busy || !reviewed || plan.preservationState === 'blocked' || plan.preservationState === 'partial' && !allowPartial || expiredPlanId === plan.planId} onClick={() => void commit()}>Commit reviewed import</button></>}
         {receipt && <><p role="status">{receipt.preservationState === 'complete' ? 'Archive preserved' : 'Partial archive preserved'}: {receipt.preservedPayloadCount}/{receipt.requiredPayloadCount} payloads. Destination decryption has not yet been verified.</p><button type="button" onClick={() => saveLocalDownload(new Blob([JSON.stringify(receipt, null, 2)], { type: 'application/json' }), 'knowz-destination-receipt.json')}>Download destination receipt</button></>}
       </div>}
     </>}

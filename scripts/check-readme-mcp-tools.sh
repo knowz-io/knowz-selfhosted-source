@@ -12,8 +12,8 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 TOOLS_SRC="$ROOT/src/Knowz.MCP/Tools/KnowzProxyTools.cs"
 README="$ROOT/README.md"
 VISIBILITY_SRC="$ROOT/src/Knowz.MCP/Config/SelfHostedToolVisibility.cs"
-EXPECTED_DECLARED_COUNT=40
-EXPECTED_HIDDEN_COUNT=14
+EXPECTED_DECLARED_COUNT=50
+EXPECTED_HIDDEN_COUNT=24
 
 fail=0
 err() { echo "FAIL: $*" >&2; fail=1; }

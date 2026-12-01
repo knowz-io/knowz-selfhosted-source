@@ -632,6 +632,20 @@ public class FileStorageServiceTests : IDisposable
     // =============================================
 
     [Fact]
+    public async Task Hidden_comment_attachment_routes_do_not_expose_or_change_the_preserved_owner()
+    {
+        var note = await SeedKnowledge();
+        var comment = await SeedComment(note.Id);
+        var file = await SeedFileRecord();
+        await _svc.AttachToCommentAsync(file.Id, comment.Id);
+        comment.PlatformData = """{"moderationStatus":"Hidden"}""";
+        await _db.SaveChangesAsync();
+        Assert.Empty(await _svc.GetAttachmentsForCommentAsync(comment.Id));
+        Assert.False(await _svc.DetachFromCommentAsync(file.Id, comment.Id));
+        Assert.True(await _db.FileAttachments.AnyAsync(a => a.CommentId == comment.Id && a.FileRecordId == file.Id));
+    }
+
+    [Fact]
     public async Task GetAttachmentsForComment_ReturnsFileMetadataForAttachedFiles()
     {
         var knowledge = await SeedKnowledge();

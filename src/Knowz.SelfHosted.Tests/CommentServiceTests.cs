@@ -67,6 +67,40 @@ public class CommentServiceTests : IDisposable
     // =============================================
 
     [Fact]
+    public async Task Local_and_imported_moderation_survives_sync_export_and_controls_ordinary_reads_and_replies()
+    {
+        var note = await SeedKnowledge();
+        var native = await _svc.AddCommentAsync(note.Id, "native", "author", null, null, default);
+        var legacy = new KnowledgeComment { TenantId = TenantId, KnowledgeId = note.Id, Body = "legacy" };
+        _db.Comments.Add(legacy);
+        var states = new[] { "Approved", "Pending", "Hidden", "Deleted", "FutureState" };
+        var rows = states.Select(status => new KnowledgeComment { TenantId = TenantId, KnowledgeId = note.Id, Body = status,
+            PlatformData = System.Text.Json.JsonSerializer.Serialize(new { moderationStatus = status, preserved = 1 }) }).ToArray();
+        _db.Comments.AddRange(rows);
+        await _db.SaveChangesAsync();
+        var visible = await _svc.ListCommentsAsync(note.Id, default);
+        Assert.Equal(new[] { "Approved", "legacy", "native" }, visible.Select(c => c.Body).Order().ToArray());
+        foreach (var c in rows.Where(c => c.Body != "Approved"))
+        {
+            Assert.Null(await _svc.GetCommentAsync(c.Id, default));
+            Assert.Null(await _svc.AddCommentAsync(note.Id, "reply", "author", c.Id, null, default));
+            Assert.Null(await _svc.UpdateCommentAsync(c.Id, "changed", null, default));
+            Assert.Null(await _svc.DeleteCommentAsync(c.Id, false, default));
+            Assert.Equal(c.Body, VaultScopedExportService.MapComment(c).ExtensionData!["moderationStatus"].GetString());
+        }
+        foreach (var mode in Enum.GetValues<Knowz.SelfHosted.Infrastructure.Services.AttachmentContextRenderMode>())
+        {
+            var context = await Knowz.SelfHosted.Infrastructure.Services.AttachmentContextBuilder.BuildKnowledgeAttachmentContextAsync(_db, note.Id, mode, 10000, default);
+            Assert.Contains("native", context);
+            Assert.DoesNotContain("Hidden", context);
+            Assert.DoesNotContain("FutureState", context);
+        }
+        var nativeRow = await _db.Comments.SingleAsync(c => c.Id == native!.Id);
+        Assert.Equal("Approved", VaultScopedExportService.MapComment(nativeRow).ExtensionData!["moderationStatus"].GetString());
+        Assert.Null(VaultScopedExportService.MapComment(legacy).ExtensionData);
+    }
+
+    [Fact]
     public async Task AddComment_CreatesComment_WithCorrectFields()
     {
         var knowledge = await SeedKnowledge();

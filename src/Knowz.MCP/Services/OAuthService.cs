@@ -85,6 +85,7 @@ public class OAuthService : IOAuthService
     private readonly IDistributedCache _cache;
     private readonly IMcpSessionStore _sessionStore;
     private readonly ILogger<OAuthService> _logger;
+    private readonly bool _failClosed;
 
     private readonly ConcurrentDictionary<string, AuthorizationRequest> _fallbackRequests = new();
     private readonly ConcurrentDictionary<string, AuthorizationCode> _fallbackCodes = new();
@@ -97,11 +98,15 @@ public class OAuthService : IOAuthService
     private const string UserInfoPrefix = "oauth:userinfo:";
     private static readonly TimeSpan RefreshTokenTtl = TimeSpan.FromDays(90);
 
+    /// <summary>How long a rotated refresh token still yields its replacement (lost response / concurrent refresh).</summary>
+    internal static readonly TimeSpan RefreshReuseGrace = TimeSpan.FromSeconds(120);
+
     public OAuthService(IDistributedCache cache, IMcpSessionStore sessionStore, ILogger<OAuthService> logger)
     {
         _cache = cache;
         _sessionStore = sessionStore;
         _logger = logger;
+        _failClosed = SessionStoreFailure.IsFailClosed(cache);
     }
 
     public int AccessTokenExpirySeconds => (int)_sessionStore.SessionTimeout.TotalSeconds;
@@ -134,6 +139,7 @@ public class OAuthService : IOAuthService
         }
         catch (Exception ex)
         {
+            SessionStoreFailure.ThrowIfFailClosed(_failClosed, ex, "oauth.userinfo.get", _logger);
             _logger.LogWarning(ex, "Redis unavailable during TryGetUserInfo, checking fallback");
         }
 
@@ -164,6 +170,7 @@ public class OAuthService : IOAuthService
         }
         catch (Exception ex)
         {
+            SessionStoreFailure.ThrowIfFailClosed(_failClosed, ex, "oauth.userinfo.store", _logger);
             _logger.LogWarning(ex, "Redis unavailable, storing userinfo claims in memory");
             _fallbackUserInfo[key] = new StoredUserInfo { Claims = claims, LastActivity = DateTime.UtcNow };
         }
@@ -201,6 +208,7 @@ public class OAuthService : IOAuthService
         }
         catch (Exception ex)
         {
+            SessionStoreFailure.ThrowIfFailClosed(_failClosed, ex, "oauth.authreq.create", _logger);
             _logger.LogWarning(ex, "Redis unavailable, falling back to in-memory for OAuth request {RequestId}", request.RequestId);
             _fallbackRequests[request.RequestId] = request;
         }
@@ -224,6 +232,7 @@ public class OAuthService : IOAuthService
         }
         catch (Exception ex)
         {
+            SessionStoreFailure.ThrowIfFailClosed(_failClosed, ex, "oauth.authreq.get", _logger);
             _logger.LogWarning(ex, "Redis unavailable during GetAuthorizationRequest, checking fallback");
         }
 
@@ -254,6 +263,7 @@ public class OAuthService : IOAuthService
         }
         catch (Exception ex)
         {
+            SessionStoreFailure.ThrowIfFailClosed(_failClosed, ex, "oauth.authreq.complete", _logger);
             _logger.LogWarning(ex, "Redis unavailable during CompleteAuthorization");
         }
 
@@ -290,6 +300,7 @@ public class OAuthService : IOAuthService
         }
         catch (Exception ex)
         {
+            SessionStoreFailure.ThrowIfFailClosed(_failClosed, ex, "oauth.authcode.store", _logger);
             _logger.LogWarning(ex, "Redis unavailable, falling back to in-memory for auth code");
             _fallbackCodes[code] = authCode;
         }
@@ -314,6 +325,7 @@ public class OAuthService : IOAuthService
         }
         catch (Exception ex)
         {
+            SessionStoreFailure.ThrowIfFailClosed(_failClosed, ex, "oauth.authcode.exchange", _logger);
             _logger.LogWarning(ex, "Redis unavailable during ExchangeCode");
         }
 
@@ -383,6 +395,7 @@ public class OAuthService : IOAuthService
         }
         catch (Exception ex)
         {
+            SessionStoreFailure.ThrowIfFailClosed(_failClosed, ex, "oauth.refresh.create", _logger);
             _logger.LogWarning(ex, "Redis unavailable, storing refresh token in memory");
             _fallbackRefreshTokens[token] = data;
         }
@@ -394,25 +407,28 @@ public class OAuthService : IOAuthService
     public TokenResult? ExchangeRefreshToken(string refreshToken)
     {
         RefreshTokenData? data = null;
+        var fromRedis = false;
 
-        // Try Redis first (get + remove for rotation)
-        // DEBT-2: Non-atomic get-then-delete. Two concurrent refresh requests could both
-        // succeed. Acceptable for single-client MCP sessions; use GETDEL if multi-client.
+        // Read without deleting: the old token is replaced by a short grace record below, not removed,
+        // so a refresh whose response was lost (deploy drain, client crash) or two client processes
+        // refreshing at once (Claude Code sessions sharing one credential) no longer end in
+        // invalid_grant and a forced sign-in (OPS_McpDurableSessions R3).
         try
         {
             var json = _cache.GetString(RefreshTokenPrefix + refreshToken);
             if (json != null)
             {
                 data = JsonSerializer.Deserialize<RefreshTokenData>(json);
-                _cache.Remove(RefreshTokenPrefix + refreshToken);
+                fromRedis = data != null;
             }
         }
         catch (Exception ex)
         {
+            SessionStoreFailure.ThrowIfFailClosed(_failClosed, ex, "oauth.refresh.exchange", _logger);
             _logger.LogWarning(ex, "Redis unavailable during ExchangeRefreshToken");
         }
 
-        // Fallback to in-memory
+        // Fallback to in-memory (only reachable when no Redis is configured)
         if (data == null)
         {
             if (!_fallbackRefreshTokens.TryRemove(refreshToken, out data))
@@ -428,8 +444,53 @@ public class OAuthService : IOAuthService
             return null;
         }
 
+        // Replay inside the grace window: hand back the replacement issued moments ago (still a single
+        // live refresh chain) with a fresh access token for the same key.
+        if (!string.IsNullOrEmpty(data.ReplacedBy))
+        {
+            if (data.RotatedAt is { } rotatedAt && DateTime.UtcNow - rotatedAt <= RefreshReuseGrace)
+            {
+                _logger.LogInformation("Refresh token replayed within the {GraceSeconds}s rotation grace window; returning its replacement",
+                    (int)RefreshReuseGrace.TotalSeconds);
+                return new TokenResult
+                {
+                    AccessToken = IssueOpaqueAccessToken(data.ApiKey, data.Claims),
+                    TokenType = "Bearer",
+                    ExpiresIn = AccessTokenExpirySeconds,
+                    Scope = data.Scope,
+                    RefreshToken = data.ReplacedBy
+                };
+            }
+
+            _logger.LogWarning("Rotated refresh token reused after the grace window");
+            return null;
+        }
+
         // Rotate: create a new refresh token
         var newRefreshToken = CreateRefreshToken(data.ApiKey, data.Scope, data.Claims);
+
+        if (fromRedis)
+        {
+            try
+            {
+                var graceRecord = new RefreshTokenData
+                {
+                    ApiKey = data.ApiKey,
+                    Scope = data.Scope,
+                    Claims = data.Claims,
+                    CreatedAt = data.CreatedAt,
+                    ExpiresAt = data.ExpiresAt,
+                    ReplacedBy = newRefreshToken,
+                    RotatedAt = DateTime.UtcNow
+                };
+                _cache.SetString(RefreshTokenPrefix + refreshToken, JsonSerializer.Serialize(graceRecord),
+                    new DistributedCacheEntryOptions { AbsoluteExpirationRelativeToNow = RefreshReuseGrace });
+            }
+            catch (Exception ex)
+            {
+                SessionStoreFailure.ThrowIfFailClosed(_failClosed, ex, "oauth.refresh.rotate", _logger);
+            }
+        }
 
         _logger.LogInformation("Successfully refreshed token");
 
@@ -553,6 +614,12 @@ public class RefreshTokenData
     public OidcUserClaims? Claims { get; init; }
     public required DateTime CreatedAt { get; init; }
     public required DateTime ExpiresAt { get; init; }
+
+    /// <summary>Set on the grace record left behind after rotation: the refresh token that replaced this one.</summary>
+    public string? ReplacedBy { get; init; }
+
+    /// <summary>When this token was rotated (grace window start).</summary>
+    public DateTime? RotatedAt { get; init; }
 }
 
 public class TokenResult

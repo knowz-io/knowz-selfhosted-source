@@ -31,6 +31,8 @@ public class VaultSyncResult
     /// Users should re-run to continue from the cursor.
     /// </summary>
     public bool Partial { get; set; }
+    public bool ReachedItemLimit { get; set; }
+    public long BytesTransferred { get; set; }
 }
 
 /// <summary>
@@ -75,6 +77,9 @@ public class SyncDeltaImportResult
     /// was reached. The caller uses this to surface a Partial status and preserve cursors.
     /// </summary>
     public bool HitItemCap { get; set; }
+    public int ProcessedKnowledge { get; set; }
+    public bool HasConflicts { get; set; }
+    internal Dictionary<Guid, Guid> KnowledgeMappings { get; } = new();
 }
 
 /// <summary>

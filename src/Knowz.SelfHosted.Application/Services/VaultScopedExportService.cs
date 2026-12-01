@@ -180,7 +180,7 @@ public class VaultScopedExportService
             .Include(k => k.KnowledgeLocations)
             .Include(k => k.KnowledgeEvents)
             .Include(k => k.Tags)
-            .OrderBy(k => k.UpdatedAt)
+            .OrderBy(k => k.UpdatedAt).ThenBy(k => k.Id)
             .AsNoTracking()
             .ToListAsync(ct);
 
@@ -350,7 +350,7 @@ public class VaultScopedExportService
         return dto;
     }
 
-    private static PortableKnowledge MapKnowledge(
+    internal static PortableKnowledge MapKnowledge(
         Knowledge k,
         Guid vaultId,
         IReadOnlyDictionary<Guid, List<PortableKnowledgeRelationship>>? relationshipLookup = null)
@@ -385,7 +385,8 @@ public class VaultScopedExportService
         {
             dto.Relationships = relList;
         }
-        MergePlatformData(k.PlatformData, d => dto.ExtensionData = d);
+        MergePlatformData(k.PlatformData, fields => dto.ExtensionData = fields);
+        PortableKnowledgeLinks.Project(k, dto, dto.LocationIds.ToHashSet(), dto.EventIds.ToHashSet());
         return dto;
     }
 
@@ -424,7 +425,7 @@ public class VaultScopedExportService
         return dto;
     }
 
-    private static PortableKnowledgeComment MapComment(KnowledgeComment c)
+    internal static PortableKnowledgeComment MapComment(KnowledgeComment c)
     {
         var dto = new PortableKnowledgeComment
         {

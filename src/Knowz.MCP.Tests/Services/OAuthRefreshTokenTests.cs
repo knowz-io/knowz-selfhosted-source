@@ -2,7 +2,9 @@ using FluentAssertions;
 using Knowz.MCP.Services;
 using Knowz.MCP.Services.Session;
 using Microsoft.Extensions.Caching.Distributed;
+using Microsoft.Extensions.Caching.Memory;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
 using Moq;
 using System.Text;
 using System.Text.Json;
@@ -79,20 +81,48 @@ public class OAuthRefreshTokenTests
         result.Scope.Should().Be("mcp:read mcp:write");
     }
 
-    // VERIFY-4: Refresh token rotation: old token invalidated after use
+    // VERIFY-4 (OPS_McpDurableSessions R3): rotation leaves a short grace record. A replay inside the
+    // window (lost response, concurrent refresh) gets the same replacement; after the window it is rejected.
     [Fact]
-    public void ExchangeRefreshToken_InvalidatesOldToken()
+    public void ExchangeRefreshToken_ReplayWithinGrace_ReturnsSameReplacement()
     {
         var apiKey = "ukz_test_api_key_12345678";
         var refreshToken = _service.CreateRefreshToken(apiKey, "mcp:read");
 
-        // First exchange should succeed
         var result = _service.ExchangeRefreshToken(refreshToken);
         result.Should().NotBeNull();
 
-        // Second exchange with same token should fail
-        var secondResult = _service.ExchangeRefreshToken(refreshToken);
-        secondResult.Should().BeNull("old refresh token must be invalidated after use");
+        var replay = _service.ExchangeRefreshToken(refreshToken);
+        replay.Should().NotBeNull("a replay inside the grace window must not sign the client out");
+        replay!.RefreshToken.Should().Be(result!.RefreshToken, "the replay keeps a single live refresh chain");
+        _sessionStore.GetApiKey(replay.AccessToken).Should().Be(apiKey);
+    }
+
+    [Fact]
+    public void ExchangeRefreshToken_InvalidatesOldTokenAfterGrace()
+    {
+        var apiKey = "ukz_test_api_key_12345678";
+        var refreshToken = _service.CreateRefreshToken(apiKey, "mcp:read");
+        var result = _service.ExchangeRefreshToken(refreshToken);
+        result.Should().NotBeNull();
+
+        // Age the grace record past the window.
+        var key = "oauth:refresh:" + refreshToken;
+        var grace = JsonSerializer.Deserialize<RefreshTokenData>(_cacheStore[key])!;
+        grace.ReplacedBy.Should().Be(result!.RefreshToken);
+        var aged = new RefreshTokenData
+        {
+            ApiKey = grace.ApiKey,
+            Scope = grace.Scope,
+            Claims = grace.Claims,
+            CreatedAt = grace.CreatedAt,
+            ExpiresAt = grace.ExpiresAt,
+            ReplacedBy = grace.ReplacedBy,
+            RotatedAt = DateTime.UtcNow.AddMinutes(-3)
+        };
+        _cacheStore[key] = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(aged));
+
+        _service.ExchangeRefreshToken(refreshToken).Should().BeNull("a rotated token reused after the grace window is rejected");
     }
 
     // VERIFY-5: Invalid refresh token returns null (would translate to invalid_grant)
@@ -162,53 +192,40 @@ public class OAuthRefreshTokenTests
         capturedOptions!.AbsoluteExpirationRelativeToNow.Should().Be(TimeSpan.FromDays(90));
     }
 
-    // VERIFY-10: In-memory fallback works when Redis unavailable
+    // VERIFY-10 (OPS_McpDurableSessions R2): with Redis configured, a Redis error fails closed
+    // (503 via middleware) instead of writing the token to one copy's memory.
     [Fact]
-    public void RefreshTokenFlow_WorksViaFallback_WhenRedisThrows()
+    public void CreateRefreshToken_FailsClosed_WhenRedisThrows()
     {
-        // Create a new service with a cache that throws
         var failingCache = new Mock<IDistributedCache>();
         failingCache.Setup(c => c.Set(It.IsAny<string>(), It.IsAny<byte[]>(), It.IsAny<DistributedCacheEntryOptions>()))
             .Throws(new Exception("Redis unavailable"));
         failingCache.Setup(c => c.Get(It.IsAny<string>()))
             .Throws(new Exception("Redis unavailable"));
 
+        var service = new OAuthService(failingCache.Object,
+            new McpSessionStore(new Mock<ILogger<McpSessionStore>>().Object), _loggerMock.Object);
+
+        var act = () => service.CreateRefreshToken("ukz_test_api_key_12345678", "mcp:read");
+        act.Should().Throw<SessionStoreUnavailableException>();
+    }
+
+    // VERIFY-10 continued: without Redis (process-memory cache) the refresh flow still works.
+    [Fact]
+    public void RefreshTokenFlow_WorksWithProcessMemoryCache()
+    {
+        var memoryCache = new MemoryDistributedCache(Options.Create(new MemoryDistributedCacheOptions()));
         var sessionStore = new McpSessionStore(new Mock<ILogger<McpSessionStore>>().Object);
-        var service = new OAuthService(failingCache.Object, sessionStore, _loggerMock.Object);
+        var service = new OAuthService(memoryCache, sessionStore, _loggerMock.Object);
 
         var apiKey = "ukz_test_api_key_12345678";
         var refreshToken = service.CreateRefreshToken(apiKey, "mcp:read");
-        refreshToken.Should().NotBeNullOrEmpty();
-
         var result = service.ExchangeRefreshToken(refreshToken);
+
         result.Should().NotBeNull();
         result!.AccessToken.Should().NotBe(apiKey);
         sessionStore.GetApiKey(result.AccessToken).Should().Be(apiKey);
-        result.RefreshToken.Should().NotBeNullOrEmpty();
-    }
-
-    // VERIFY-10 continued: rotation also works via fallback
-    [Fact]
-    public void RefreshTokenRotation_WorksViaFallback_WhenRedisThrows()
-    {
-        var failingCache = new Mock<IDistributedCache>();
-        failingCache.Setup(c => c.Set(It.IsAny<string>(), It.IsAny<byte[]>(), It.IsAny<DistributedCacheEntryOptions>()))
-            .Throws(new Exception("Redis unavailable"));
-        failingCache.Setup(c => c.Get(It.IsAny<string>()))
-            .Throws(new Exception("Redis unavailable"));
-
-        var service = new OAuthService(
-            failingCache.Object,
-            new McpSessionStore(new Mock<ILogger<McpSessionStore>>().Object),
-            _loggerMock.Object);
-
-        var refreshToken = service.CreateRefreshToken("ukz_test_key_123456789", "mcp:read");
-        var result = service.ExchangeRefreshToken(refreshToken);
-        result.Should().NotBeNull();
-
-        // Old token should be invalidated even in fallback mode
-        var secondResult = service.ExchangeRefreshToken(refreshToken);
-        secondResult.Should().BeNull("old token must be invalidated even in fallback mode");
+        result.RefreshToken.Should().NotBeNullOrEmpty().And.NotBe(refreshToken);
     }
 
     // Additional: TokenResult has RefreshToken property

@@ -8,9 +8,16 @@ public class SseConnection
 {
     public required string ConnectionId { get; init; }
     public required string ApiKey { get; init; }
+
+    /// <summary><see cref="SseStreamOwner.For"/> of <see cref="ApiKey"/>; /message callers must match it.</summary>
+    public string Owner => _owner ??= SseStreamOwner.For(ApiKey);
+    private string? _owner;
     public required Stream ResponseStream { get; init; }
     public DateTime LastActivity { get; set; }
     public CancellationTokenSource CancellationToken { get; init; } = new();
+
+    /// <summary>Serializes writes: keep-alives, local messages and relayed messages share one stream.</summary>
+    public SemaphoreSlim WriteLock { get; } = new(1, 1);
 }
 
 public interface ISseConnectionManager
@@ -19,6 +26,7 @@ public interface ISseConnectionManager
     void RemoveConnection(string connectionId);
     SseConnection? GetConnection(string connectionId);
     Task SendMessageAsync(string connectionId, string eventType, object data, CancellationToken cancellationToken = default);
+    Task SendSerializedAsync(string connectionId, string eventType, string json, CancellationToken cancellationToken = default);
     Task SendKeepAliveAsync(string connectionId, CancellationToken cancellationToken = default);
 }
 
@@ -54,7 +62,10 @@ public class SseConnectionManager : ISseConnectionManager
         return connection;
     }
 
-    public async Task SendMessageAsync(string connectionId, string eventType, object data, CancellationToken cancellationToken = default)
+    public Task SendMessageAsync(string connectionId, string eventType, object data, CancellationToken cancellationToken = default)
+        => SendSerializedAsync(connectionId, eventType, JsonSerializer.Serialize(data), cancellationToken);
+
+    public async Task SendSerializedAsync(string connectionId, string eventType, string json, CancellationToken cancellationToken = default)
     {
         var connection = GetConnection(connectionId);
         if (connection == null)
@@ -65,12 +76,19 @@ public class SseConnectionManager : ISseConnectionManager
 
         try
         {
-            var json = JsonSerializer.Serialize(data);
             var message = $"event: {eventType}\ndata: {json}\n\n";
             var bytes = Encoding.UTF8.GetBytes(message);
 
-            await connection.ResponseStream.WriteAsync(bytes, cancellationToken);
-            await connection.ResponseStream.FlushAsync(cancellationToken);
+            await connection.WriteLock.WaitAsync(cancellationToken);
+            try
+            {
+                await connection.ResponseStream.WriteAsync(bytes, cancellationToken);
+                await connection.ResponseStream.FlushAsync(cancellationToken);
+            }
+            finally
+            {
+                connection.WriteLock.Release();
+            }
 
             connection.LastActivity = DateTime.UtcNow;
             _logger.LogDebug("Sent SSE message to {ConnectionId}: {EventType}", connectionId, eventType);
@@ -93,8 +111,16 @@ public class SseConnectionManager : ISseConnectionManager
         try
         {
             var message = Encoding.UTF8.GetBytes(": keep-alive\n\n");
-            await connection.ResponseStream.WriteAsync(message, cancellationToken);
-            await connection.ResponseStream.FlushAsync(cancellationToken);
+            await connection.WriteLock.WaitAsync(cancellationToken);
+            try
+            {
+                await connection.ResponseStream.WriteAsync(message, cancellationToken);
+                await connection.ResponseStream.FlushAsync(cancellationToken);
+            }
+            finally
+            {
+                connection.WriteLock.Release();
+            }
 
             connection.LastActivity = DateTime.UtcNow;
         }

@@ -76,13 +76,16 @@ public sealed class FileSyncPhysicalPullTests
             var validator = Substitute.For<IUrlValidator>(); validator.ValidatePlatformUrl(Arg.Any<string>()).Returns(new UrlValidationResult(true,null));
             var credentials = new PlatformSyncCredentialResolver(factory,protection,validator,db,NullLogger<PlatformSyncCredentialResolver>.Instance);
             var result = await new FileSyncService(db,tenant,storage,credentials,NullLogger<FileSyncService>.Instance).SyncFilesAsync(link);
-            if (fault != "none")
+            // A populated logical ID is immutable even when its original file has no owner
+            // in the selected vault. Pull leaves a conflicting physical pointer intact.
+            var preserved = fault != "none" || previouslyMapped;
+            if (preserved)
             {
                 Assert.False(result.Success); Assert.NotEmpty(result.Errors); Assert.Equal(0,result.Downloaded);
                 Assert.Equal(oldBlob, (await db.ShFileObjectReferences.SingleAsync()).BlobStorageId);
             }
             else { Assert.True(result.Success, string.Join("; ",result.Errors)); Assert.Empty(result.Errors); Assert.Equal(1,result.Downloaded); Assert.Equal(0,result.Uploaded); }
-            var expected = fault == "none" ? bytes : old;
+            var expected = preserved ? old : bytes;
             var ordinary = new FileStorageService(storage,new SelfHostedRepository<FileRecord>(db),db,tenant,NullLogger<FileStorageService>.Instance);
             var download = await ordinary.DownloadAsync(fileId); Assert.NotNull(download);
             await using (var stream = download.Value.stream) { using var read = new MemoryStream(); await stream.CopyToAsync(read); Assert.Equal(expected,read.ToArray()); }
@@ -104,7 +107,7 @@ public sealed class FileSyncPhysicalPullTests
         {
             Assert.Equal(HttpMethod.Get,request.Method);
             if (request.RequestUri!.AbsolutePath.EndsWith("/manifest",StringComparison.Ordinal))
-                return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(JsonSerializer.Serialize(new { data = new { files = new[] { new { fileRecordId = fileId, fileName = "download.txt", contentType = "text/plain", sizeBytes = bytes.Length + (fault == "bad-length" ? 1 : 0), updatedAt = DateTime.UtcNow } } } }),Encoding.UTF8,"application/json") };
+                return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(JsonSerializer.Serialize(new { success = true, data = new { files = new[] { new { fileRecordId = fileId, attachments = Array.Empty<object>(), fileName = "download.txt", contentType = "text/plain", sizeBytes = bytes.Length + (fault == "bad-length" ? 1 : 0), updatedAt = DateTime.UtcNow } } } }),Encoding.UTF8,"application/json") };
             Assert.EndsWith(fileId.ToString("D"),request.RequestUri.AbsolutePath);
             await beforeDownload();
             return new HttpResponseMessage(fault == "http-failure" ? HttpStatusCode.NotFound : HttpStatusCode.OK) { Content = new ByteArrayContent(bytes) };

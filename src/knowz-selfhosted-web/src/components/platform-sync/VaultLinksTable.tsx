@@ -523,11 +523,13 @@ function RunResultBanner({
           <>
             {isPartial && (
               <p className="font-medium">
-                Stopped at the {ITEMS_PER_RUN}-item limit. Run again to continue from where
-                it left off.
+                {banner.result.reachedItemLimit
+                  ? `Stopped at the ${ITEMS_PER_RUN}-item limit. Run again to continue from where it left off.`
+                  : 'Transfer incomplete. Review the details before running again.'}
               </p>
             )}
             <p>{formatRunCounts(banner.result)}</p>
+            {banner.result.bytesTransferred != null && <p>{banner.result.bytesTransferred.toLocaleString()} bytes transferred</p>}
             {skipReasons.length > 0 && (
               <ul
                 data-testid="sync-run-skip-reasons"

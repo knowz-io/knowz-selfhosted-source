@@ -3,11 +3,15 @@ using Knowz.MCP.Endpoints;
 using Knowz.MCP.Middleware;
 using Knowz.MCP.Services;
 using Knowz.MCP.Services.Session;
+using Knowz.MCP.Services.Health;
+using Knowz.MCP.Services.Lifecycle;
 using Knowz.MCP.Tools;
 using Microsoft.ApplicationInsights.Channel;
 using Microsoft.ApplicationInsights.Extensibility;
 using ModelContextProtocol.AspNetCore;
 using ModelContextProtocol.Protocol;
+using Microsoft.Extensions.Caching.StackExchangeRedis;
+using StackExchange.Redis;
 
 var builder = WebApplication.CreateBuilder(args);
 
@@ -77,6 +81,29 @@ else
     builder.Services.AddSingleton<IMcpSessionStore, RedisMcpSessionStore>();
 }
 
+// OPS_ZeroDowntimeDeploys R17: production runs two MCP copies. With Redis, one multiplexer per copy
+// serves the distributed cache (OAuth, sessions, SSO state), the legacy-SSE relay and the readiness
+// probe. AbortOnConnectFail=false: a copy starts while Redis is down and reports not-ready instead.
+if (!string.IsNullOrWhiteSpace(redisConnection))
+{
+    var redisOptions = ConfigurationOptions.Parse(redisConnection);
+    redisOptions.AbortOnConnectFail = false;
+    builder.Services.AddSingleton<IConnectionMultiplexer>(_ => ConnectionMultiplexer.Connect(redisOptions));
+    builder.Services.AddOptions<RedisCacheOptions>().Configure<IServiceProvider>((options, sp) =>
+        options.ConnectionMultiplexerFactory = () => Task.FromResult(sp.GetRequiredService<IConnectionMultiplexer>()));
+    builder.Services.AddSingleton<ISharedStateReadinessProbe, RedisSharedStateReadinessProbe>();
+    builder.Services.AddSingleton<ISseMessageRelay, RedisSseMessageRelay>();
+}
+else
+{
+    builder.Services.AddSingleton<ISharedStateReadinessProbe, InMemorySharedStateReadinessProbe>();
+    builder.Services.AddSingleton<ISseMessageRelay, InProcessSseMessageRelay>();
+}
+
+// OPS_ZeroDowntimeDeploys R9/R17: drain on SIGTERM (readiness 503, Knowz:Shutdown:DrainDelaySeconds with
+// Connection: close, ShutdownTimeout 90 s so in-flight tool calls finish).
+builder.Services.AddMcpGracefulShutdown(builder.Configuration);
+
 builder.Services.AddSingleton<IActiveSessionTracker, ActiveSessionTracker>();
 builder.Services.AddHostedService<SessionCleanupBackgroundService>();
 
@@ -85,6 +112,8 @@ builder.Services.AddMcpBackend(builder.Configuration);
 
 // Register SDK tools
 builder.Services.AddScoped<KnowzProxyTools>();
+
+var toolsListTtl = McpProtocolSetup.ResolveToolsListTtl(builder.Configuration);
 
 // Add MCP Server with HTTP Transport using official SDK
 builder.Services
@@ -96,64 +125,19 @@ builder.Services
             Version = "2.0.0"
         };
     })
-    .WithHttpTransport(options =>
-    {
-        // Idle timeout before MCP SDK closes the session (7 days — survives weekends)
-        options.IdleTimeout = TimeSpan.FromDays(7);
-
-        // Session handler - stores API key in session store for access during tool invocations
-        options.RunSessionHandler = async (context, server, cancellationToken) =>
-        {
-            var logger = context.RequestServices.GetRequiredService<ILogger<Program>>();
-            var sessionStore = context.RequestServices.GetRequiredService<IMcpSessionStore>();
-            var sessionTracker = context.RequestServices.GetRequiredService<IActiveSessionTracker>();
-            var apiKey = context.Items["ApiKey"] as string;
-
-            // Get or generate session ID
-            var sessionId = context.Request.Headers["Mcp-Session-Id"].FirstOrDefault()
-                           ?? context.Response.Headers["Mcp-Session-Id"].FirstOrDefault()
-                           ?? Guid.NewGuid().ToString();
-
-            // Track this session so the middleware knows the SDK recognizes it
-            // (prevents 404 after container deployments)
-            sessionTracker.Track(sessionId);
-
-            // Store session ID in HttpContext for tool access
-            context.Items["McpSessionId"] = sessionId;
-
-            // Store API key in session store for cross-request access
-            if (!string.IsNullOrWhiteSpace(apiKey))
-            {
-                sessionStore.StoreApiKey(sessionId, apiKey);
-
-                // Cookie fallback for clients that don't send Mcp-Session-Id on subsequent requests
-                context.Response.Cookies.Append("mcp_session", sessionId, new CookieOptions
-                {
-                    HttpOnly = true,
-                    Secure = true,
-                    SameSite = SameSiteMode.None, // Required for cross-origin MCP clients
-                    MaxAge = OAuthService.SessionCookieMaxAge
-                });
-
-                logger.LogInformation("MCP session {SessionId} started with authenticated user", sessionId);
-            }
-            else
-            {
-                logger.LogWarning("MCP session {SessionId} started without authentication", sessionId);
-            }
-
-            try
-            {
-                await server.RunAsync(cancellationToken);
-            }
-            finally
-            {
-                sessionTracker.Remove(sessionId);
-                logger.LogInformation("MCP session {SessionId} ended", sessionId);
-            }
-        };
-    })
-    .WithTools<KnowzProxyTools>();
+    // Session mode, idle timeout and the per-request session handler: Config/McpTransportSetup.cs
+    .WithHttpTransport(McpTransportSetup.Configure)
+    .WithTools<KnowzProxyTools>()
+    // MCP_SkillsExtension (SEP-2640): serve embedded Knowz playbooks over io.modelcontextprotocol/skills
+    // with deterministic ordering and 2026-07-28 private cache hints matching tools/list.
+    .AddKnowzMcpSkills(builder.Configuration, toolsListTtl)
+    // MCP_Protocol_2026_07_28: deterministic tools/list order for every revision, plus a private cache hint
+    // (ttlMs / cacheScope) for 2026-07-28 clients so they stop re-listing before every turn.
+    .WithRequestFilters(filters => filters.AddListToolsFilter(next => async (request, cancellationToken) =>
+        McpProtocolSetup.ApplyToolsListPolicy(
+            await next(request, cancellationToken),
+            request.JsonRpcRequest.Context?.ProtocolVersion,
+            toolsListTtl)));
 
 // MCP_SelfHostedToolContract R1/R3: in self-hosted mode the advertised tool list is filtered to
 // what Knowz.SelfHosted.API can actually run, and three descriptions are replaced with SH-true
@@ -171,6 +155,8 @@ builder.Services.AddCors(options =>
         policy.WithOrigins(
             "https://knowz.io", "https://dev.knowz.io",
             "https://mcp.knowz.io", "https://mcp.dev.knowz.io",
+            "https://knowz.cloud", "https://app.knowz.cloud", "https://mcp.knowz.cloud",
+            "https://app.knowz.io", "https://knowzai.com", "https://app.knowzai.com",
             "http://localhost:3000", "http://localhost:5173", "http://localhost:8080"
         ).AllowAnyMethod().AllowAnyHeader().AllowCredentials();
     });
@@ -178,26 +164,27 @@ builder.Services.AddCors(options =>
 
 var app = builder.Build();
 
+if (string.IsNullOrWhiteSpace(redisConnection))
+{
+    // OPS_McpDurableSessions: without Redis, OAuth refresh tokens and sessions die with the process.
+    app.Logger.LogWarning(
+        "No Redis connection string (Redis__ConnectionString): MCP OAuth tokens and sessions are held in memory " +
+        "and every client must sign in again after a restart.");
+}
+
+// While draining, every response carries Connection: close so the router moves to the other copy.
+app.UseMcpDrainConnectionClose();
+
 app.UseCors();
+
+// OPS_McpDurableSessions R2: a Redis error in the session/OAuth store answers 503 + Retry-After, never 401.
+app.UseMiddleware<SessionStoreUnavailableMiddleware>();
 
 // Auth middleware extracts API key and stores in HttpContext.Items["ApiKey"]
 app.UseMiddleware<McpAuthMiddleware>();
 
-// Defensive: ensure Mcp-Session-Id is in response headers for clients that need it.
-// The SDK should set this, but some versions/response types may not include it.
-app.Use(async (context, next) =>
-{
-    context.Response.OnStarting(() =>
-    {
-        if (context.Items.TryGetValue("McpSessionId", out var sid) && sid != null)
-        {
-            if (!context.Response.Headers.ContainsKey("Mcp-Session-Id"))
-                context.Response.Headers["Mcp-Session-Id"] = sid.ToString();
-        }
-        return Task.CompletedTask;
-    });
-    await next();
-});
+// Defensive: ensure Mcp-Session-Id is in response headers (the stateless SDK never sets it).
+app.UseMcpSessionIdEcho();
 
 // Map MCP endpoint using official SDK (replaces manual JSON-RPC handling)
 app.MapMcp("/mcp");

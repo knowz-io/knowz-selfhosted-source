@@ -10,8 +10,16 @@ public static class LegacySseEndpoints
 {
     public static WebApplication MapLegacySseEndpoints(this WebApplication app)
     {
-        // Legacy SSE endpoint - MCP 2024-11-05 spec compliant (keep for backwards compatibility)
-        app.MapGet("/sse", async (HttpContext context, ISseConnectionManager connectionManager) =>
+        // Legacy SSE endpoint - MCP 2024-11-05 spec compliant (keep for backwards compatibility).
+        // OPS_ZeroDowntimeDeploys R17: the stream subscribes to the cross-copy relay so a /message POST
+        // that lands on another MCP copy still reaches it, and the loop ends on ApplicationStopping so
+        // the client reconnects to the surviving copy instead of holding this one's shutdown open.
+        app.MapGet("/sse", async (
+            HttpContext context,
+            ISseConnectionManager connectionManager,
+            ISseMessageRelay relay,
+            IHostApplicationLifetime lifetime,
+            ILoggerFactory loggerFactory) =>
         {
             var apiKey = context.GetApiKey();
             if (apiKey == null)
@@ -38,6 +46,11 @@ public static class LegacySseEndpoints
 
             connectionManager.AddConnection(sessionId, connection);
 
+            using var streamLifetime = CancellationTokenSource.CreateLinkedTokenSource(
+                context.RequestAborted, lifetime.ApplicationStopping);
+            var streamToken = streamLifetime.Token;
+            IAsyncDisposable? subscription = null;
+
             // MCP 2024-11-05 spec: Send endpoint event with POST URL
             var scheme = context.Request.Headers["X-Forwarded-Proto"].FirstOrDefault()
                          ?? (context.Request.IsHttps ? "https" : "http");
@@ -45,21 +58,37 @@ public static class LegacySseEndpoints
                        ?? context.Request.Host.ToString();
             var endpointUrl = $"{scheme}://{host}/message?sessionId={sessionId}";
 
-            var endpointBytes = Encoding.UTF8.GetBytes($"event: endpoint\ndata: {endpointUrl}\n\n");
-            await context.Response.Body.WriteAsync(endpointBytes);
-            await context.Response.Body.FlushAsync();
-
             try
             {
-                while (!context.RequestAborted.IsCancellationRequested)
+                try
                 {
-                    await Task.Delay(TimeSpan.FromSeconds(30), context.RequestAborted);
-                    await connectionManager.SendKeepAliveAsync(sessionId, context.RequestAborted);
+                    subscription = await relay.SubscribeAsync(
+                        sessionId,
+                        connection.Owner,
+                        (eventType, json) => connectionManager.SendSerializedAsync(sessionId, eventType, json, streamToken),
+                        streamToken);
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    // Redis unreachable: serve this stream locally only. /message POSTs that land on this
+                    // copy still reach it; ones routed to another copy get 404 until Redis is back.
+                    loggerFactory.CreateLogger(typeof(LegacySseEndpoints)).LogWarning(ex,
+                        "Cross-copy SSE relay unavailable for session {SessionId}; delivering locally only", sessionId);
+                }
+
+                await connectionManager.SendSerializedAsync(sessionId, "endpoint", endpointUrl, streamToken);
+
+                while (!streamToken.IsCancellationRequested)
+                {
+                    await Task.Delay(TimeSpan.FromSeconds(30), streamToken);
+                    await connectionManager.SendKeepAliveAsync(sessionId, streamToken);
                 }
             }
             catch (OperationCanceledException) { }
             finally
             {
+                if (subscription != null)
+                    await subscription.DisposeAsync();
                 connectionManager.RemoveConnection(sessionId);
             }
         });
@@ -68,8 +97,11 @@ public static class LegacySseEndpoints
         app.MapPost("/message", async (
             HttpContext context,
             ISseConnectionManager connectionManager,
-            IMcpApiProxyService proxyService) =>
+            ISseMessageRelay relay,
+            IMcpApiProxyService proxyService,
+            ILoggerFactory loggerFactory) =>
         {
+            var logger = loggerFactory.CreateLogger(typeof(LegacySseEndpoints));
             var apiKey = context.GetApiKey();
             if (apiKey == null)
             {
@@ -82,8 +114,12 @@ public static class LegacySseEndpoints
                 return Results.BadRequest(new { error = "Missing sessionId" });
             }
 
-            var connection = connectionManager.GetConnection(sessionId);
-            if (connection == null)
+            // The stream may be held by this copy or (behind the round-robin router) by another one, and
+            // only its owner may post to it. A stream owned by another key answers exactly like an unknown
+            // session (404), so session ids cannot be probed. Checked BEFORE the tool call runs.
+            var owner = SseStreamOwner.For(apiKey);
+            bool HeldLocally() => SseStreamOwner.Matches(connectionManager.GetConnection(sessionId)?.Owner, owner);
+            if (!HeldLocally() && !await IsLiveOnAnyCopyAsync(relay, sessionId, owner, logger, context.RequestAborted))
             {
                 return Results.NotFound(new { error = "Session not found or expired" });
             }
@@ -98,37 +134,92 @@ public static class LegacySseEndpoints
                 return Results.BadRequest(new { error = "Invalid JSON" });
             }
 
-            var method = request?.GetProperty("method").GetString();
+            if (request is not { ValueKind: JsonValueKind.Object } ||
+                !request.Value.TryGetProperty("method", out var methodElement) ||
+                methodElement.ValueKind != JsonValueKind.String)
+            {
+                return Results.BadRequest(new { error = "Invalid JSON-RPC message" });
+            }
+
+            var method = methodElement.GetString();
             var requestParams = request?.TryGetProperty("params", out var p) == true ? p : (JsonElement?)null;
 
-            var result = await proxyService.ProxyRequestAsync<JsonElement?, object>(
-                method ?? "",
-                requestParams,
-                apiKey,
-                context.RequestAborted);
-
-            object? requestId = null;
-            if (request?.TryGetProperty("id", out var idElement) == true)
+            // MCP_Protocol_2026_07_28 R7: a notification (no id: notifications/initialized, notifications/cancelled,
+            // ...) gets no response and is not forwarded. The API has no route for them, so forwarding produced a
+            // 404 upstream and a stray `id: null` message on the client's stream.
+            if (!request.Value.TryGetProperty("id", out var idElement))
             {
-                requestId = idElement.ValueKind switch
-                {
-                    JsonValueKind.String => idElement.GetString(),
-                    JsonValueKind.Number => idElement.GetInt64(),
-                    _ => null
-                };
+                return Results.Accepted();
             }
+
+            // JSON-RPC ids are strings, numbers or null. Reject anything else BEFORE the tool runs; a valid id is
+            // echoed back exactly as sent (a fractional id used to throw in GetInt64 after the call had run).
+            if (idElement.ValueKind is not (JsonValueKind.String or JsonValueKind.Number or JsonValueKind.Null))
+            {
+                return Results.BadRequest(new { error = "Invalid JSON-RPC id" });
+            }
+
+            // ping is part of every handshake-era revision and needs no backend: answer it here.
+            object? result = string.Equals(method, "ping", StringComparison.Ordinal)
+                ? new { }
+                : await proxyService.ProxyRequestAsync<JsonElement?, object>(
+                    method ?? "",
+                    requestParams,
+                    apiKey,
+                    context.RequestAborted);
 
             var response = new
             {
                 jsonrpc = "2.0",
-                id = requestId,
+                id = idElement.Clone(),
                 result
             };
 
-            await connectionManager.SendMessageAsync(sessionId, "message", response);
-            return Results.Accepted();
+            // Residual window: if the stream closes (client gone, holder copy stopping) between the check
+            // above and this delivery, the tool call has run but its response is dropped and the client gets
+            // 404. A client that retries re-runs the call: execution is at-least-once, as before this change
+            // for a stream dropped mid-call.
+            var json = JsonSerializer.Serialize(response);
+            if (HeldLocally())
+            {
+                await connectionManager.SendSerializedAsync(sessionId, "message", json);
+                return Results.Accepted();
+            }
+
+            return await PublishToAnyCopyAsync(relay, sessionId, owner, json, logger, context.RequestAborted)
+                ? Results.Accepted()
+                : Results.NotFound(new { error = "Session not found or expired" });
         });
 
         return app;
+    }
+
+    // Redis errors degrade to local-only delivery (404 for streams held elsewhere), never a 500.
+    private static async Task<bool> IsLiveOnAnyCopyAsync(
+        ISseMessageRelay relay, string sessionId, string owner, ILogger logger, CancellationToken cancellationToken)
+    {
+        try
+        {
+            return await relay.IsSessionLiveAsync(sessionId, owner, cancellationToken);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            logger.LogWarning(ex, "Cross-copy SSE relay unavailable checking session {SessionId}; local streams only", sessionId);
+            return false;
+        }
+    }
+
+    private static async Task<bool> PublishToAnyCopyAsync(
+        ISseMessageRelay relay, string sessionId, string owner, string json, ILogger logger, CancellationToken cancellationToken)
+    {
+        try
+        {
+            return await relay.PublishAsync(sessionId, owner, "message", json, cancellationToken);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            logger.LogWarning(ex, "Cross-copy SSE relay unavailable delivering to session {SessionId}", sessionId);
+            return false;
+        }
     }
 }

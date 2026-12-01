@@ -20,7 +20,7 @@ public interface IVaultSyncOrchestrator
     /// <summary>
     /// List all vault sync links.
     /// </summary>
-    Task<List<VaultSyncStatusDto>> ListLinksAsync(CancellationToken ct = default);
+    Task<List<VaultSyncStatusDto>> ListLinksAsync(CancellationToken ct = default, IReadOnlyCollection<Guid>? readableVaults = null);
 
     /// <summary>
     /// Establish a new sync link between a local vault and a platform vault.

@@ -67,6 +67,9 @@ public sealed class HostedConnectorCallbackPolicy
         // the bounding rule above the cursor.com apex is deliberately absent — if a deployment
         // ever needs it, add it via MCP:HostedConnectorCallbacks rather than here.
         "https://www.cursor.com/agents/mcp/oauth/callback",
+        // Google documents separate callbacks for desktop and remote Marketplace plugins.
+        "https://antigravity.google/oauth-callback",
+        "https://antigravity.google.com/oauth/callback",
     };
 
     private readonly List<CallbackPattern> _patterns;

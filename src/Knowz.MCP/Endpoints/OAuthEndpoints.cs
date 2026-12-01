@@ -24,6 +24,8 @@ public static class OAuthEndpoints
                 response_types_supported = new[] { "code" },
                 grant_types_supported = new[] { "authorization_code", "client_credentials", "refresh_token" },
                 code_challenge_methods_supported = new[] { "S256" },
+                // RFC 9207 (adopted by MCP 2026-07-28): every authorization response carries iss.
+                authorization_response_iss_parameter_supported = true,
                 token_endpoint_auth_methods_supported = new[] { "client_secret_post", "client_secret_basic", "none" },
                 // openid/email are identity scopes served by /oauth/userinfo. The protected-resource
                 // metadata below deliberately stays mcp:* only — those are the RESOURCE's scopes.
@@ -75,6 +77,7 @@ public static class OAuthEndpoints
                 scopes_supported = new[] { "openid", "email", "mcp:read", "mcp:write" },
                 claims_supported = new[] { "sub", "email", "email_verified" },
                 code_challenge_methods_supported = new[] { "S256" },
+                authorization_response_iss_parameter_supported = true,
                 token_endpoint_auth_methods_supported = new[] { "client_secret_post", "client_secret_basic", "none" }
             });
         });
@@ -466,7 +469,8 @@ public static class OAuthEndpoints
                 return Results.Content(errorHtml, "text/html");
             }
 
-            var redirectUrl = $"{authRequest.RedirectUri}?code={Uri.EscapeDataString(code)}&state={Uri.EscapeDataString(authRequest.State)}";
+            var redirectUrl = OAuthAuthorizationResponse.BuildRedirect(
+                authRequest.RedirectUri, code, authRequest.State, ApiKeyValidator.GetBaseUrl(context));
 
             return Results.Redirect(redirectUrl);
         });
@@ -494,7 +498,7 @@ public static class OAuthEndpoints
                     client_id = clientId,
                     client_name = clientName,
                     redirect_uris = redirectUris,
-                    grant_types = new[] { "authorization_code" },
+                    grant_types = new[] { "authorization_code", "refresh_token" },
                     response_types = new[] { "code" },
                     token_endpoint_auth_method = "none",
                     client_id_issued_at = issuedAt,
@@ -526,9 +530,14 @@ public static class OAuthEndpoints
                 return Results.BadRequest(new { error = "Authorization request not found or expired" });
 
             var baseUrl = ApiKeyValidator.GetBaseUrl(context);
-            var callbackUrl = $"{baseUrl}/oauth/sso/callback";
+            // Identity providers match redirect_uri exactly. The server answers on several host aliases
+            // (mcp.knowz.io, mcp.knowz.cloud, ...), so a per-host callback breaks sign-in on every alias that
+            // is not registered with Google/Entra (#1566). When MCP:SsoCallbackBaseUrl is set, every flow
+            // uses that one registered callback; the originating host stays the RFC 9207 issuer.
+            var configuration = context.RequestServices.GetRequiredService<IConfiguration>();
+            var callbackUrl = BuildSsoCallbackUrl(configuration["MCP:SsoCallbackBaseUrl"], baseUrl);
 
-            var result = await mcpSSOService.StartSSOFlowAsync(provider, requestId, callbackUrl);
+            var result = await mcpSSOService.StartSSOFlowAsync(provider, requestId, callbackUrl, baseUrl);
             if (!result.Success)
                 return Results.BadRequest(new { error = result.ErrorMessage });
 
@@ -588,11 +597,33 @@ public static class OAuthEndpoints
                 return Results.Content(errorHtml, "text/html");
             }
 
-            var redirectUrl = $"{authRequest.RedirectUri}?code={Uri.EscapeDataString(authCode)}&state={Uri.EscapeDataString(authRequest.State)}";
+            // The issuer is the host the client discovered (where the flow started), which may differ from
+            // the canonical callback host this request arrived on.
+            var issuer = string.IsNullOrEmpty(result.IssuerBaseUrl) ? baseUrl : result.IssuerBaseUrl;
+            var redirectUrl = OAuthAuthorizationResponse.BuildRedirect(authRequest.RedirectUri, authCode, authRequest.State, issuer);
             return Results.Redirect(redirectUrl);
         });
 
         return app;
+    }
+
+    /// <summary>
+    /// The redirect_uri sent to the identity provider. A configured absolute https (or http for local dev)
+    /// MCP:SsoCallbackBaseUrl wins so every host alias uses one registered callback; otherwise the
+    /// request's own base URL (previous behaviour, used by portable/self-hosted installs).
+    /// </summary>
+    internal static string BuildSsoCallbackUrl(string? configuredBaseUrl, string requestBaseUrl)
+    {
+        var baseUrl = requestBaseUrl;
+        if (!string.IsNullOrWhiteSpace(configuredBaseUrl) &&
+            Uri.TryCreate(configuredBaseUrl.Trim(), UriKind.Absolute, out var configured) &&
+            (configured.Scheme == Uri.UriSchemeHttps || configured.Scheme == Uri.UriSchemeHttp) &&
+            string.IsNullOrEmpty(configured.Query) && string.IsNullOrEmpty(configured.Fragment))
+        {
+            baseUrl = configured.GetLeftPart(UriPartial.Path);
+        }
+
+        return $"{baseUrl.TrimEnd('/')}/oauth/sso/callback";
     }
 
     /// <summary>Who a validated API key belongs to, as far as the backend told us.</summary>
@@ -697,6 +728,24 @@ public static class OAuthEndpoints
         };
     }
 
+    private static bool IsIPv6LoopbackRedirect(Uri uri)
+    {
+        var original = uri.OriginalString;
+        if (uri.HostNameType != UriHostNameType.IPv6 || uri.IdnHost != "::1" ||
+            !original.StartsWith("http://[", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        // Uri can normalize the text after a closing bracket into the path. Check the
+        // original authority boundary before treating the parsed address as loopback.
+        var afterAddress = original.AsSpan(original.IndexOf(']') + 1);
+        var pathStart = afterAddress.IndexOfAny('/', '?', '#');
+        var port = pathStart < 0 ? afterAddress : afterAddress[..pathStart];
+        return port.IsEmpty || (port[0] == ':' && port.Length > 1 &&
+            port[1..].IndexOfAnyExceptInRange('0', '9') < 0);
+    }
+
     /// <summary>
     /// Validates redirect URIs per RFC 8252: allows loopback redirects (§7.3)
     /// and private-use URI schemes for native apps (§7.1).
@@ -728,7 +777,8 @@ public static class OAuthEndpoints
         // Loopback redirects (RFC 8252 §7.3)
         if (uri.Scheme == Uri.UriSchemeHttp &&
             (uri.Host.Equals("localhost", StringComparison.OrdinalIgnoreCase) ||
-             uri.Host.Equals("127.0.0.1", StringComparison.OrdinalIgnoreCase)))
+             uri.Host.Equals("127.0.0.1", StringComparison.OrdinalIgnoreCase) ||
+             IsIPv6LoopbackRedirect(uri)))
         {
             return true;
         }

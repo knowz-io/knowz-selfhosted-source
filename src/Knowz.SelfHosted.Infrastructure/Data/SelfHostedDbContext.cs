@@ -76,6 +76,7 @@ public partial class SelfHostedDbContext : DbContext
     public DbSet<UserTenantMembership> UserTenantMemberships => Set<UserTenantMembership>();
 
     // Vault sync entities (no query filters — admin-level)
+    public DbSet<VaultSyncItemState> VaultSyncItemStates => Set<VaultSyncItemState>();
     public DbSet<VaultSyncLink> VaultSyncLinks => Set<VaultSyncLink>();
     public DbSet<SyncTombstone> SyncTombstones => Set<SyncTombstone>();
     public DbSet<PlatformConnection> PlatformConnections => Set<PlatformConnection>();
@@ -346,6 +347,15 @@ public partial class SelfHostedDbContext : DbContext
                 .WithMany()
                 .HasForeignKey(uva => uva.VaultId)
                 .OnDelete(DeleteBehavior.NoAction); // Avoid multiple cascade paths
+        });
+
+        modelBuilder.Entity<VaultSyncItemState>(entity =>
+        {
+            entity.HasKey(s => new { s.VaultSyncLinkId, s.RemoteId });
+            entity.HasIndex(s => new { s.VaultSyncLinkId, s.LocalId }).IsUnique();
+            entity.Property(s => s.LocalDigest).HasMaxLength(64);
+            entity.Property(s => s.RemoteDigest).HasMaxLength(64);
+            entity.HasOne<VaultSyncLink>().WithMany().HasForeignKey(s => s.VaultSyncLinkId).OnDelete(DeleteBehavior.Cascade);
         });
 
         // --- VaultSyncLink entity configuration (NO query filter — admin-level) ---

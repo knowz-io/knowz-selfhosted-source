@@ -1385,6 +1385,9 @@ namespace Knowz.SelfHosted.Infrastructure.Data.Migrations
                     b.Property<int>("Operation")
                         .HasColumnType("integer");
 
+                    b.Property<string>("ReportJson")
+                        .HasColumnType("text");
+
                     b.Property<DateTime>("StartedAt")
                         .HasColumnType("timestamp with time zone");
 
@@ -2715,6 +2718,35 @@ namespace Knowz.SelfHosted.Infrastructure.Data.Migrations
                     b.ToTable("UserVaultAccess");
                 });
 
+            modelBuilder.Entity("Knowz.SelfHosted.Infrastructure.Data.Entities.VaultSyncItemState", b =>
+                {
+                    b.Property<Guid>("VaultSyncLinkId")
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid>("RemoteId")
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("LocalDigest")
+                        .IsRequired()
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)");
+
+                    b.Property<Guid>("LocalId")
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("RemoteDigest")
+                        .IsRequired()
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)");
+
+                    b.HasKey("VaultSyncLinkId", "RemoteId");
+
+                    b.HasIndex("VaultSyncLinkId", "LocalId")
+                        .IsUnique();
+
+                    b.ToTable("VaultSyncItemStates");
+                });
+
             modelBuilder.Entity("Knowz.SelfHosted.Infrastructure.Data.Entities.VaultSyncLink", b =>
                 {
                     b.Property<Guid>("Id")
@@ -3083,6 +3115,15 @@ namespace Knowz.SelfHosted.Infrastructure.Data.Migrations
                     b.Navigation("User");
 
                     b.Navigation("Vault");
+                });
+
+            modelBuilder.Entity("Knowz.SelfHosted.Infrastructure.Data.Entities.VaultSyncItemState", b =>
+                {
+                    b.HasOne("Knowz.SelfHosted.Infrastructure.Data.Entities.VaultSyncLink", null)
+                        .WithMany()
+                        .HasForeignKey("VaultSyncLinkId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
                 });
 
             modelBuilder.Entity("Knowz.Core.Entities.Event", b =>

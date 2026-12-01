@@ -835,6 +835,8 @@ export type SyncDirection = 'Full' | 'PullOnly' | 'PushOnly'
  * kept, so re-running continues from where it left off.
  */
 export interface VaultSyncResult {
+  reachedItemLimit?: boolean
+  bytesTransferred?: number
   success: boolean
   direction: SyncDirection
   pullAccepted: number
@@ -864,6 +866,7 @@ export type PlatformSyncDirection = 'None' | 'Pull' | 'Push'
 export type PlatformSyncRunStatus = 'InProgress' | 'Succeeded' | 'Failed' | 'Partial'
 
 export interface PlatformSyncRunDto {
+  report?: { direction: SyncDirection; reachedItemLimit: boolean; details: string[] } | null
   id: string
   vaultSyncLinkId: string | null
   userId: string

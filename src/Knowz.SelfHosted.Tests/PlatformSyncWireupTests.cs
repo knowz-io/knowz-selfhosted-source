@@ -435,6 +435,7 @@ public class PlatformSyncWireupTests
         services.AddSingleton<IPlatformSyncRateLimiter, PlatformSyncRateLimiter>();
         services.AddScoped<VaultScopedExportService>();
         services.AddScoped<FileSyncService>();
+        services.AddScoped<IFileSyncService>(sp => sp.GetRequiredService<FileSyncService>());
 
         // Hosted service — mirrors Program.cs:88.
         services.AddHostedService<PlatformConnectionMigrationService>();
