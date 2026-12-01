@@ -1,3 +1,4 @@
+using Knowz.SelfHosted.Infrastructure.Services;
 using Knowz.Core.Entities;
 using Knowz.Core.Interfaces;
 using Knowz.SelfHosted.Application.DTOs;
@@ -49,7 +50,7 @@ public class CommentService
         {
             var parent = await _db.Comments
                 .FirstOrDefaultAsync(c => c.Id == parentCommentId.Value && c.KnowledgeId == knowledgeId, ct);
-            if (parent == null)
+            if (parent == null || !OrdinaryCommentVisibility.IsVisible(parent.PlatformData))
                 return null;
         }
 
@@ -59,6 +60,7 @@ public class CommentService
             TenantId = tenantId,
             KnowledgeId = knowledgeId,
             ParentCommentId = parentCommentId,
+            PlatformData = CommentModeration.NativeApproval,
             AuthorName = authorName,
             Body = body,
             Sentiment = sentiment
@@ -80,6 +82,7 @@ public class CommentService
             .OrderBy(c => c.CreatedAt)
             .ToListAsync(ct);
 
+        comments.RemoveAll(c => !OrdinaryCommentVisibility.IsVisible(c.PlatformData));
         var commentIds = comments.Select(c => c.Id).ToList();
         var attachmentCounts = await _db.FileAttachments
             .Where(fa => fa.CommentId != null && commentIds.Contains(fa.CommentId.Value))
@@ -106,7 +109,7 @@ public class CommentService
     {
         var comment = await _db.Comments
             .FirstOrDefaultAsync(c => c.Id == commentId, ct);
-        if (comment == null)
+        if (comment == null || !OrdinaryCommentVisibility.IsVisible(comment.PlatformData))
             return null;
 
         var attachmentCount = await _db.FileAttachments
@@ -120,7 +123,7 @@ public class CommentService
     {
         var comment = await _db.Comments
             .FirstOrDefaultAsync(c => c.Id == commentId, ct);
-        if (comment == null)
+        if (comment == null || !OrdinaryCommentVisibility.IsVisible(comment.PlatformData))
             return null;
 
         bool bodyChanged = false;
@@ -165,7 +168,7 @@ public class CommentService
     {
         var comment = await _db.Comments
             .FirstOrDefaultAsync(c => c.Id == commentId, ct);
-        if (comment == null)
+        if (comment == null || !OrdinaryCommentVisibility.IsVisible(comment.PlatformData))
             return null;
 
         // Soft-delete the comment

@@ -138,7 +138,7 @@ export default function SyncHistoryTable({
             <tbody className="divide-y divide-border">
               {history.map((run) => {
                 const isExpanded = expanded.has(run.id)
-                const hasError = !!run.errorMessage
+                const hasDetails = !!run.errorMessage || !!run.report || run.status === 'Partial'
                 const duration =
                   run.completedAt && run.startedAt
                     ? Math.round(
@@ -150,11 +150,11 @@ export default function SyncHistoryTable({
                 return (
                   <Fragment key={run.id}>
                     <tr
-                      className={`hover:bg-muted/20 transition-colors ${hasError ? 'cursor-pointer' : ''}`}
-                      onClick={() => hasError && toggleExpand(run.id)}
+                      className={`hover:bg-muted/20 transition-colors ${hasDetails ? 'cursor-pointer' : ''}`}
+                      onClick={() => hasDetails && toggleExpand(run.id)}
                     >
                       <td className="px-2 py-2 text-center">
-                        {hasError ? (
+                        {hasDetails ? (
                           isExpanded ? (
                             <ChevronDown size={14} className="text-muted-foreground" />
                           ) : (
@@ -164,10 +164,10 @@ export default function SyncHistoryTable({
                       </td>
                       <td className="px-4 py-2 font-medium">{run.operation}</td>
                       <td className="px-4 py-2 text-muted-foreground">
-                        {run.direction === 'None' ? '-' : run.direction}
+                        {run.report?.direction === 'Full' ? 'Pull and Push' : run.direction === 'None' ? '-' : run.direction}
                       </td>
                       <td className="px-4 py-2">
-                        <StatusBadge status={run.status} />
+                        <StatusBadge status={run.status} reachedItemLimit={run.report?.reachedItemLimit} />
                       </td>
                       <td className="px-4 py-2 text-muted-foreground">{run.itemCount}</td>
                       <td className="px-4 py-2 text-muted-foreground text-xs whitespace-nowrap">
@@ -180,14 +180,18 @@ export default function SyncHistoryTable({
                         {run.userEmail || run.userId.slice(0, 8)}
                       </td>
                     </tr>
-                    {isExpanded && hasError && (
-                      <tr key={`${run.id}-error`} className="bg-red-50/50 dark:bg-red-950/10">
+                    {isExpanded && hasDetails && (
+                      <tr key={`${run.id}-error`} className="bg-muted/30">
                         <td />
                         <td colSpan={7} className="px-4 py-3">
-                          <div className="flex items-start gap-2 text-sm text-red-800 dark:text-red-300">
+                          <div className="flex items-start gap-2 text-sm">
                             <AlertCircle size={14} className="mt-0.5 shrink-0" />
-                            <div className="flex-1 break-words whitespace-pre-wrap font-mono text-xs">
-                              {run.errorMessage}
+                            <div className="flex-1 break-words space-y-1">
+                              {run.errorMessage && <p>{run.errorMessage}</p>}
+                              {run.report ? <>
+                                <p>{run.bytesTransferred.toLocaleString()} bytes transferred</p>
+                                {run.report.details.map((detail, i) => <p key={i}>{detail}</p>)}
+                              </> : run.status === 'Partial' && <p>This older run did not record why the transfer stopped.</p>}
                             </div>
                           </div>
                         </td>
@@ -204,7 +208,7 @@ export default function SyncHistoryTable({
   )
 }
 
-function StatusBadge({ status }: { status: PlatformSyncRunStatus }) {
+function StatusBadge({ status, reachedItemLimit }: { status: PlatformSyncRunStatus; reachedItemLimit?: boolean }) {
   const config: Record<
     PlatformSyncRunStatus,
     { classes: string; icon: React.ReactNode; label: string; title?: string }
@@ -228,9 +232,7 @@ function StatusBadge({ status }: { status: PlatformSyncRunStatus }) {
       classes: 'bg-amber-50 dark:bg-amber-950/30 text-amber-700 dark:text-amber-400',
       icon: <AlertCircle size={11} />,
       label: 'Partial',
-      // UI_DestinationsLiveConnect S9: a partial run is the per-run item cap, not a
-      // half-failure — say so where the badge is read.
-      title: 'Stopped at the 100-item limit; run again to continue',
+      title: reachedItemLimit ? 'Stopped at the 100-item limit; run again to continue' : 'Transfer incomplete. Open the run for details.',
     },
   }
   const c = config[status]

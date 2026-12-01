@@ -58,6 +58,9 @@ public class PlatformSyncRun
     /// </summary>
     public string? ErrorMessage { get; set; }
 
+    // Built from application-generated progress and issue descriptions. Older runs have no report.
+    public string? ReportJson { get; set; }
+
     public DateTime StartedAt { get; set; } = DateTime.UtcNow;
 
     public DateTime? CompletedAt { get; set; }

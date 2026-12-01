@@ -21,12 +21,13 @@ public static class SyncEndpoints
         group.MapGet("/links", async (
             HttpContext context,
             IVaultSyncOrchestrator orchestrator,
+            SyncCallerVaultAccess callerAccess,
             CancellationToken ct) =>
         {
-            if (!AuthorizationHelpers.IsAuthenticatedKnowzUser(context))
+            if (await callerAccess.ReadableVaultsAsync(context, ct) is not { } readable)
                 return AuthorizationHelpers.Forbidden();
 
-            var links = await orchestrator.ListLinksAsync(ct);
+            var links = await orchestrator.ListLinksAsync(ct, readable);
             return Results.Ok(links);
         }).Produces<List<VaultSyncStatusDto>>();
 
@@ -35,9 +36,10 @@ public static class SyncEndpoints
             Guid localVaultId,
             HttpContext context,
             IVaultSyncOrchestrator orchestrator,
+            SyncCallerVaultAccess callerAccess,
             CancellationToken ct) =>
         {
-            if (!AuthorizationHelpers.IsAuthenticatedKnowzUser(context))
+            if (!await callerAccess.CanRunAsync(context, localVaultId, SyncDirection.PushOnly, ct))
                 return AuthorizationHelpers.Forbidden();
 
             var status = await orchestrator.GetStatusAsync(localVaultId, ct);
@@ -49,9 +51,10 @@ public static class SyncEndpoints
             HttpContext context,
             [FromBody] EstablishSyncLinkRequest request,
             IVaultSyncOrchestrator orchestrator,
+            SyncCallerVaultAccess callerAccess,
             CancellationToken ct) =>
         {
-            if (!AuthorizationHelpers.IsAuthenticatedKnowzUser(context))
+            if (!await callerAccess.CanManageAsync(context, request.LocalVaultId, ct))
                 return AuthorizationHelpers.Forbidden();
 
             try
@@ -70,9 +73,10 @@ public static class SyncEndpoints
             Guid localVaultId,
             HttpContext context,
             IVaultSyncOrchestrator orchestrator,
+            SyncCallerVaultAccess callerAccess,
             CancellationToken ct) =>
         {
-            if (!AuthorizationHelpers.IsAuthenticatedKnowzUser(context))
+            if (!await callerAccess.CanManageAsync(context, localVaultId, ct))
                 return AuthorizationHelpers.Forbidden();
 
             var removed = await orchestrator.RemoveLinkAsync(localVaultId, ct);
@@ -85,9 +89,10 @@ public static class SyncEndpoints
             HttpContext context,
             [FromBody] TriggerSyncRequest? request,
             IVaultSyncOrchestrator orchestrator,
+            SyncCallerVaultAccess callerAccess,
             CancellationToken ct) =>
         {
-            if (!AuthorizationHelpers.IsAuthenticatedKnowzUser(context))
+            if (!await callerAccess.CanRunAsync(context, localVaultId, request?.Direction ?? SyncDirection.Full, ct))
                 return AuthorizationHelpers.Forbidden();
 
             var direction = request?.Direction ?? SyncDirection.Full;
@@ -98,6 +103,7 @@ public static class SyncEndpoints
                     ? Results.Ok(result)
                     : Results.UnprocessableEntity(result);
             }
+            catch (UnauthorizedAccessException) { return AuthorizationHelpers.Forbidden(); }
             catch (RateLimitExceededException ex)
             {
                 return MapRateLimitError(context, ex);
@@ -114,9 +120,10 @@ public static class SyncEndpoints
             HttpContext context,
             [FromBody] SyncItemRequest? request,
             IVaultSyncOrchestrator orchestrator,
+            SyncCallerVaultAccess callerAccess,
             CancellationToken ct) =>
         {
-            if (!AuthorizationHelpers.IsAuthenticatedKnowzUser(context))
+            if (!await callerAccess.CanRunLinkAsync(context, linkId, SyncDirection.PullOnly, ct, request?.KnowledgeId))
                 return AuthorizationHelpers.Forbidden();
             if (request is null || request.KnowledgeId == Guid.Empty)
                 return Results.BadRequest(new { error = "knowledgeId required" });
@@ -127,6 +134,7 @@ public static class SyncEndpoints
                     linkId, request.KnowledgeId, SyncItemDirection.Pull, request.OverwriteLocal, ct);
                 return MapSyncItemResult(result);
             }
+            catch (UnauthorizedAccessException) { return AuthorizationHelpers.Forbidden(); }
             catch (RateLimitExceededException ex)
             {
                 return MapRateLimitError(context, ex);
@@ -140,9 +148,10 @@ public static class SyncEndpoints
             HttpContext context,
             [FromBody] SyncItemRequest? request,
             IVaultSyncOrchestrator orchestrator,
+            SyncCallerVaultAccess callerAccess,
             CancellationToken ct) =>
         {
-            if (!AuthorizationHelpers.IsAuthenticatedKnowzUser(context))
+            if (!await callerAccess.CanRunLinkAsync(context, linkId, SyncDirection.PushOnly, ct, request?.KnowledgeId))
                 return AuthorizationHelpers.Forbidden();
             if (request is null || request.KnowledgeId == Guid.Empty)
                 return Results.BadRequest(new { error = "knowledgeId required" });
@@ -153,6 +162,7 @@ public static class SyncEndpoints
                     linkId, request.KnowledgeId, SyncItemDirection.Push, overwriteLocal: false, ct);
                 return MapSyncItemResult(result);
             }
+            catch (UnauthorizedAccessException) { return AuthorizationHelpers.Forbidden(); }
             catch (RateLimitExceededException ex)
             {
                 return MapRateLimitError(context, ex);
@@ -303,6 +313,7 @@ public static class SyncEndpoints
             IPlatformAuditLog auditLog,
             ITenantProvider tenantProvider,
             CancellationToken ct,
+            SyncCallerVaultAccess callerAccess,
             [FromQuery] int page = 1,
             [FromQuery] int pageSize = 50,
             [FromQuery] Guid? vaultSyncLinkId = null) =>
@@ -310,8 +321,12 @@ public static class SyncEndpoints
             if (!AuthorizationHelpers.IsAuthenticatedKnowzUser(context))
                 return AuthorizationHelpers.Forbidden();
 
+            if (await callerAccess.ReadableVaultsAsync(context, ct) is not { } readable ||
+                VaultEndpoints.GetUserIdFromContext(context) is not { } userId)
+                return AuthorizationHelpers.Forbidden();
+            var tenantAudit = await callerAccess.CanReadTenantAuditAsync(context, userId, ct);
             var rows = await auditLog.GetHistoryAsync(
-                tenantProvider.TenantId, page, pageSize, ct, vaultSyncLinkId);
+                tenantProvider.TenantId, page, pageSize, ct, vaultSyncLinkId, readable, tenantAudit ? null : userId);
             return Results.Ok(rows);
         }).Produces<IReadOnlyList<PlatformSyncRunDto>>();
 

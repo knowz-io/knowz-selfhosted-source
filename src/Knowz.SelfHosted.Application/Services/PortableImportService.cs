@@ -279,8 +279,8 @@ public partial class PortableImportService : IPortableImportService
         var personIdMap = new Dictionary<Guid, Guid>();
         var locationIdMap = new Dictionary<Guid, Guid>();
         var eventIdMap = new Dictionary<Guid, Guid>();
-        var knowledgeIdMap = new Dictionary<Guid, Guid>();
-        var commentIdMap = new Dictionary<Guid, Guid>();
+        var knowledgeIdMap = direct?.AuthorizedKnowledgeOwners?.ToDictionary() ?? new Dictionary<Guid, Guid>();
+        var commentIdMap = direct?.AuthorizedCommentOwners?.ToDictionary() ?? new Dictionary<Guid, Guid>();
         var fileRecordIdMap = new Dictionary<Guid, Guid>();
         var createdKnowledgeIds = new HashSet<Guid>();
         var createdCommentIds = new HashSet<Guid>();
@@ -1190,7 +1190,7 @@ public partial class PortableImportService : IPortableImportService
                         existing.IsAnswer = pc.IsAnswer;
                         existing.Sentiment = pc.Sentiment;
                         existing.UpdatedAt = DateTime.UtcNow;
-                        existing.PlatformData = SerializeExtensionData(pc.ExtensionData);
+                        existing.PlatformData = CommentModeration.PreserveIfUnspecified(existing.PlatformData, SerializeExtensionData(pc.ExtensionData));
                         counts.Overwritten++;
                         break;
                     case ImportConflictStrategy.Merge:
@@ -1321,7 +1321,7 @@ public partial class PortableImportService : IPortableImportService
                 await RestoreBinaryAsync(pf, file, openBinary, result, ct, direct);
 
             RestoreFileAttachmentLinks(file, pf.Attachments, knowledgeIdMap, commentIdMap,
-                replace: existing && strategy == ImportConflictStrategy.Overwrite);
+                replace: existing && strategy == ImportConflictStrategy.Overwrite && direct?.AuthorizedKnowledgeOwners == null);
         }
         await _db.SaveChangesAsync(ct);
         return counts;

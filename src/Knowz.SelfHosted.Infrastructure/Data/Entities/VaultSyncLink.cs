@@ -86,5 +86,6 @@ public enum VaultSyncStatus
     NotSynced = 0,
     InProgress = 1,
     Succeeded = 2,
-    Failed = 3
+    Failed = 3,
+    Partial = 4
 }

@@ -3,11 +3,11 @@ using System.Collections.Concurrent;
 namespace Knowz.MCP.Services.Session;
 
 /// <summary>
-/// Tracks MCP session IDs that the SDK's in-memory transport layer knows about.
-/// After a container deployment/restart, the SDK's session store is empty but clients
-/// still send old Mcp-Session-Id headers. The middleware uses this tracker to detect
-/// stale session IDs and strip them before the SDK returns 404, forcing transparent
-/// session re-creation from Redis-backed auth state.
+/// The set of app session ids with a handshake-era request in flight on this copy (approximate session
+/// metrics only: concurrent requests on one id share an entry,
+/// logged by <see cref="SessionCleanupBackgroundService"/>). It used to decide whether the middleware
+/// stripped <c>Mcp-Session-Id</c>; the stateless SDK rejects that header outright, so the middleware now
+/// always strips it (spec MCP_Protocol_2026_07_28 R3).
 /// </summary>
 public interface IActiveSessionTracker
 {

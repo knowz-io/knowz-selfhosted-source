@@ -15,6 +15,7 @@ public class RedisMcpSessionStore : IMcpSessionStore
     private readonly TimeSpan _sessionTimeout;
     private readonly ConcurrentDictionary<string, SessionData> _fallbackStore = new();
     private bool _redisAvailable = true;
+    private readonly bool _failClosed;
 
     private const string KeyPrefix = "session:";
 
@@ -22,6 +23,7 @@ public class RedisMcpSessionStore : IMcpSessionStore
     {
         _cache = cache;
         _logger = logger;
+        _failClosed = SessionStoreFailure.IsFailClosed(cache);
 
         var timeoutHours = configuration.GetValue<int>("MCP_SESSION_TIMEOUT_HOURS", 720); // 30 days default
         _sessionTimeout = TimeSpan.FromHours(timeoutHours);
@@ -53,8 +55,9 @@ public class RedisMcpSessionStore : IMcpSessionStore
         }
         catch (Exception ex)
         {
-            _logger.LogWarning(ex, "Redis unavailable, falling back to in-memory for session {SessionId}", sessionId);
             _redisAvailable = false;
+            SessionStoreFailure.ThrowIfFailClosed(_failClosed, ex, "session.store", _logger);
+            _logger.LogWarning(ex, "Redis unavailable, falling back to in-memory for session {SessionId}", sessionId);
 
             _fallbackStore.AddOrUpdate(
                 sessionId,
@@ -81,8 +84,9 @@ public class RedisMcpSessionStore : IMcpSessionStore
         }
         catch (Exception ex)
         {
-            _logger.LogWarning(ex, "Redis unavailable during GetApiKey for session {SessionId}, checking fallback", sessionId);
             _redisAvailable = false;
+            SessionStoreFailure.ThrowIfFailClosed(_failClosed, ex, "session.get", _logger);
+            _logger.LogWarning(ex, "Redis unavailable during GetApiKey for session {SessionId}, checking fallback", sessionId);
         }
 
         if (_fallbackStore.TryGetValue(sessionId, out var fallbackData))
@@ -103,6 +107,7 @@ public class RedisMcpSessionStore : IMcpSessionStore
         }
         catch (Exception ex)
         {
+            SessionStoreFailure.ThrowIfFailClosed(_failClosed, ex, "session.remove", _logger);
             _logger.LogWarning(ex, "Redis unavailable during RemoveSession for {SessionId}", sessionId);
         }
 

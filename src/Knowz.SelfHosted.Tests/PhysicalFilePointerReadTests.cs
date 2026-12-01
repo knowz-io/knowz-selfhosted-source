@@ -253,9 +253,10 @@ public sealed class PhysicalFilePointerReadTests : IDisposable
         public byte[]? Bytes { get; private set; }
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request,CancellationToken ct)
         {
-            if (request.Method == HttpMethod.Get) return new(HttpStatusCode.OK) { Content = new StringContent("{\"data\":{\"files\":[]}}",Encoding.UTF8,"application/json") };
-            Bytes = await Assert.Single(Assert.IsType<MultipartFormDataContent>(request.Content)).ReadAsByteArrayAsync(ct);
-            return new(HttpStatusCode.OK);
+            if (request.Method == HttpMethod.Get) return new(HttpStatusCode.OK) { Content = new StringContent("{\"success\":true,\"data\":{\"files\":[]}}",Encoding.UTF8,"application/json") };
+            var parts = Assert.IsType<MultipartFormDataContent>(request.Content);
+            Bytes = await parts.Single(p => p.Headers.ContentDisposition!.Name!.Trim('"') == "file").ReadAsByteArrayAsync(ct);
+            return new(HttpStatusCode.OK) { Content = System.Net.Http.Json.JsonContent.Create(new { success = true, fileRecordId = Guid.Parse(request.RequestUri!.Segments.Last()), sizeBytes = Bytes.Length, sha256 = Convert.ToHexStringLower(SHA256.HashData(Bytes)) }) };
         }
     }
 }

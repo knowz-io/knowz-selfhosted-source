@@ -89,12 +89,13 @@ public class PlatformAuditLogService : IPlatformAuditLog
         run.Status = status;
         run.ItemCount = result.ItemCount;
         run.BytesTransferred = result.BytesTransferred;
+        run.ReportJson = result.Report == null ? null : System.Text.Json.JsonSerializer.Serialize(result.Report);
         run.CompletedAt = DateTime.UtcNow;
 
         await _db.SaveChangesAsync(ct);
     }
 
-    public async Task FailAsync(Guid runId, string errorMessage, CancellationToken ct = default)
+    public async Task FailAsync(Guid runId, string errorMessage, CancellationToken ct = default, PlatformSyncRunResult? progress = null)
     {
         var run = await _db.PlatformSyncRuns
             .FirstOrDefaultAsync(r => r.Id == runId, ct);
@@ -107,6 +108,12 @@ public class PlatformAuditLogService : IPlatformAuditLog
 
         run.Status = PlatformSyncRunStatus.Failed;
         run.ErrorMessage = SanitizeErrorMessage(errorMessage);
+        if (progress != null)
+        {
+            run.BytesTransferred = progress.BytesTransferred;
+            run.ItemCount = progress.ItemCount;
+            run.ReportJson = progress.Report == null ? null : System.Text.Json.JsonSerializer.Serialize(progress.Report);
+        }
         run.CompletedAt = DateTime.UtcNow;
 
         await _db.SaveChangesAsync(ct);
@@ -117,7 +124,7 @@ public class PlatformAuditLogService : IPlatformAuditLog
         int page,
         int pageSize,
         CancellationToken ct = default,
-        Guid? vaultSyncLinkId = null)
+        Guid? vaultSyncLinkId = null, IReadOnlyCollection<Guid>? readableVaults = null, Guid? requesterUserId = null)
     {
         if (page < 1) page = 1;
         if (pageSize < 1) pageSize = 50;
@@ -129,6 +136,12 @@ public class PlatformAuditLogService : IPlatformAuditLog
             .AsNoTracking()
             .Where(r => r.TenantId == tenantId);
 
+        if (readableVaults != null)
+        {
+            var links = _db.VaultSyncLinks.Where(l => readableVaults.Contains(l.LocalVaultId)).Select(l => l.Id);
+            query = query.Where(r => r.VaultSyncLinkId.HasValue ? links.Contains(r.VaultSyncLinkId.Value)
+                : !requesterUserId.HasValue || r.UserId == requesterUserId);
+        }
         if (vaultSyncLinkId.HasValue)
             query = query.Where(r => r.VaultSyncLinkId == vaultSyncLinkId.Value);
 
@@ -218,7 +231,7 @@ public class PlatformAuditLogService : IPlatformAuditLog
         r.Status,
         r.ErrorMessage,
         r.StartedAt,
-        r.CompletedAt);
+        r.CompletedAt, r.ReportJson == null ? null : System.Text.Json.JsonSerializer.Deserialize<VaultSyncReport>(r.ReportJson));
 
 
     private static string RedactApiKeyMatch(string value)

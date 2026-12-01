@@ -43,12 +43,15 @@ public class VaultSyncOrchestratorTests : IDisposable
 
         _platformClient = Substitute.For<IPlatformSyncClient>();
         var logger = Substitute.For<ILogger<VaultSyncOrchestrator>>();
+        var files = Substitute.For<IFileSyncService>();
+        files.SyncFilesAsync(Arg.Any<VaultSyncLink>(), Arg.Any<CancellationToken>(), Arg.Any<SyncDirection>())
+            .Returns(new FileSyncResult { Success = true });
 
         // Pass null! for VaultScopedExportService and FileSyncService —
         // tests in this class only exercise error paths and CRUD that don't touch those dependencies
         _orchestrator = new VaultSyncOrchestrator(
             _db, tenantProvider, _platformClient,
-            null!, null!, logger);
+            null!, files, logger);
     }
 
     public void Dispose()
@@ -90,6 +93,8 @@ public class VaultSyncOrchestratorTests : IDisposable
         _db.VaultSyncLinks.Add(link);
         await _db.SaveChangesAsync();
 
+        await using var liveWorker = await VaultSyncLease.TryAcquireAsync(_db, link.Id, default);
+        Assert.NotNull(liveWorker);
         var result = await _orchestrator.SyncAsync(LocalVaultId);
 
         Assert.False(result.Success);
@@ -124,12 +129,13 @@ public class VaultSyncOrchestratorTests : IDisposable
         await _db.SaveChangesAsync();
 
         _platformClient.GetSchemaAsync(Arg.Any<VaultSyncLink>(), Arg.Any<CancellationToken>())
-            .Throws(new HttpRequestException("Connection refused"));
+            .Throws(new HttpRequestException("Connection refused; remote private path /tenant/customer/body"));
 
         var result = await _orchestrator.SyncAsync(LocalVaultId);
 
         Assert.False(result.Success);
         Assert.Contains("Connection refused", result.Error);
+        Assert.DoesNotContain("customer", result.Error);
 
         var updatedLink = await _db.VaultSyncLinks.FirstAsync(l => l.LocalVaultId == LocalVaultId);
         Assert.Equal(VaultSyncStatus.Failed, updatedLink.LastSyncStatus);
@@ -436,7 +442,7 @@ public class VaultSyncOrchestratorTests : IDisposable
     }
 
     [Fact]
-    public async Task SyncAsync_PullOnly_ReportsFilesNotSyncedForDirection()
+    public async Task SyncAsync_PullOnly_RequestsIncomingFileBytes()
     {
         SeedLinkAndVault();
         StubCompatibleSchema();
@@ -449,9 +455,164 @@ public class VaultSyncOrchestratorTests : IDisposable
 
         Assert.True(result.Success);
         Assert.False(result.Partial);
-        Assert.Contains(VaultSyncOrchestrator.FilesNotSyncedDirectionDetail, result.Details);
+        Assert.Contains(result.Details, detail => detail.StartsWith("Files:"));
         Assert.DoesNotContain(VaultSyncOrchestrator.FilesSkippedPartialDetail, result.Details);
         Assert.DoesNotContain(VaultSyncOrchestrator.PushSkippedDetail, result.Details);
+    }
+
+    [Fact]
+    public async Task PullCoalescesSameNamedTagsAndPreservesItemTagMembership()
+    {
+        SeedLinkAndVault();
+        StubCompatibleSchema();
+        var package = MakeDeltaPackage(1);
+        var first = new PortableTag { Id = Guid.NewGuid(), Name = "Sample tag" };
+        var duplicate = new PortableTag { Id = Guid.NewGuid(), Name = first.Name };
+        package.Data.Tags.AddRange([first, duplicate]);
+        package.Data.KnowledgeItems[0].TagIds.AddRange([first.Id, duplicate.Id]);
+        _platformClient.ExportDeltaAsync(Arg.Any<VaultSyncLink>(), Arg.Any<DateTime?>(),
+            Arg.Any<int>(), Arg.Any<int>(), Arg.Any<CancellationToken>()).Returns(package);
+
+        await _orchestrator.SyncAsync(LocalVaultId, SyncDirection.PullOnly);
+
+        Assert.Single(await _db.Tags.ToListAsync());
+        var stored = await _db.KnowledgeItems.Include(k => k.Tags).SingleAsync();
+        Assert.Equal(first.Name, Assert.Single(stored.Tags).Name);
+    }
+
+    [Fact]
+    public async Task TwoCappedPullsResumeAtRemainingItems()
+    {
+        SeedLinkAndVault();
+        StubCompatibleSchema();
+        var package = MakeDeltaPackage(VaultSyncOrchestrator.BulkItemCap + 3);
+        _platformClient.ExportDeltaAsync(Arg.Any<VaultSyncLink>(), Arg.Any<DateTime?>(),
+            Arg.Any<int>(), Arg.Any<int>(), Arg.Any<CancellationToken>()).Returns(_ =>
+                System.Text.Json.JsonSerializer.Deserialize<PortableExportPackage>(
+                    System.Text.Json.JsonSerializer.Serialize(package))!);
+
+        var first = await _orchestrator.SyncAsync(LocalVaultId, SyncDirection.PullOnly);
+        Assert.True(first.Partial);
+        await _orchestrator.SyncAsync(LocalVaultId, SyncDirection.PullOnly);
+        Assert.Equal(package.Data.KnowledgeItems.Count, await _db.KnowledgeItems.CountAsync());
+    }
+
+    [Fact]
+    public async Task PullKeepsMetadataAndEveryEntityMembershipOnTheLinkedItem()
+    {
+        SeedLinkAndVault();
+        StubCompatibleSchema();
+        var package = MakeDeltaPackage(1);
+        var person = new PortablePerson { Id = Guid.NewGuid(), Name = "Person" };
+        var location = new PortableLocation { Id = Guid.NewGuid(), Name = "Place" };
+        var activity = new PortableEvent { Id = Guid.NewGuid(), Name = "Event" };
+        package.Data.Persons.Add(person);
+        package.Data.Locations.Add(location);
+        package.Data.Events.Add(activity);
+        var record = package.Data.KnowledgeItems[0];
+        record.PersonIds.Add(person.Id);
+        record.LocationIds.Add(location.Id);
+        record.EventIds.Add(activity.Id);
+        record.ExtensionData = new() { ["sourceCategory"] = System.Text.Json.JsonSerializer.SerializeToElement("Research") };
+        _platformClient.ExportDeltaAsync(Arg.Any<VaultSyncLink>(), Arg.Any<DateTime?>(),
+            Arg.Any<int>(), Arg.Any<int>(), Arg.Any<CancellationToken>()).Returns(package);
+        var result = await _orchestrator.SyncAsync(LocalVaultId, SyncDirection.PullOnly);
+        Assert.True(result.Success, result.Error);
+        Assert.True(await _db.KnowledgePersons.AnyAsync(p => p.KnowledgeId == record.Id && p.PersonId == person.Id));
+        Assert.True(await _db.KnowledgeLocations.AnyAsync(p => p.KnowledgeId == record.Id && p.LocationId == location.Id));
+        Assert.True(await _db.KnowledgeEvents.AnyAsync(p => p.KnowledgeId == record.Id && p.EventId == activity.Id));
+        Assert.Contains("Research", (await _db.KnowledgeItems.SingleAsync()).PlatformData);
+    }
+
+    [Fact]
+    public async Task PullAfterIndependentEditsReportsConflictAndKeepsLocalText()
+    {
+        SeedLinkAndVault();
+        StubCompatibleSchema();
+        var source = MakeDeltaPackage(1);
+        _platformClient.ExportDeltaAsync(Arg.Any<VaultSyncLink>(), Arg.Any<DateTime?>(),
+            Arg.Any<int>(), Arg.Any<int>(), Arg.Any<CancellationToken>()).Returns(_ =>
+                System.Text.Json.JsonSerializer.Deserialize<PortableExportPackage>(System.Text.Json.JsonSerializer.Serialize(source))!);
+        Assert.True((await _orchestrator.SyncAsync(LocalVaultId, SyncDirection.PullOnly)).Success);
+        var local = await _db.KnowledgeItems.SingleAsync();
+        local.Content = "Here";
+        await _db.SaveChangesAsync();
+        source.Data.KnowledgeItems[0].Content = "There";
+        source.Data.KnowledgeItems[0].UpdatedAt = DateTime.UtcNow.AddMinutes(2);
+        var result = await _orchestrator.SyncAsync(LocalVaultId, SyncDirection.PullOnly);
+        Assert.True(result.Partial);
+        Assert.Contains(result.Details, d => d.Contains(local.Id.ToString()));
+        Assert.Equal("Here", (await _db.KnowledgeItems.AsNoTracking().SingleAsync()).Content);
+    }
+
+    [Fact]
+    public async Task ChangedCommentArrivesWhenTheNoteBodyAndTimestampAreUnchanged()
+    {
+        SeedLinkAndVault();
+        StubCompatibleSchema();
+        var source = MakeDeltaPackage(1);
+        var item = source.Data.KnowledgeItems[0];
+        var comment = new PortableKnowledgeComment { Id = Guid.NewGuid(), KnowledgeId = item.Id, Body = "Initial",
+            CreatedAt = item.CreatedAt, UpdatedAt = item.UpdatedAt };
+        source.Data.Comments.Add(comment);
+        _platformClient.ExportDeltaAsync(Arg.Any<VaultSyncLink>(), Arg.Any<DateTime?>(),
+            Arg.Any<int>(), Arg.Any<int>(), Arg.Any<CancellationToken>()).Returns(_ =>
+                System.Text.Json.JsonSerializer.Deserialize<PortableExportPackage>(System.Text.Json.JsonSerializer.Serialize(source))!);
+        Assert.True((await _orchestrator.SyncAsync(LocalVaultId, SyncDirection.PullOnly)).Success);
+        comment.Body = "Updated reply";
+        comment.UpdatedAt = comment.UpdatedAt.AddMinutes(1);
+        var result = await _orchestrator.SyncAsync(LocalVaultId, SyncDirection.PullOnly);
+        Assert.True(result.Success, result.Error);
+        Assert.Equal(comment.Body, (await _db.Comments.AsNoTracking().SingleAsync()).Body);
+
+        // A reviewed moderation-only edit can keep the same comment and knowledge timestamps.
+        comment.ExtensionData = new() { ["moderationStatus"] = System.Text.Json.JsonSerializer.SerializeToElement("Hidden") };
+        var moderation = await _orchestrator.SyncAsync(LocalVaultId, SyncDirection.PullOnly);
+        Assert.True(moderation.Success);
+        var retained = await _db.Comments.AsNoTracking().SingleAsync();
+        Assert.Equal("Hidden", VaultScopedExportService.MapComment(retained).ExtensionData!["moderationStatus"].GetString());
+
+    }
+
+    [Fact]
+    public async Task ARemoteDeletionPreservesAnIndependentlyEditedLocalNote()
+    {
+        SeedLinkAndVault();
+        StubCompatibleSchema();
+        var source = MakeDeltaPackage(1);
+        var id = source.Data.KnowledgeItems[0].Id;
+        _platformClient.ExportDeltaAsync(Arg.Any<VaultSyncLink>(), Arg.Any<DateTime?>(),
+            Arg.Any<int>(), Arg.Any<int>(), Arg.Any<CancellationToken>()).Returns(_ =>
+                System.Text.Json.JsonSerializer.Deserialize<PortableExportPackage>(System.Text.Json.JsonSerializer.Serialize(source))!);
+        Assert.True((await _orchestrator.SyncAsync(LocalVaultId, SyncDirection.PullOnly)).Success);
+        var local = await _db.KnowledgeItems.SingleAsync();
+        local.Content = "Pending local change";
+        await _db.SaveChangesAsync();
+        source.Data.KnowledgeItems.Clear();
+        source.Tombstones = [new() { EntityType = "Knowledge", EntityId = id, DeletedAt = DateTime.UtcNow.AddMinutes(10) }];
+        var result = await _orchestrator.SyncAsync(LocalVaultId, SyncDirection.PullOnly);
+        Assert.True(result.Partial);
+        Assert.Equal("Pending local change", (await _db.KnowledgeItems.AsNoTracking().SingleAsync()).Content);
+    }
+
+    [Fact]
+    public async Task UnlinkedExistingRecordNeedsOwnerAuthorityBeforeAddingAnotherVault()
+    {
+        SeedLinkAndVault();
+        StubCompatibleSchema();
+        var source = MakeDeltaPackage(1);
+        var record = source.Data.KnowledgeItems.Single();
+        var previousVault = Guid.NewGuid();
+        _db.Vaults.Add(new() { Id = previousVault, TenantId = TenantId, Name = "Existing vault" });
+        _db.KnowledgeItems.Add(new() { Id = record.Id, TenantId = TenantId, Title = record.Title, Content = record.Content });
+        _db.KnowledgeVaults.Add(new() { TenantId = TenantId, KnowledgeId = record.Id, VaultId = previousVault });
+        await _db.SaveChangesAsync();
+        _platformClient.ExportDeltaAsync(Arg.Any<VaultSyncLink>(), Arg.Any<DateTime?>(),
+            Arg.Any<int>(), Arg.Any<int>(), Arg.Any<CancellationToken>()).Returns(source);
+        var result = await _orchestrator.SyncAsync(LocalVaultId, SyncDirection.PullOnly);
+        Assert.True(result.Partial);
+        Assert.Contains(result.Details, detail => detail.Contains(record.Id.ToString()));
+        Assert.False(await _db.KnowledgeVaults.AnyAsync(v => v.KnowledgeId == record.Id && v.VaultId == LocalVaultId));
     }
 
     // --- Helpers ---

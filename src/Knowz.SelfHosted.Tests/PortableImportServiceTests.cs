@@ -72,6 +72,22 @@ public class PortableImportServiceTests : IDisposable
     // --- Schema validation tests ---
 
     [Fact]
+    public async Task Ordinary_overwrite_without_moderation_keeps_a_known_restricted_comment_restricted()
+    {
+        var pkg = CreatePackageWithVault(sourceEdition: "selfhosted");
+        var knowledge = Guid.NewGuid(); var comment = Guid.NewGuid();
+        pkg.Data.KnowledgeItems.Add(new() { Id = knowledge, Title = "item", Content = "body", VaultIds = [pkg.Data.Vaults[0].Id] });
+        pkg.Data.Comments.Add(new() { Id = comment, KnowledgeId = knowledge, Body = "held", ExtensionData = new()
+            { ["moderationStatus"] = System.Text.Json.JsonSerializer.SerializeToElement("Pending") } });
+        Assert.True((await _svc.ImportAsync(pkg)).Success);
+        pkg.Data.Comments[0].Body = "updated";
+        pkg.Data.Comments[0].ExtensionData = null;
+        Assert.True((await _svc.ImportAsync(pkg, ImportConflictStrategy.Overwrite)).Success);
+        var row = await _db.Comments.SingleAsync(c => c.Body == "updated");
+        Assert.Equal("Pending", VaultScopedExportService.MapComment(row).ExtensionData!["moderationStatus"].GetString());
+    }
+
+    [Fact]
     public async Task ValidateAsync_CompatibleSchema_ReturnsValid()
     {
         var package = CreateEmptyPackage();

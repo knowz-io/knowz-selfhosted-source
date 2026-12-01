@@ -4,9 +4,13 @@ using System.Net.Http.Json;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using Microsoft.Extensions.Caching.Distributed;
+using Microsoft.Extensions.Caching.Memory;
+using Microsoft.Extensions.Options;
 using Microsoft.IdentityModel.Protocols;
 using Microsoft.IdentityModel.Protocols.OpenIdConnect;
 using Microsoft.IdentityModel.Tokens;
+using StackExchange.Redis;
 
 namespace Knowz.MCP.Services;
 
@@ -14,17 +18,13 @@ namespace Knowz.MCP.Services;
 /// MCP SSO callback handler.
 ///
 /// <para>
-/// <b>Single-replica constraint (review S1):</b> the OIDC state store
-/// (<c>_ssoStateStore</c>) and OIDC discovery cache (<c>_oidcConfigCache</c>) are
-/// process-static <see cref="ConcurrentDictionary{TKey,TValue}"/>s. SSO callbacks
-/// will FAIL if the MCP container scales to more than one replica because the
-/// callback may land on a different pod than the one that issued the state token.
-/// </para>
-/// <para>
-/// MCP must run with <c>maxReplicas: 1</c> until the state store is migrated to
-/// the existing Redis backplane (see <c>selfhosted/src/Knowz.MCP/CLAUDE.md</c>
-/// "Real-time backplane / session store" and the BACKLOG entry
-/// <c>REFACTOR_McpSsoStateRedisBackplane</c>).
+/// <b>Scale-out safe (OPS_ZeroDowntimeDeploys R17, REFACTOR_McpSsoStateRedisBackplane):</b>
+/// the OIDC state (single-use, 10 min absolute TTL) and the OIDC discovery + JWKS
+/// documents (60 min TTL) are shared by every MCP copy, so the identity-provider callback
+/// may land on any copy. With Redis the state is a plain string key written with SET EX and
+/// consumed atomically with GETDEL on the shared multiplexer; without Redis it goes through
+/// <see cref="IDistributedCache"/>. When Redis throws, state falls back to this process,
+/// which only works if the callback returns to the same copy.
 /// </para>
 /// </summary>
 public class McpSSOService : IMcpSSOService
@@ -35,17 +35,19 @@ public class McpSSOService : IMcpSSOService
     private readonly bool _isSelfHosted;
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
 
-    // In-memory SSO state store (keyed by OIDC state parameter).
-    // SINGLE-REPLICA ONLY — see class-level remarks. Callback on a different
-    // replica than the start request will return "Invalid or expired SSO state".
-    private static readonly ConcurrentDictionary<string, (McpSSOState Data, DateTime ExpiresAt)>
-        _ssoStateStore = new();
+    // Shared SSO state + OIDC discovery cache (see class remarks). Keys live under the
+    // cache InstanceName ("mcp:"), e.g. "mcp:sso:state:{state}".
+    private readonly IDistributedCache _cache;
+    private readonly IConnectionMultiplexer? _redis;
+    // Same "mcp:" prefix the RedisCache InstanceName applies to cache keys.
+    private const string RedisKeyPrefix = "mcp:";
+    internal const string StateKeyPrefix = "sso:state:";
+    internal const string OidcKeyPrefix = "sso:oidc:";
     private const int StateExpirationMinutes = 10;
-
-    // OIDC discovery cache (keyed by authority)
-    private static readonly ConcurrentDictionary<string, (OpenIdConnectConfiguration Config, DateTime FetchedAt)>
-        _oidcConfigCache = new();
     private const int OidcCacheTtlMinutes = 60;
+
+    // Fallback used only while the distributed cache throws (Redis unreachable).
+    private readonly ConcurrentDictionary<string, (McpSSOState Data, DateTime ExpiresAt)> _fallbackStates = new();
 
     // Self-hosted SSO config cache (fetched from self-hosted API)
     private static (List<SelfHostedSSOProviderConfig> Providers, DateTime FetchedAt)? _selfHostedSSOConfigCache;
@@ -58,11 +60,15 @@ public class McpSSOService : IMcpSSOService
     public McpSSOService(
         IConfiguration configuration,
         IHttpClientFactory httpClientFactory,
-        ILogger<McpSSOService> logger)
+        ILogger<McpSSOService> logger,
+        IDistributedCache? cache = null,
+        IConnectionMultiplexer? redis = null)
     {
+        _redis = redis;
         _configuration = configuration;
         _httpClientFactory = httpClientFactory;
         _logger = logger;
+        _cache = cache ?? new MemoryDistributedCache(Options.Create(new MemoryDistributedCacheOptions()));
         _isSelfHosted = (_configuration["MCP:BackendMode"] ?? "proxy")
             .Equals("selfhosted", StringComparison.OrdinalIgnoreCase);
     }
@@ -175,7 +181,7 @@ public class McpSSOService : IMcpSSOService
             : $"Sign in to {orgName}";
     }
 
-    public async Task<McpSSOStartResult> StartSSOFlowAsync(string provider, string requestId, string callbackUrl)
+    public async Task<McpSSOStartResult> StartSSOFlowAsync(string provider, string requestId, string callbackUrl, string? issuerBaseUrl = null)
     {
         var providerConfig = await ResolveProviderConfigAsync(provider);
         if (providerConfig is null ||
@@ -191,16 +197,16 @@ public class McpSSOService : IMcpSSOService
         var state = GenerateSecureRandomString(32);
         var nonce = GenerateSecureRandomString(32);
 
-        // Store state linking OIDC state to MCP requestId
-        CleanupExpiredStates();
-        _ssoStateStore[state] = (new McpSSOState
+        // Store state linking OIDC state to MCP requestId (shared across MCP copies)
+        await StoreStateAsync(state, new McpSSOState
         {
             Provider = provider,
             RequestId = requestId,
             CodeVerifier = codeVerifier,
             Nonce = nonce,
             CallbackUrl = callbackUrl,
-        }, DateTime.UtcNow.AddMinutes(StateExpirationMinutes));
+            IssuerBaseUrl = issuerBaseUrl,
+        });
 
         // Fetch OIDC discovery
         var oidcConfig = await GetOidcConfigurationAsync(providerConfig.Authority);
@@ -222,10 +228,9 @@ public class McpSSOService : IMcpSSOService
     public async Task<McpSSOCallbackResult> HandleSSOCallbackAsync(string code, string state)
     {
         // 1. Retrieve and remove state (single-use)
-        if (!_ssoStateStore.TryRemove(state, out var stateEntry) || stateEntry.ExpiresAt < DateTime.UtcNow)
+        var ssoState = await ConsumeStateAsync(state);
+        if (ssoState is null)
             return new McpSSOCallbackResult { Success = false, ErrorMessage = "Invalid or expired SSO state" };
-
-        var ssoState = stateEntry.Data;
         var providerConfig = await ResolveProviderConfigAsync(ssoState.Provider);
 
         if (providerConfig is null ||
@@ -301,6 +306,7 @@ public class McpSSOService : IMcpSSOService
             ApiKey = apiKey,
             Email = email,
             UserId = userId,
+            IssuerBaseUrl = ssoState.IssuerBaseUrl,
         };
     }
 
@@ -362,24 +368,144 @@ public class McpSSOService : IMcpSSOService
         };
     }
 
+    /// <summary>
+    /// OIDC discovery + JWKS for <paramref name="authority"/>. The raw documents are cached in the
+    /// shared cache for 60 minutes so every MCP copy reuses one fetch; the configuration is rebuilt
+    /// from them the same way <see cref="OpenIdConnectConfigurationRetriever"/> does.
+    /// </summary>
     private async Task<OpenIdConnectConfiguration> GetOidcConfigurationAsync(string authority)
     {
-        if (_oidcConfigCache.TryGetValue(authority, out var cached) &&
-            (DateTime.UtcNow - cached.FetchedAt).TotalMinutes < OidcCacheTtlMinutes)
+        var key = OidcKeyPrefix + authority;
+        try
         {
-            return cached.Config;
+            var cachedJson = await _cache.GetStringAsync(key);
+            if (cachedJson != null)
+            {
+                var cached = JsonSerializer.Deserialize<CachedOidcDocuments>(cachedJson, JsonOptions);
+                if (cached is not null && !string.IsNullOrEmpty(cached.Discovery))
+                    return BuildOidcConfiguration(cached);
+            }
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger.LogWarning(ex, "Shared cache unavailable reading OIDC discovery for {Authority}; fetching directly", authority);
         }
 
+        var retriever = new HttpDocumentRetriever(_httpClientFactory.CreateClient());
         var metadataAddress = authority.TrimEnd('/') + "/.well-known/openid-configuration";
-        var configManager = new ConfigurationManager<OpenIdConnectConfiguration>(
-            metadataAddress,
-            new OpenIdConnectConfigurationRetriever(),
-            new HttpDocumentRetriever(_httpClientFactory.CreateClient()));
+        var documents = new CachedOidcDocuments
+        {
+            Discovery = await retriever.GetDocumentAsync(metadataAddress, CancellationToken.None)
+        };
+        var config = OpenIdConnectConfiguration.Create(documents.Discovery);
+        if (!string.IsNullOrEmpty(config.JwksUri))
+            documents.Jwks = await retriever.GetDocumentAsync(config.JwksUri, CancellationToken.None);
 
-        var config = await configManager.GetConfigurationAsync(CancellationToken.None);
-        _oidcConfigCache[authority] = (config, DateTime.UtcNow);
+        try
+        {
+            await _cache.SetStringAsync(key, JsonSerializer.Serialize(documents, JsonOptions),
+                new DistributedCacheEntryOptions
+                {
+                    AbsoluteExpirationRelativeToNow = TimeSpan.FromMinutes(OidcCacheTtlMinutes)
+                });
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger.LogWarning(ex, "Shared cache unavailable storing OIDC discovery for {Authority}", authority);
+        }
 
+        return BuildOidcConfiguration(documents);
+    }
+
+    private static OpenIdConnectConfiguration BuildOidcConfiguration(CachedOidcDocuments documents)
+    {
+        var config = OpenIdConnectConfiguration.Create(documents.Discovery);
+        if (!string.IsNullOrEmpty(documents.Jwks))
+        {
+            config.JsonWebKeySet = new JsonWebKeySet(documents.Jwks);
+            foreach (var signingKey in config.JsonWebKeySet.GetSigningKeys())
+                config.SigningKeys.Add(signingKey);
+        }
         return config;
+    }
+
+    private sealed class CachedOidcDocuments
+    {
+        public string Discovery { get; set; } = string.Empty;
+        public string? Jwks { get; set; }
+    }
+
+    private async Task StoreStateAsync(string state, McpSSOState data)
+    {
+        var json = JsonSerializer.Serialize(data, JsonOptions);
+        var ttl = TimeSpan.FromMinutes(StateExpirationMinutes);
+        try
+        {
+            if (_redis != null)
+            {
+                await _redis.GetDatabase().StringSetAsync(RedisKeyPrefix + StateKeyPrefix + state, json, ttl);
+            }
+            else
+            {
+                await _cache.SetStringAsync(StateKeyPrefix + state, json,
+                    new DistributedCacheEntryOptions { AbsoluteExpirationRelativeToNow = ttl });
+            }
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger.LogWarning(ex,
+                "Shared cache unavailable storing MCP SSO state; falling back to this copy only (callback must return here)");
+            CleanupExpiredFallbackStates();
+            _fallbackStates[state] = (data, DateTime.UtcNow.AddMinutes(StateExpirationMinutes));
+        }
+    }
+
+    /// <summary>
+    /// Reads and deletes the state (single use). With Redis: GETDEL, so exactly one copy can consume a
+    /// state. Without Redis (single copy): get, then a best-effort remove whose failure never rejects a
+    /// valid login (the entry still expires after 10 minutes).
+    /// </summary>
+    private async Task<McpSSOState?> ConsumeStateAsync(string state)
+    {
+        if (string.IsNullOrEmpty(state))
+            return null;
+
+        try
+        {
+            string? json;
+            if (_redis != null)
+            {
+                json = await _redis.GetDatabase().StringGetDeleteAsync(RedisKeyPrefix + StateKeyPrefix + state);
+            }
+            else
+            {
+                var key = StateKeyPrefix + state;
+                json = await _cache.GetStringAsync(key);
+                if (json != null)
+                {
+                    try
+                    {
+                        await _cache.RemoveAsync(key);
+                    }
+                    catch (Exception ex) when (ex is not OperationCanceledException)
+                    {
+                        _logger.LogWarning(ex, "Could not delete consumed MCP SSO state; it expires on its own");
+                    }
+                }
+            }
+
+            if (json != null)
+                return JsonSerializer.Deserialize<McpSSOState>(json, JsonOptions);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger.LogWarning(ex, "Shared cache unavailable reading MCP SSO state; checking this copy's fallback");
+        }
+
+        if (_fallbackStates.TryRemove(state, out var entry) && entry.ExpiresAt >= DateTime.UtcNow)
+            return entry.Data;
+
+        return null;
     }
 
     private async Task<string?> ValidateAndExtractEmailAsync(
@@ -791,13 +917,13 @@ public class McpSSOService : IMcpSSOService
             .TrimEnd('=')[..length];
     }
 
-    private static void CleanupExpiredStates()
+    private void CleanupExpiredFallbackStates()
     {
         var now = DateTime.UtcNow;
-        foreach (var kvp in _ssoStateStore)
+        foreach (var kvp in _fallbackStates)
         {
             if (kvp.Value.ExpiresAt < now)
-                _ssoStateStore.TryRemove(kvp.Key, out _);
+                _fallbackStates.TryRemove(kvp.Key, out _);
         }
     }
 
@@ -808,5 +934,6 @@ public class McpSSOService : IMcpSSOService
         public string CodeVerifier { get; set; } = string.Empty;
         public string Nonce { get; set; } = string.Empty;
         public string CallbackUrl { get; set; } = string.Empty;
+        public string? IssuerBaseUrl { get; set; }
     }
 }

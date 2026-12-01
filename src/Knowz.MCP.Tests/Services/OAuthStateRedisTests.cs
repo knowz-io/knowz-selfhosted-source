@@ -2,7 +2,9 @@ using FluentAssertions;
 using Knowz.MCP.Services;
 using Knowz.MCP.Services.Session;
 using Microsoft.Extensions.Caching.Distributed;
+using Microsoft.Extensions.Caching.Memory;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
 using Moq;
 using System.Text.Json;
 using Xunit;
@@ -192,49 +194,51 @@ public class OAuthStateRedisTests
         _cacheMock.Verify(c => c.Remove(capturedRequestKey), Times.Once);
     }
 
-    // VERIFY-7: Falls back to in-memory when Redis throws
+    // VERIFY-7 (OPS_McpDurableSessions R2): with Redis configured, a Redis error fails closed
+    // (503 via middleware) instead of falling back to one copy's memory.
     [Fact]
-    public void CreateAndGet_FallsBackToInMemory_WhenRedisThrows()
+    public void CreateAuthorizationRequest_FailsClosed_WhenRedisThrows()
     {
-        // Make Redis throw on all operations
         _cacheMock.Setup(c => c.Set(It.IsAny<string>(), It.IsAny<byte[]>(), It.IsAny<DistributedCacheEntryOptions>()))
             .Throws(new Exception("Redis unavailable"));
-        _cacheMock.Setup(c => c.Get(It.IsAny<string>()))
-            .Throws(new Exception("Redis unavailable"));
 
-        // Create should succeed via fallback
-        var request = _service.CreateAuthorizationRequest(
+        var act = () => _service.CreateAuthorizationRequest(
             "test-client", "http://localhost:8080/callback", "mcp:read",
             "test-state", "test-challenge", "S256");
 
-        request.Should().NotBeNull();
-
-        // Get should succeed via fallback
-        var retrieved = _service.GetAuthorizationRequest(request.RequestId);
-        retrieved.Should().NotBeNull();
-        retrieved!.ClientId.Should().Be("test-client");
+        act.Should().Throw<SessionStoreUnavailableException>();
     }
 
-    // VERIFY-7 continued: Complete auth flow works via fallback
+    // VERIFY-7 continued: a read during the outage is not "unknown request" either.
     [Fact]
-    public void CompleteAuthFlow_WorksViaFallback_WhenRedisThrows()
+    public void GetAuthorizationRequest_FailsClosed_WhenRedisReadThrows()
     {
-        var verifier = "test-verifier-for-pkce";
-        var challenge = CreateS256Challenge(verifier);
-
-        _cacheMock.Setup(c => c.Set(It.IsAny<string>(), It.IsAny<byte[]>(), It.IsAny<DistributedCacheEntryOptions>()))
-            .Throws(new Exception("Redis unavailable"));
         _cacheMock.Setup(c => c.Get(It.IsAny<string>()))
             .Throws(new Exception("Redis unavailable"));
 
-        var request = _service.CreateAuthorizationRequest(
+        var act = () => _service.GetAuthorizationRequest("some-request-id");
+
+        act.Should().Throw<SessionStoreUnavailableException>();
+    }
+
+    // VERIFY-7 continued: without Redis (process-memory cache) the full auth flow still works.
+    [Fact]
+    public void CompleteAuthFlow_WorksWithProcessMemoryCache()
+    {
+        var verifier = "test-verifier-for-pkce";
+        var challenge = CreateS256Challenge(verifier);
+        var service = new OAuthService(
+            new MemoryDistributedCache(Options.Create(new MemoryDistributedCacheOptions())),
+            _sessionStore, _loggerMock.Object);
+
+        var request = service.CreateAuthorizationRequest(
             "test-client", "http://localhost:8080/callback", "mcp:read",
             "test-state", challenge, "S256");
 
-        var code = _service.CompleteAuthorization(request.RequestId, "ukz_test_key_123456789");
+        var code = service.CompleteAuthorization(request.RequestId, "ukz_test_key_123456789");
         code.Should().NotBeNullOrEmpty();
 
-        var result = _service.ExchangeCode(code, verifier, "http://localhost:8080/callback");
+        var result = service.ExchangeCode(code, verifier, "http://localhost:8080/callback");
         result.Should().NotBeNull();
         result!.AccessToken.Should().NotBe("ukz_test_key_123456789");
         _sessionStore.GetApiKey(result.AccessToken).Should().Be("ukz_test_key_123456789");
@@ -320,30 +324,23 @@ public class OAuthStateRedisTests
         result.Should().BeNull();
     }
 
-    // VERIFY-9: CleanupExpired cleans fallback dictionaries only
+    // VERIFY-9: CleanupExpired does not remove live entries (process-memory cache, no Redis)
     [Fact]
-    public void CleanupExpired_CleansFallbackDictionaries()
+    public void CleanupExpired_KeepsLiveEntries()
     {
-        // Make Redis fail so items go to fallback
-        _cacheMock.Setup(c => c.Set(It.IsAny<string>(), It.IsAny<byte[]>(), It.IsAny<DistributedCacheEntryOptions>()))
-            .Throws(new Exception("Redis unavailable"));
-        _cacheMock.Setup(c => c.Get(It.IsAny<string>()))
-            .Throws(new Exception("Redis unavailable"));
+        var service = new OAuthService(
+            new MemoryDistributedCache(Options.Create(new MemoryDistributedCacheOptions())),
+            _sessionStore, _loggerMock.Object);
 
-        // Create a request — it will be in fallback
-        var request = _service.CreateAuthorizationRequest(
+        var request = service.CreateAuthorizationRequest(
             "test-client", "http://localhost:8080/callback", "mcp:read",
             "test-state", "test-challenge", "S256");
 
-        // Should still be accessible (not expired)
-        var retrieved = _service.GetAuthorizationRequest(request.RequestId);
-        retrieved.Should().NotBeNull();
+        service.GetAuthorizationRequest(request.RequestId).Should().NotBeNull();
 
-        // Cleanup should not remove non-expired entries
-        _service.CleanupExpired();
+        service.CleanupExpired();
 
-        retrieved = _service.GetAuthorizationRequest(request.RequestId);
-        retrieved.Should().NotBeNull("non-expired entries should survive cleanup");
+        service.GetAuthorizationRequest(request.RequestId).Should().NotBeNull("non-expired entries should survive cleanup");
     }
 
     private static string CreateS256Challenge(string verifier)

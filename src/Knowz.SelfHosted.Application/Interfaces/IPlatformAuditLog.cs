@@ -26,7 +26,7 @@ public interface IPlatformAuditLog
     /// Mark a run as failed. <paramref name="errorMessage"/> is sanitized before insert —
     /// API keys and URLs with basic-auth credentials are stripped, output is truncated to 500 chars.
     /// </summary>
-    Task FailAsync(Guid runId, string errorMessage, CancellationToken ct = default);
+    Task FailAsync(Guid runId, string errorMessage, CancellationToken ct = default, PlatformSyncRunResult? progress = null);
 
     /// <summary>
     /// Return the history for the current tenant, ordered StartedAt DESC.
@@ -38,7 +38,7 @@ public interface IPlatformAuditLog
         int page,
         int pageSize,
         CancellationToken ct = default,
-        Guid? vaultSyncLinkId = null);
+        Guid? vaultSyncLinkId = null, IReadOnlyCollection<Guid>? readableVaults = null, Guid? requesterUserId = null);
 
     /// <summary>
     /// Count rows for the tenant where <c>StartedAt &gt;= UtcNow - window</c>.

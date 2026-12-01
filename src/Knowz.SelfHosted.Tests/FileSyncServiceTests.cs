@@ -1,5 +1,8 @@
 using System.Net;
 using System.Text;
+using System.Text.Json;
+using System.Security.Cryptography;
+using Knowz.SelfHosted.Application.DTOs;
 using Knowz.Core.Entities;
 using Knowz.Core.Enums;
 using Microsoft.EntityFrameworkCore.Diagnostics;
@@ -154,7 +157,7 @@ public class FileSyncServiceTests : IDisposable
 
     private static string ManifestWith(Guid fileId, long size) =>
         "{\"success\":true,\"data\":{\"files\":[{\"fileRecordId\":\"" + fileId +
-        "\",\"fileName\":\"notes.txt\",\"sizeBytes\":" + size +
+        "\",\"attachments\":[],\"fileName\":\"notes.txt\",\"sizeBytes\":" + size +
         ",\"contentType\":\"text/plain\",\"updatedAt\":\"2026-09-01T00:00:00Z\"}],\"serverTimestamp\":\"2026-09-04T00:00:00Z\"}}";
 
     private static string? ApiKeyHeader(HttpRequestMessage req) =>
@@ -294,6 +297,52 @@ public class FileSyncServiceTests : IDisposable
     // ------------------------------------------------------------------ stream download proof
 
     [Fact]
+    public async Task CommentAttachmentKeepsBothOwnersAndAnUnchangedRepeatDoesNotDownload()
+    {
+        var link = SeedConnectionLink();
+        var itemId = Guid.NewGuid();
+        var commentId = Guid.NewGuid();
+        _db.KnowledgeItems.Add(new() { Id = itemId, TenantId = TenantId, Title = "Owner", Content = "Note" });
+        _db.KnowledgeVaults.Add(new() { TenantId = TenantId, KnowledgeId = itemId, VaultId = LocalVaultId });
+        _db.Comments.Add(new() { Id = commentId, KnowledgeId = itemId, TenantId = TenantId, Body = "Comment" });
+        await _db.SaveChangesAsync();
+        var manifest = ManifestWith(RemoteFileId, 4).Replace("\"fileName\":", $"\"attachments\":[{{\"knowledgeId\":\"{itemId}\",\"commentId\":\"{commentId}\"}}],\"fileName\":");
+        _handler.ResponseFactory = req => req.RequestUri!.AbsolutePath.EndsWith("/manifest")
+            ? Json(manifest) : new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent("data"u8.ToArray()) };
+        _storage.UploadAsync(TenantId, Arg.Any<Guid>(), Arg.Any<Stream>(), Arg.Any<string>(), Arg.Any<CancellationToken>())
+            .Returns(ci => { ci.Arg<Stream>().CopyTo(Stream.Null); return "stored"; });
+        _storage.DownloadAsync(TenantId, Arg.Any<Guid>(), Arg.Any<CancellationToken>()).Returns(_ =>
+            ((Stream)new MemoryStream("data"u8.ToArray()), "text/plain", "owner.txt"));
+        var (service, _) = Build();
+        var first = await service.SyncFilesAsync(link);
+        Assert.True(first.Success, string.Join(" | ", first.Errors));
+        Assert.Equal(4, first.BytesTransferred);
+        Assert.True(await _db.FileAttachments.AnyAsync(a => a.FileRecordId == RemoteFileId && a.CommentId == commentId && a.KnowledgeId == itemId));
+        var repeat = await service.SyncFilesAsync(link);
+        Assert.True(repeat.Success);
+        Assert.Equal(0, repeat.Downloaded);
+    }
+
+    [Fact]
+    public async Task LargeAttachmentIsRequestedAndMissingBytesIdentifyTheFile()
+    {
+        var link = SeedConnectionLink();
+        link.LastPullCursor = DateTime.UtcNow;
+        await _db.SaveChangesAsync();
+        _handler.ResponseFactory = request => request.RequestUri!.AbsolutePath.EndsWith("/manifest")
+            ? Json(ManifestWith(RemoteFileId, 183_802_634))
+            : new HttpResponseMessage(HttpStatusCode.NotFound);
+        var (service, _) = Build();
+
+        var result = await service.SyncFilesAsync(link);
+
+        Assert.False(result.Success);
+        Assert.Contains(result.Errors, error => error.Contains(RemoteFileId.ToString()));
+        Assert.Equal(2, _handler.Requests.Count);
+        Assert.Empty(_handler.Requests[0].RequestUri!.Query);
+    }
+
+    [Fact]
     public async Task SyncFiles_DownloadsStreamedBytesThroughApi_AndCreatesLocalFileRecord()
     {
         var link = SeedConnectionLink();
@@ -347,6 +396,103 @@ public class FileSyncServiceTests : IDisposable
         Assert.False(result.Success);
         Assert.NotEmpty(result.Errors);
         Assert.DoesNotContain(result.Errors, e => e.Contains(ApiKey));
+    }
+
+    [Theory]
+    [InlineData(SyncDirection.PushOnly)]
+    [InlineData(SyncDirection.PullOnly)]
+    public async Task DirectionControlsBytesAndPushSendsScopedOwnersAndVerifiedReceipt(SyncDirection direction)
+    {
+        var link = SeedConnectionLink();
+        var item = new Knowledge { TenantId = TenantId, Title = "Local owner" };
+        var remoteItem = Guid.NewGuid();
+        var localFile = new FileRecord { TenantId = TenantId, FileName = "proof.txt", SizeBytes = 4, ContentType = "text/plain" };
+        var comment = new KnowledgeComment { TenantId = TenantId, KnowledgeId = item.Id, Body = "Comment" };
+        _db.KnowledgeItems.Add(item);
+        _db.Comments.Add(comment);
+        _db.KnowledgeVaults.Add(new() { KnowledgeId = item.Id, VaultId = LocalVaultId }); // Older valid junction
+        _db.VaultSyncItemStates.Add(new() { VaultSyncLinkId = link.Id, RemoteId = remoteItem, LocalId = item.Id });
+        _db.FileRecords.Add(localFile);
+        _db.FileAttachments.Add(new() { TenantId = TenantId, FileRecordId = localFile.Id, KnowledgeId = item.Id, CommentId = comment.Id });
+        await _db.SaveChangesAsync();
+        var digest = Convert.ToHexStringLower(SHA256.HashData("data"u8));
+        _storage.DownloadAsync(TenantId, Arg.Any<Guid>(), Arg.Any<CancellationToken>()).Returns(_ =>
+            ((Stream)new MemoryStream("data"u8.ToArray()), "text/plain", "proof.txt"));
+        _storage.UploadAsync(TenantId, Arg.Any<Guid>(), Arg.Any<Stream>(), Arg.Any<string>(), Arg.Any<CancellationToken>()).Returns(c => { c.Arg<Stream>().CopyTo(Stream.Null); return "stored"; });
+        _handler.ResponseFactory = req =>
+        {
+            if (req.RequestUri!.AbsolutePath.EndsWith("/manifest"))
+                return Json(ManifestWith(RemoteFileId,4).Replace("\"fileName\":", $"\"attachments\":[{{\"knowledgeId\":\"{remoteItem}\",\"commentId\":\"{comment.Id}\"}}],\"contentHash\":\"{digest}\",\"fileName\":"));
+            if (req.Method == HttpMethod.Get) return new(HttpStatusCode.OK) { Content = new ByteArrayContent("data"u8.ToArray()) };
+            var parts = ((MultipartFormDataContent)req.Content!).ToDictionary(part => part.Headers.ContentDisposition!.Name!.Trim('"'));
+            Assert.Equal("4", parts["sizeBytes"].ReadAsStringAsync().Result);
+            Assert.Equal(digest, parts["sha256"].ReadAsStringAsync().Result);
+            var association = JsonDocument.Parse(parts["attachments"].ReadAsStringAsync().Result).RootElement[0];
+            Assert.Equal(remoteItem,association.GetProperty("knowledgeId").GetGuid());
+            Assert.Equal(comment.Id,association.GetProperty("commentId").GetGuid());
+            return Json(JsonSerializer.Serialize(new { success = true, fileRecordId = localFile.Id, sizeBytes = 4, sha256 = digest, matched = false }));
+        };
+        var result = await Build().service.SyncFilesAsync(link, direction: direction);
+        Assert.True(result.Success,string.Join(" | ",result.Errors));
+        Assert.Equal(direction == SyncDirection.PullOnly ? 1 : 0,result.Downloaded);
+        Assert.Equal(direction == SyncDirection.PushOnly ? 1 : 0,result.Uploaded);
+        Assert.Equal(2,_handler.Requests.Count);
+        if (direction == SyncDirection.PullOnly)
+            Assert.True(await _db.FileAttachments.AnyAsync(a => a.FileRecordId == RemoteFileId && a.KnowledgeId == item.Id && a.CommentId == comment.Id));
+    }
+
+    [Fact]
+    public async Task ExistingOwnerAndDifferentPhysicalDigestReportsImmutableConflictWithoutWriting()
+    {
+        var link = SeedConnectionLink();
+        var item = new Knowledge { TenantId = TenantId };
+        _db.KnowledgeItems.Add(item);
+        _db.KnowledgeVaults.Add(new() { KnowledgeId = item.Id, VaultId = LocalVaultId, TenantId = TenantId });
+        _db.FileRecords.Add(new() { Id = RemoteFileId, TenantId = TenantId, FileName = "file", SizeBytes = 4 });
+        _db.FileAttachments.Add(new() { KnowledgeId = item.Id, FileRecordId = RemoteFileId, TenantId = TenantId });
+        await _db.SaveChangesAsync();
+        _storage.DownloadAsync(TenantId,RemoteFileId,Arg.Any<CancellationToken>()).Returns(_ => ((Stream)new MemoryStream("data"u8.ToArray()),"text/plain","file"));
+        _handler.ResponseFactory = _ => Json(ManifestWith(RemoteFileId,4).Replace("\"fileName\":",$"\"contentHash\":\"{Convert.ToHexStringLower(SHA256.HashData("diff"u8))}\",\"fileName\":"));
+        var result = await Build().service.SyncFilesAsync(link);
+        Assert.False(result.Success);
+        Assert.Contains(result.Errors, error => error.Contains(RemoteFileId.ToString()) && error.Contains("different", StringComparison.OrdinalIgnoreCase));
+        Assert.Single(_handler.Requests);
+        Assert.Equal(0,result.Uploaded + result.Downloaded);
+    }
+
+    [Fact]
+    public async Task PushRepairsAnExistingRemoteMetadataRowWithMissingBytes()
+    {
+        var link = SeedConnectionLink();
+        var item = new Knowledge { TenantId = TenantId };
+        _db.KnowledgeItems.Add(item);
+        _db.KnowledgeVaults.Add(new() { KnowledgeId = item.Id, VaultId = LocalVaultId, TenantId = TenantId });
+        _db.FileRecords.Add(new() { Id = RemoteFileId, TenantId = TenantId, FileName = "source.txt", SizeBytes = 4 });
+        _db.FileAttachments.Add(new() { FileRecordId = RemoteFileId, TenantId = TenantId, KnowledgeId = item.Id });
+        await _db.SaveChangesAsync();
+        _storage.DownloadAsync(TenantId, RemoteFileId, Arg.Any<CancellationToken>()).Returns(_ =>
+            ((Stream)new MemoryStream("data"u8.ToArray()), "text/plain", "source.txt"));
+        _handler.ResponseFactory = request =>
+        {
+            if (request.RequestUri!.AbsolutePath.EndsWith("/manifest")) return Json(ManifestWith(RemoteFileId, 4));
+            if (request.Method == HttpMethod.Get) return new(HttpStatusCode.NotFound);
+            return Json(JsonSerializer.Serialize(new { success = true, fileRecordId = RemoteFileId, sizeBytes = 4,
+                sha256 = Convert.ToHexStringLower(SHA256.HashData("data"u8)) }));
+        };
+        var result = await Build().service.SyncFilesAsync(link, direction: SyncDirection.PushOnly);
+        Assert.True(result.Success, string.Join(" | ",result.Errors));
+        Assert.Equal(1,result.Uploaded);
+    }
+
+    [Theory]
+    [InlineData("{\"success\":true,\"data\":{}}")]
+    [InlineData("{\"success\":true,\"data\":{\"files\":[],\"nextCursor\":\"remaining\"}}")]
+    [InlineData("{\"success\":true,\"data\":{\"files\":[{\"fileRecordId\":\"c1428038-bfde-4e97-9763-a302dd3988e4\",\"sizeBytes\":4}]}}")]
+    public async Task IncompleteManifestCannotReportSuccess(string body)
+    {
+        var link = SeedConnectionLink();
+        _handler.ResponseFactory = _ => Json(body);
+        Assert.False((await Build().service.SyncFilesAsync(link)).Success);
     }
 
     // ------------------------------------------------------------------ handler

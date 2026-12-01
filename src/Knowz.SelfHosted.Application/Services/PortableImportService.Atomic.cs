@@ -27,6 +27,8 @@ public partial class PortableImportService
         internal string? AuthorityBinding;
         internal Guid[] KnowledgeIds = [];
         internal Guid[] FileIds = [];
+        internal IReadOnlyDictionary<Guid, Guid>? AuthorizedKnowledgeOwners;
+        internal IReadOnlyDictionary<Guid, Guid>? AuthorizedCommentOwners;
         internal ImportConflictStrategy Strategy;
         internal Dictionary<Guid, LegacyBinary> Files = new();
         internal Func<CancellationToken, Task>? RequireAuthority;
@@ -36,7 +38,8 @@ public partial class PortableImportService
 
     private Task<PortableImportResult> ImportCoreAsync(PortableExportPackage package, ImportConflictStrategy strategy,
         CancellationToken ct, Func<PortableFileRecord, Stream?>? openBinary, Guid? targetVaultId = null,
-        IReadOnlyCollection<Guid>? existingVaults = null, Func<CancellationToken, Task>? requireAuthority = null, Guid? trustedActorId = null, string? authorityBinding = null)
+        IReadOnlyCollection<Guid>? existingVaults = null, Func<CancellationToken, Task>? requireAuthority = null, Guid? trustedActorId = null, string? authorityBinding = null,
+        IReadOnlyDictionary<Guid, Guid>? knowledgeOwners = null, IReadOnlyDictionary<Guid, Guid>? commentOwners = null)
     {
         // Existing graph adapters own their transaction and durable media journal. Their explicit
         // internal metadata entry point does not enter this direct-import operation.
@@ -44,7 +47,7 @@ public partial class PortableImportService
             return Task.FromResult(new PortableImportResult { StrategyUsed = strategy,
                 Error = "Direct import requires its own atomic operation; use the staged archive metadata path inside an existing transaction." });
         var state = new LegacyImportState { TenantId = _tenantProvider.TenantId, ActorId = trustedActorId ?? _actorProvider?.ActorId ?? Guid.Empty, AuthorityBinding = authorityBinding,
-            TargetVaultId = targetVaultId, RequireAuthority = requireAuthority, Strategy = strategy };
+            TargetVaultId = targetVaultId, AuthorizedKnowledgeOwners = knowledgeOwners, AuthorizedCommentOwners = commentOwners, RequireAuthority = requireAuthority, Strategy = strategy };
         // The configured strategy establishes a legal provider transaction scope. Every failure
         // inside this operation is caught here, so physical uploads and ambiguous COMMITs are never replayed.
         return _db.Database.CreateExecutionStrategy().ExecuteAsync(async () =>
@@ -66,9 +69,10 @@ public partial class PortableImportService
 
     internal Task<PortableImportResult> ImportStreamAsync(PortableExportPackage package, ImportConflictStrategy strategy,
         Func<PortableFileRecord, Stream?> openBinary, Func<CancellationToken, Task> requireAuthority, Guid actorId,
-        string authorityBinding, CancellationToken ct)
+        string authorityBinding, CancellationToken ct, IReadOnlyDictionary<Guid, Guid>? knowledgeOwners = null,
+        IReadOnlyDictionary<Guid, Guid>? commentOwners = null)
         => ImportCoreAsync(package, strategy, ct, openBinary, requireAuthority: requireAuthority,
-            trustedActorId: actorId, authorityBinding: authorityBinding);
+            trustedActorId: actorId, authorityBinding: authorityBinding, knowledgeOwners: knowledgeOwners, commentOwners: commentOwners);
 
     private async Task PrepareLegacyImportAsync(LegacyImportState state, PortableExportPackage package,
         ImportConflictStrategy strategy, Func<string, Guid, Guid> resolveId,

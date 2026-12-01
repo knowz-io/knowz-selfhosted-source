@@ -18,10 +18,12 @@ public record PlatformSyncRunStart(
 /// <see cref="Status"/> must be <see cref="PlatformSyncRunStatus.Succeeded"/> or
 /// <see cref="PlatformSyncRunStatus.Partial"/> — failures go through FailAsync so error sanitization runs.
 /// </summary>
+public record VaultSyncReport(SyncDirection Direction, bool ReachedItemLimit, IReadOnlyList<string> Details);
+
 public record PlatformSyncRunResult(
     int ItemCount,
     long BytesTransferred,
-    PlatformSyncRunStatus Status);
+    PlatformSyncRunStatus Status, VaultSyncReport? Report = null);
 
 /// <summary>
 /// Display-safe projection of a <see cref="PlatformSyncRun"/>.
@@ -40,4 +42,4 @@ public record PlatformSyncRunDto(
     PlatformSyncRunStatus Status,
     string? ErrorMessage,
     DateTime StartedAt,
-    DateTime? CompletedAt);
+    DateTime? CompletedAt, VaultSyncReport? Report = null);

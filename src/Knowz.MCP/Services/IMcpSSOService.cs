@@ -9,7 +9,10 @@ public interface IMcpSSOService
     List<McpSSOProvider> GetEnabledProviders();
 
     /// <summary>Starts the OIDC flow: generates authorize URL, stores state.</summary>
-    Task<McpSSOStartResult> StartSSOFlowAsync(string provider, string requestId, string callbackUrl);
+    /// <param name="callbackUrl">Exact redirect_uri sent to the identity provider (must be registered there).</param>
+    /// <param name="issuerBaseUrl">Base URL the MCP client discovered; returned with the callback result so the
+    /// RFC 9207 <c>iss</c> matches even when the callback lands on a different host alias.</param>
+    Task<McpSSOStartResult> StartSSOFlowAsync(string provider, string requestId, string callbackUrl, string? issuerBaseUrl = null);
 
     /// <summary>Handles OIDC callback: validates token, resolves email to API key via platform.</summary>
     Task<McpSSOCallbackResult> HandleSSOCallbackAsync(string code, string state);
@@ -48,4 +51,6 @@ public class McpSSOCallbackResult
     public string? ApiKey { get; set; }
     public string? Email { get; set; }
     public string? UserId { get; set; }
+    /// <summary>Base URL where the flow started (the MCP client's discovered issuer); null for older state.</summary>
+    public string? IssuerBaseUrl { get; set; }
 }

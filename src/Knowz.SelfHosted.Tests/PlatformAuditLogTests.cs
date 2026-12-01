@@ -122,6 +122,30 @@ public class PlatformAuditLogTests : IDisposable
     }
 
     [Fact]
+    public async Task ReopenedHistoryPreservesReasonsAndBytesAndFiltersBeforePagination()
+    {
+        var actor = Guid.NewGuid(); var permitted = Guid.NewGuid();
+        var accessibleLink = new VaultSyncLink { LocalVaultId = permitted };
+        var hiddenLink = new VaultSyncLink { LocalVaultId = Guid.NewGuid() };
+        _db.VaultSyncLinks.AddRange(accessibleLink, hiddenLink);
+        await _db.SaveChangesAsync();
+        foreach (var link in new[] { accessibleLink, hiddenLink })
+        {
+            var id = await _service.StartAsync(new(actor, null, PlatformSyncOperation.PullVault, PlatformSyncDirection.Pull, link.Id));
+            await _service.CompleteAsync(id, new(1, 321, PlatformSyncRunStatus.Partial,
+                new(SyncDirection.Full, false, ["A file was unavailable."])));
+        }
+        _db.ChangeTracker.Clear();
+        var rows = await _service.GetHistoryAsync(TenantId, 1, 1, default, null, [permitted], actor);
+        var visible = Assert.Single(rows);
+        Assert.Equal(accessibleLink.Id, visible.VaultSyncLinkId);
+        Assert.Equal(321, visible.BytesTransferred);
+        Assert.False(visible.Report!.ReachedItemLimit);
+        Assert.Contains("A file was unavailable.", visible.Report.Details);
+        Assert.Empty(await _service.GetHistoryAsync(TenantId, 1, 20, default, hiddenLink.Id, [permitted], actor));
+    }
+
+    [Fact]
     public async Task CompleteAsync_UnknownRunId_LogsButDoesNotThrow()
     {
         await _service.CompleteAsync(

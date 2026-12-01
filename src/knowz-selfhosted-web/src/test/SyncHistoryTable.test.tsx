@@ -150,10 +150,20 @@ describe('SyncHistoryTable — partial status explainer (S9, VERIFY-SH-8)', () =
   }
 
   it('Should_ExplainTheItemCap_OnThePartialBadge', () => {
-    renderTable({ history: [partialRun] })
+    renderTable({ history: [{ ...partialRun, report: {direction:'Full', reachedItemLimit:true, details:[]} }] })
     const badge = screen.getByText('Partial')
     expect(badge.getAttribute('title')).toContain('100-item limit')
     expect(badge.getAttribute('title')).toMatch(/run again/i)
+  })
+
+  it('shows the stored partial details and transferred bytes without inventing a limit for historical or incomplete records', async () => {
+    renderTable({ history: [partialRun, { ...partialRun, id: 'incomplete', bytesTransferred: 321,
+      report: { direction: 'PullOnly', reachedItemLimit: false, details: ['File 123 was missing.'] } }] })
+    const badges = screen.getAllByText('Partial')
+    expect(badges.every(b => !b.title.includes('100-item'))).toBe(true)
+    await userEvent.setup().click(badges[1])
+    expect(screen.getByText('File 123 was missing.')).toBeInTheDocument()
+    expect(screen.getByText(/321 bytes/i)).toBeInTheDocument()
   })
 
   it('Should_NotAddATitle_ToOtherStatusBadges', () => {
