@@ -643,6 +643,9 @@ public class OidcUserClaims
     public string? Email { get; init; }
     public bool EmailVerified { get; init; }
 
+    /// <summary>Absent on claims cached before account-only email assertions were enforced.</summary>
+    public bool IdentityEvidenceChecked { get; init; }
+
     /// <summary>
     /// Stable subject for logins that do not reveal a user id (API key login). Derived from,
     /// but not reversible to, the API key — the raw key must never be used as a subject.

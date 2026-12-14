@@ -51,13 +51,13 @@ public class RedisMcpSessionStore : IMcpSessionStore
             _cache.SetString(KeyPrefix + sessionId, json, options);
             _redisAvailable = true;
 
-            _logger.LogDebug("Stored API key for MCP session {SessionId} in Redis", sessionId);
+            _logger.LogDebug("Stored API key for MCP session in Redis");
         }
         catch (Exception ex)
         {
             _redisAvailable = false;
             SessionStoreFailure.ThrowIfFailClosed(_failClosed, ex, "session.store", _logger);
-            _logger.LogWarning(ex, "Redis unavailable, falling back to in-memory for session {SessionId}", sessionId);
+            _logger.LogWarning(ex, "Redis unavailable, falling back to in-memory for MCP session");
 
             _fallbackStore.AddOrUpdate(
                 sessionId,
@@ -86,7 +86,7 @@ public class RedisMcpSessionStore : IMcpSessionStore
         {
             _redisAvailable = false;
             SessionStoreFailure.ThrowIfFailClosed(_failClosed, ex, "session.get", _logger);
-            _logger.LogWarning(ex, "Redis unavailable during GetApiKey for session {SessionId}, checking fallback", sessionId);
+            _logger.LogWarning(ex, "Redis unavailable during GetApiKey for MCP session, checking fallback");
         }
 
         if (_fallbackStore.TryGetValue(sessionId, out var fallbackData))
@@ -103,12 +103,12 @@ public class RedisMcpSessionStore : IMcpSessionStore
         try
         {
             _cache.Remove(KeyPrefix + sessionId);
-            _logger.LogDebug("Removed MCP session {SessionId} from Redis", sessionId);
+            _logger.LogDebug("Removed MCP session from Redis");
         }
         catch (Exception ex)
         {
             SessionStoreFailure.ThrowIfFailClosed(_failClosed, ex, "session.remove", _logger);
-            _logger.LogWarning(ex, "Redis unavailable during RemoveSession for {SessionId}", sessionId);
+            _logger.LogWarning(ex, "Redis unavailable during RemoveSession for MCP session");
         }
 
         _fallbackStore.TryRemove(sessionId, out _);

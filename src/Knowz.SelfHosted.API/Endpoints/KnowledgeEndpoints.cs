@@ -106,37 +106,36 @@ public static class KnowledgeEndpoints
 
             var userId = VaultEndpoints.GetUserIdFromContext(context);
 
-            var result = await svc.CreateKnowledgeAsync(
+            var attachmentIds = req.AttachmentFileRecordIds?.Distinct().ToArray() ?? [];
+            Task<CreateKnowledgeResult> CreateAsync(string? destination, bool queueProcessingAfterCommit = false) => svc.CreateKnowledgeAsync(
                 req.Content,
                 // Leave as placeholder when caller didn't supply one — EnrichmentBackgroundService
                 // regenerates via GenerateTitleAsync from combined content + attachments.
                 req.Title ?? "Untitled",
                 req.Type ?? "Note",
-                req.VaultId,
+                destination,
                 req.Tags ?? new List<string>(),
                 req.Source,
                 ct,
-                userId);
+                userId, queueProcessingAfterCommit);
 
-            // Attach pre-uploaded files to the newly created knowledge item
-            if (req.AttachmentFileRecordIds?.Count > 0)
+            if (attachmentIds.Length == 0)
             {
-                var logger = context.RequestServices.GetRequiredService<ILoggerFactory>()
-                    .CreateLogger("KnowledgeEndpoints");
-                foreach (var fileRecordId in req.AttachmentFileRecordIds)
-                {
-                    try
-                    {
-                        await fileSvc.AttachToKnowledgeAsync(fileRecordId, result.Id, ct);
-                    }
-                    catch (Exception ex)
-                    {
-                        logger.LogWarning(ex, "Failed to attach file {FileRecordId} to knowledge {KnowledgeId}", fileRecordId, result.Id);
-                    }
-                }
+                var result = await CreateAsync(req.VaultId);
+                return Results.Created($"/api/v1/knowledge/{result.Id}", result);
             }
 
-            return Results.Created($"/api/v1/knowledge/{result.Id}", result);
+            return await OrdinaryFileScope.RunAsync(context, async custody =>
+            {
+                var vault = await custody.AttachmentDestinationAsync(req.VaultId, ct);
+                if (!vault.HasValue) return Results.NotFound();
+                var writable = await custody.FileIdsAsync(FileGrant.Write, ct, attachmentIds);
+                if (await writable.CountAsync(ct) != attachmentIds.Length) return Results.NotFound();
+                var result = await CreateAsync(vault.Value.ToString(), queueProcessingAfterCommit: true);
+                foreach (var fileRecordId in attachmentIds)
+                    await fileSvc.AttachToKnowledgeAsync(fileRecordId, result.Id, ct, processingAlreadyQueued: true);
+                return Results.Created($"/api/v1/knowledge/{result.Id}", result);
+            }, ct, effectful: true);
         }).Produces<CreateKnowledgeResult>(201).Produces(400);
 
         group.MapPut("/{id:guid}", async (
@@ -202,9 +201,6 @@ public static class KnowledgeEndpoints
             if (string.IsNullOrWhiteSpace(req.Instruction))
                 return Results.BadRequest(new { error = "instruction is required" });
 
-            if (await svc.IsSealedAsync(id, ct))
-                return Results.Json(new { error = new SealedItemLockedException().Message }, statusCode: StatusCodes.Status409Conflict);
-
             // Check write access to this knowledge item's vaults
             var vaultIds = await svc.GetKnowledgeVaultIdsAsync(id, ct);
             if (vaultIds.Count > 0)
@@ -227,11 +223,12 @@ public static class KnowledgeEndpoints
             if (item is null)
                 return Results.NotFound(new { error = "Knowledge item not found" });
 
-            if (string.IsNullOrWhiteSpace(item.Content))
-                return Results.BadRequest(new { error = "Knowledge item has no content to amend" });
-
             try
             {
+                await svc.RequireOrdinaryMutationAsync(id, ct);
+                if (string.IsNullOrWhiteSpace(item.Content))
+                    return Results.BadRequest(new { error = "Knowledge item has no content to amend" });
+
                 var amendedContent = await amendmentService.ApplyContentUpdateAsync(item.Content, req.Instruction, ct);
                 var result = await svc.UpdateKnowledgeAsync(id, null, amendedContent, null, null, null, ct);
                 return result is null
@@ -242,11 +239,15 @@ public static class KnowledgeEndpoints
             {
                 return Results.Json(new { error = ex.Message }, statusCode: StatusCodes.Status409Conflict);
             }
+            catch (InvalidOperationException ex) when (ex.Message.StartsWith("AMEND_", StringComparison.Ordinal))
+            {
+                return Results.Json(new { error = ex.Message }, statusCode: StatusCodes.Status422UnprocessableEntity);
+            }
             catch (InvalidOperationException ex) when (ex.Message.Contains("not configured"))
             {
                 return Results.BadRequest(new { error = ex.Message });
             }
-        }).Produces<object>().Produces(400).Produces(404).Produces(409);
+        }).Produces<object>().Produces(400).Produces(404).Produces(409).Produces(422);
 
         group.MapDelete("/{id:guid}", async (
             KnowledgeService svc,

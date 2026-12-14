@@ -490,7 +490,7 @@ public sealed partial class SelfHostedGraphStoreTests : IDisposable
         var (source, _, _) = Fixture();
         Assert.True((await _graph.ImportAsync(source, null, "trusted:http-fixture", ImportConflictStrategy.Skip, null, CancellationToken.None)).Success);
         var restored = await _graph.ExportAsync(new ExportScope { Type = ExportScopeType.Tenant }, false, CancellationToken.None);
-        var user = new User { Id = Guid.NewGuid(), TenantId = _tenant, Username = "local-reader", IsActive = true };
+        var user = new User { Id = Guid.NewGuid(), TenantId = _tenant, Username = "local-manager", Role = Knowz.Core.Enums.UserRole.Admin, IsActive = true };
         _db.Users.Add(user); await _db.SaveChangesAsync();
         var builder = Microsoft.AspNetCore.Builder.WebApplication.CreateBuilder();
         builder.WebHost.UseTestServer();
@@ -514,6 +514,20 @@ public sealed partial class SelfHostedGraphStoreTests : IDisposable
         await app.StartAsync();
         using var client = app.GetTestClient();
         var vault = restored.Data.Vaults.Single().Id;
+        var readState = await client.GetFromJsonAsync<System.Text.Json.JsonElement>($"/api/v1/vaults/{vault}/encryption");
+        Assert.Equal("Enabled", readState.GetProperty("status").GetString());
+        var protectedAdmission = await client.GetFromJsonAsync<System.Text.Json.JsonElement>($"/api/v1/vaults/{vault}/encryption/write-admission");
+        Assert.Equal("Enabled", protectedAdmission.GetProperty("status").GetString());
+        Assert.Equal(vault, protectedAdmission.GetProperty("vaultId").GetGuid());
+        Assert.Equal(2, protectedAdmission.EnumerateObject().Count());
+        var ordinary = new Vault { TenantId = _tenant, Name = "Plain destination", IsDefault = true };
+        _db.Vaults.Add(ordinary);
+        (await _db.Vaults.SingleAsync(v => v.Id == vault)).IsDefault = false;
+        await _db.SaveChangesAsync();
+        var ordinaryAdmission = await client.GetFromJsonAsync<System.Text.Json.JsonElement>("/api/v1/vaults/default/encryption/write-admission");
+        Assert.Equal("None", ordinaryAdmission.GetProperty("status").GetString());
+        Assert.Equal(ordinary.Id, ordinaryAdmission.GetProperty("vaultId").GetGuid());
+        Assert.Equal(System.Net.HttpStatusCode.Forbidden, (await client.GetAsync($"/api/v1/vaults/{ordinary.Id}/encryption/write-admission?knowledgeId={restored.SealedItems![0].Id}")).StatusCode);
         var anchorPlan = Guid.NewGuid();
         _db.ShCryptoContextImportAnchors.Add(new() { TenantId = _tenant, ContextId = restored.CryptoContexts![0].ContextId, PlanId = anchorPlan,
             ArchiveId = Guid.NewGuid(), OriginalBindingId = restored.CryptoContexts[0].OriginalBindingId, ManifestSha256 = new string('a', 64), MappingSha256 = new string('b', 64), PackageSha256 = new string('c', 64), PlanSha256 = new string('d', 64), SourceTrust = "unverified" });
@@ -591,6 +605,7 @@ public sealed partial class SelfHostedGraphStoreTests : IDisposable
         (await _db.Users.SingleAsync(x => x.Id == user.Id)).IsActive = false; await _db.SaveChangesAsync();
         var revokedUpdate = await client.PutAsJsonAsync($"/api/v1/encrypted/items/{restored.SealedItems[0].Id}", new { record = restored.SealedItems[0], payloadKeyReferences = restored.PayloadKeyReferences });
         Assert.Equal(System.Net.HttpStatusCode.Forbidden, revokedUpdate.StatusCode);
+        Assert.Equal(System.Net.HttpStatusCode.Forbidden, (await client.GetAsync($"/api/v1/vaults/{ordinary.Id}/encryption/write-admission")).StatusCode);
         Assert.Equal(System.Net.HttpStatusCode.Forbidden, (await client.GetAsync($"/api/v1/encrypted/items/{restored.SealedItems[0].Id}/versions")).StatusCode);
         Assert.Equal(System.Net.HttpStatusCode.Forbidden, (await client.GetAsync("/api/v1/portability/archives/identity")).StatusCode);
         Assert.Equal(System.Net.HttpStatusCode.Forbidden, (await client.GetAsync($"/api/v1/vaults/{vault}/encryption/contexts")).StatusCode);
@@ -931,7 +946,11 @@ public sealed partial class SelfHostedGraphStoreTests : IDisposable
         Assert.True((await _lifecycle.SelectPrimaryAsync(vault, catalog.Contexts.Single().ContextId, catalog.Keys.Single().Fingerprint, catalog.Revision, CancellationToken.None)).Ok);
         source.CryptoKeyCatalog![0].Lifecycle = "retired";
         Assert.True((await _graph.ImportAsync(source, null, "trusted:retirement", ImportConflictStrategy.Skip, null, CancellationToken.None)).Success);
-        Assert.False((await _db.ShVaultCryptoContextLinks.SingleAsync()).IsPrimaryWriteContext);
+        var retiredPrimary = await _db.ShVaultCryptoContextLinks.SingleAsync();
+        Assert.False(retiredPrimary.IsPrimaryWriteContext);
+        Assert.NotNull(retiredPrimary.PrimaryWriteFingerprint);
+        Assert.NotNull(retiredPrimary.PrimaryWriteGeneration);
+        Assert.False((await _lifecycle.GetCatalogAsync(vault, default))!.HasInitialWriterSlot);
         Assert.Equal("retired", (await _db.ShCryptoKeyIdentities.SingleAsync()).SourceLifecycle);
         source.CryptoKeyCatalog[0].Lifecycle = "active";
         Assert.True((await _graph.ImportAsync(source, null, "trusted:retirement", ImportConflictStrategy.Skip, null, CancellationToken.None)).Success);

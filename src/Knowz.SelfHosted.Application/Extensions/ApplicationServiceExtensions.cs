@@ -43,6 +43,7 @@ public static class ApplicationServiceExtensions
         services.AddScoped<InboxService>();
         services.AddScoped<FileStorageService>();
         services.AddScoped<CommentService>();
+        services.AddScoped<ICommentService>(sp => sp.GetRequiredService<CommentService>());
         // File-cleanup policy is config-backed (FileCleanup:Mode), default PromptUser.
         // WorkGroupID: kc-feat-file-delete-orphan-policy-20260616-140729 — FEAT_SelfHostedFileCleanupPolicy (N6).
         services.AddScoped<IFileCleanupPolicyResolver, FileCleanupPolicyResolver>();
@@ -69,6 +70,7 @@ public static class ApplicationServiceExtensions
         // Vault sync services
         services.AddScoped<IVaultSyncOrchestrator, VaultSyncOrchestrator>();
         services.AddScoped<IPlatformSyncClient, PlatformSyncClient>();
+        services.AddScoped<ICloudShareRelayClient, CloudShareRelayClient>();
         // One credential resolver + named-client factory for entity sync AND file sync
         // (NodeID FIX_SelfHostedFileSyncAuth).
         services.AddScoped<PlatformSyncCredentialResolver>();

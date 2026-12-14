@@ -76,7 +76,10 @@ public class VersioningService : IVersioningService
             Details = $"Version {version.VersionNumber} created. {changeDescription ?? ""}".Trim()
         });
 
-        await _db.SaveChangesAsync(ct);
+        if (knowledge.EncryptedFieldsJson != null)
+            await _db.SaveChangesAsync(ct); // Typed mixed-history snapshot preserves its protected metadata.
+        else
+            await OrdinaryWriteCustody.SaveAsync(_db, [knowledgeId], null, ct);
 
         _logger.LogInformation(
             "Created version {VersionNumber} for knowledge {KnowledgeId}",
@@ -164,7 +167,7 @@ public class VersioningService : IVersioningService
             Details = $"Restored to version {versionNumber}. New version {restoreSnapshot.VersionNumber} created as snapshot."
         });
 
-        await _db.SaveChangesAsync(ct);
+        await OrdinaryWriteCustody.SaveAsync(_db, [knowledgeId], null, ct);
 
         _logger.LogInformation(
             "Restored knowledge {KnowledgeId} to version {VersionNumber}, new snapshot version {NewVersion}",

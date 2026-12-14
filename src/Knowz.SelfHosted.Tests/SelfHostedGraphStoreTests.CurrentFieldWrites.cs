@@ -118,7 +118,7 @@ public sealed partial class SelfHostedGraphStoreTests
             next.Id=Guid.NewGuid(); next.Generation++; next.SourceLifecycle="active"; _db.ShCryptoKeyIdentities.Add(next);
             foreach (var storedRef in await _db.ShPayloadKeyReferences.ToListAsync()) storedRef.Generation=originalKey.Generation;
             await _db.SaveChangesAsync(); var fresh=(await _lifecycle.GetCatalogAsync(f.Vault,default))!;
-            Assert.True((await _lifecycle.SelectPrimaryAsync(f.Vault,next.PortableCryptoContextId,next.Fingerprint,fresh.Revision,default,next.Generation)).Ok);
+            await SeedRotatedWriterAsync(f.Vault, next.Generation);
             reference.Generation=next.Generation;
         }
         if (mode == "wrong-subject") comment.OriginalKnowledgeId = Guid.NewGuid();
@@ -146,7 +146,7 @@ public sealed partial class SelfHostedGraphStoreTests
         foreach (var reference in await _db.ShPayloadKeyReferences.ToListAsync()) reference.Generation=original.Generation;
         await _db.SaveChangesAsync();
         var catalog=(await _lifecycle.GetCatalogAsync(f.Vault,default))!;
-        Assert.True((await _lifecycle.SelectPrimaryAsync(f.Vault,next.PortableCryptoContextId,next.Fingerprint,catalog.Revision,default,next.Generation)).Ok);
+        await SeedRotatedWriterAsync(f.Vault, next.Generation);
         var record=before["record"]!.DeepClone().AsObject(); var fields=JsonNode.Parse(record["encryptedFieldsJson"]!.GetValue<string>())!;
         var oldTitle=fields["fields"]!["title"]!.DeepClone();
         fields["fields"]!["summary"]=JsonNode.Parse(EncryptCurrentTitle("New active-generation summary",next.PublicKey))!["fields"]!["title"]!.DeepClone();

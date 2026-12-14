@@ -1009,6 +1009,7 @@ public partial class SelfHostedSealedStore
             TenantId = tenantId,
             DestinationVaultId = vaultId,
             PortableCryptoContextId = contextId,
+            VerifiedUnselectedImport = true,
             IsPrimaryWriteContext = false,
         });
     }

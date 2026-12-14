@@ -58,7 +58,7 @@ public class KnowledgeService
     public async Task<CreateKnowledgeResult> CreateKnowledgeAsync(
         string content, string title, string typeStr, string? vaultIdStr,
         List<string> tagNames, string? source, CancellationToken ct,
-        Guid? createdByUserId = null)
+        Guid? createdByUserId = null, bool queueProcessingAfterCommit = false)
     {
         var tenantId = _tenantProvider.TenantId;
 
@@ -132,7 +132,18 @@ public class KnowledgeService
             item.Tags.Add(tag);
         }
 
-        await _db.SaveChangesAsync(ct);
+        await OrdinaryWriteCustody.SaveAsync(_db, [], vaultId, ct);
+
+        if (queueProcessingAfterCommit)
+        {
+            // The ordinary file endpoint owns the encompassing transaction. Only durable
+            // data and an identifier-only outbox entry may precede its final attachment.
+            if (_enrichmentWriter == null) throw new InvalidOperationException("A durable enrichment writer is required for attached knowledge.");
+            if (_versioningService != null)
+                await _versioningService.CreateVersionAsync(item.Id, createdByUserId, "Initial version", ct);
+            await _enrichmentWriter.EnqueueAsync(item.Id, tenantId, ct);
+            return new CreateKnowledgeResult(item.Id, item.Title, true);
+        }
 
         // Index in search with chunking (non-critical failure)
         try
@@ -185,7 +196,7 @@ public class KnowledgeService
                         ContentHash = ContentHasher.Hash(chunk.Content)
                     });
                 }
-                await _db.SaveChangesAsync(ct);
+                await OrdinaryWriteCustody.SaveAsync(_db, [item.Id], null, ct);
             }
             catch (Exception chunkEx)
             {
@@ -194,7 +205,7 @@ public class KnowledgeService
 
             item.IsIndexed = true;
             item.IndexedAt = DateTime.UtcNow;
-            await _db.SaveChangesAsync(ct);
+            await OrdinaryWriteCustody.SaveAsync(_db, [item.Id], null, ct);
         }
         catch (Exception ex)
         {
@@ -295,7 +306,7 @@ public class KnowledgeService
         }
 
         item.UpdatedAt = DateTime.UtcNow;
-        await _db.SaveChangesAsync(ct);
+        await OrdinaryWriteCustody.SaveAsync(_db, [id], targetVaultId, ct);
 
         // Snapshot the post-update state so the latest version row reflects current content.
         // Compute a meaningful change description from what actually changed.
@@ -355,6 +366,9 @@ public class KnowledgeService
     public async Task<bool> IsSealedAsync(Guid id, CancellationToken ct) =>
         await _db.ShSealedKnowledge.AnyAsync(s => s.KnowledgeId == id, ct) || await _db.KnowledgeItems.AnyAsync(k => k.Id == id && k.PortableRecoveryState != null, ct);
 
+    public Task RequireOrdinaryMutationAsync(Guid id, CancellationToken ct) =>
+        OrdinaryWriteCustody.RequireAsync(_db, [id], null, ct);
+
     private async Task EnsurePlaintextMutableAsync(Guid id, CancellationToken ct)
     {
         if (await IsSealedAsync(id, ct))
@@ -399,7 +413,7 @@ public class KnowledgeService
             movedIds.Add(item.Id);
         }
 
-        await _db.SaveChangesAsync(ct);
+        await OrdinaryWriteCustody.SaveAsync(_db, foundIds, targetVaultId, ct);
 
         // Re-index each moved item (non-critical — the DB move already succeeded)
         foreach (var item in items)
@@ -419,20 +433,25 @@ public class KnowledgeService
         return new BatchMoveResult(knowledgeIds.Count, movedIds.Count, movedIds, notFoundIds);
     }
 
-    private async Task<HashSet<Guid>> ProtectedFileOwnersAsync(List<Guid> ids, CancellationToken ct)
+    public static Task<HashSet<Guid>> ProtectedFileOwnersAsync(SelfHostedDbContext db, List<Guid> ids, CancellationToken ct) =>
+        ProtectedFileOwnersAsync(db, ids, ct, null);
+
+    internal static async Task<HashSet<Guid>> ProtectedFileOwnersAsync(SelfHostedDbContext db, List<Guid> ids, CancellationToken ct,
+        Guid? verifiedLegacyNameOnlyFile)
     {
-        var files = _db.FileRecords.Where(f => f.EncryptedFieldsJson != null).Select(f => f.Id);
-        var comments = _db.Comments.Where(c => ids.Contains(c.KnowledgeId)).Select(c => c.Id)
-            .Union(_db.ShSealedComments.Where(c => ids.Contains(c.KnowledgeId)).Select(c => c.Id));
-        var links = await _db.FileAttachments.Where(a => files.Contains(a.FileRecordId) &&
+        var files = db.FileRecords.Where(f => f.EncryptedFieldsJson != null &&
+            (!verifiedLegacyNameOnlyFile.HasValue || f.Id != verifiedLegacyNameOnlyFile.Value)).Select(f => f.Id);
+        var comments = db.Comments.Where(c => ids.Contains(c.KnowledgeId)).Select(c => c.Id)
+            .Union(db.ShSealedComments.Where(c => ids.Contains(c.KnowledgeId)).Select(c => c.Id));
+        var links = await db.FileAttachments.Where(a => files.Contains(a.FileRecordId) &&
             (a.KnowledgeId.HasValue && ids.Contains(a.KnowledgeId.Value) || a.CommentId.HasValue && comments.Contains(a.CommentId.Value)))
-            .Select(a => new { a.KnowledgeId, a.CommentId }).Concat(_db.ShSealedAttachments.Where(a => files.Contains(a.FileRecordId) &&
+            .Select(a => new { a.KnowledgeId, a.CommentId }).Concat(db.ShSealedAttachments.Where(a => files.Contains(a.FileRecordId) &&
             (a.KnowledgeId.HasValue && ids.Contains(a.KnowledgeId.Value) || a.CommentId.HasValue && comments.Contains(a.CommentId.Value)))
             .Select(a => new { a.KnowledgeId, a.CommentId })).ToListAsync(ct);
         var linkedComments = links.Where(a => a.CommentId.HasValue).Select(a => a.CommentId!.Value).ToList();
         return links.Where(a => a.KnowledgeId.HasValue).Select(a => a.KnowledgeId!.Value)
-            .Concat(await _db.Comments.Where(c => linkedComments.Contains(c.Id)).Select(c => c.KnowledgeId).ToListAsync(ct))
-            .Concat(await _db.ShSealedComments.Where(c => linkedComments.Contains(c.Id)).Select(c => c.KnowledgeId).ToListAsync(ct)).ToHashSet();
+            .Concat(await db.Comments.Where(c => linkedComments.Contains(c.Id)).Select(c => c.KnowledgeId).ToListAsync(ct))
+            .Concat(await db.ShSealedComments.Where(c => linkedComments.Contains(c.Id)).Select(c => c.KnowledgeId).ToListAsync(ct)).ToHashSet();
     }
 
     public async Task<KnowledgeItemResponse?> GetKnowledgeItemAsync(Guid id, CancellationToken ct)
@@ -442,7 +461,7 @@ public class KnowledgeService
         if (item == null)
             return null;
 
-        return MapToResponse(item) with { IsEncrypted = await _db.ShSealedKnowledge.AnyAsync(s => s.KnowledgeId == id, ct), HasEncryptedAttachments = (await ProtectedFileOwnersAsync([id], ct)).Contains(id) };
+        return MapToResponse(item) with { IsEncrypted = await _db.ShSealedKnowledge.AnyAsync(s => s.KnowledgeId == id, ct), HasEncryptedAttachments = (await ProtectedFileOwnersAsync(_db, [id], ct)).Contains(id) };
     }
 
     public async Task<DeleteResult?> DeleteKnowledgeAsync(Guid id, CancellationToken ct)
@@ -454,7 +473,7 @@ public class KnowledgeService
         await EnsurePlaintextMutableAsync(id, ct);
 
         await _knowledgeRepo.SoftDeleteAsync(item, ct);
-        await _knowledgeRepo.SaveChangesAsync(ct);
+        await OrdinaryWriteCustody.SaveAsync(_db, [id], null, ct);
 
         try
         {
@@ -490,7 +509,7 @@ public class KnowledgeService
         var items = await _knowledgeRepo.ListAsync(new KnowledgeByIdsSpec(ids), ct);
 
         var sealedIds = (await _db.ShSealedKnowledge.Where(s => ids.Contains(s.KnowledgeId)).Select(s => s.KnowledgeId).ToListAsync(ct)).ToHashSet();
-        var protectedFileOwners = await ProtectedFileOwnersAsync(ids, ct);
+        var protectedFileOwners = await ProtectedFileOwnersAsync(_db, ids, ct);
         var responses = items.Select(item => MapToResponse(item) with { IsEncrypted = sealedIds.Contains(item.Id), HasEncryptedAttachments = protectedFileOwners.Contains(item.Id) }).ToList();
         return new BulkGetResponse(responses, ids.Count, responses.Count);
     }
@@ -886,7 +905,7 @@ public class KnowledgeService
 
             item.IsIndexed = true;
             item.IndexedAt = DateTime.UtcNow;
-            await _db.SaveChangesAsync(ct);
+            await OrdinaryWriteCustody.SaveAsync(_db, [item.Id], null, ct);
         }
         catch (Exception ex)
         {

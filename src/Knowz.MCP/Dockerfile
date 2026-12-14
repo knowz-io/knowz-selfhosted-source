@@ -1,11 +1,11 @@
 # Base stage: ASP.NET 10.0 runtime
 # Base images pinned by digest (multi-arch manifest-list digests, supply-chain integrity).
 # Refresh: docker buildx imagetools inspect <image>:<tag>  (update tag + digest together).
-FROM mcr.microsoft.com/dotnet/aspnet:10.0@sha256:7644f992230d35cf230017189d4038c0ae0f7388b13f4f7ae1900a155bafb597 AS base
+FROM mcr.microsoft.com/dotnet/aspnet:10.0.16@sha256:e4f02c02f087efd118ac2d279306df7ef2c686945dd9e42e53a5666564830cd7 AS base
 WORKDIR /app
 
 # Build stage: .NET SDK for compilation
-FROM mcr.microsoft.com/dotnet/sdk:10.0@sha256:ea8bde36c11b6e7eec2656d0e59101d4462f6bd630730f2c8201ed0572b295d5 AS build
+FROM mcr.microsoft.com/dotnet/sdk:10.0.405@sha256:aff8e56307cc2389d1b07d60a2d9512402361d445be6e24630e1edf89ae50bcd AS build
 WORKDIR /source
 
 # The reviewed public export contains source projects, not private package binaries.
@@ -36,10 +36,14 @@ ENV ASPNETCORE_URLS=http://+:8080 \
     DOTNET_EnableDiagnostics=0
 
 # Install curl for healthcheck
-RUN apt-get update && apt-get install -y --no-install-recommends curl && rm -rf /var/lib/apt/lists/*
+# The pinned .NET runtime may predate Noble security updates.
+RUN apt-get update && apt-get upgrade -y --no-install-recommends \
+    && apt-get install -y --no-install-recommends curl && rm -rf /var/lib/apt/lists/*
 
 # Switch to built-in non-root user (APP_UID=1654 in .NET 10 base image)
 USER $APP_UID
+RUN --network=none --mount=type=bind,source=scripts/check-noble-runtime.sh,target=/tmp/check-noble-runtime.sh \
+    sh /tmp/check-noble-runtime.sh mcp
 
 EXPOSE 8080
 

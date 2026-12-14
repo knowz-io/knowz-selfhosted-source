@@ -193,7 +193,12 @@ public class SelfHostedSealedStoreTests : IDisposable
             _tenant,
             Substitute.For<ILogger<KnowledgeService>>());
 
-        var plain = await knowledge.CreateKnowledgeAsync("still plain", "Plain title", "Note", _vaultId.ToString(), new List<string>(), null, CancellationToken.None);
+        await Assert.ThrowsAsync<SealedItemLockedException>(() =>
+            knowledge.CreateKnowledgeAsync("still plain", "Plain title", "Note", _vaultId.ToString(), [], null, default));
+        var ordinary = new Vault { TenantId = TenantA, Name = "ordinary" };
+        _db.Vaults.Add(ordinary);
+        await _db.SaveChangesAsync();
+        var plain = await knowledge.CreateKnowledgeAsync("still plain", "Plain title", "Note", ordinary.Id.ToString(), [], null, default);
         Assert.Equal("still plain", (await _db.KnowledgeItems.SingleAsync(k => k.Id == plain.Id)).Content);
 
         openAi.ClearReceivedCalls();

@@ -246,13 +246,14 @@ public class PlatformBrowsingTests
                 }
             }
         });
-        _handler.SetResponse(HttpStatusCode.OK, body);
+        _handler.SetResponse(HttpStatusCode.OK, body, ("X-Total-Count", "51"), ("X-Vault-Search-Applied", "true"));
 
         var result = await _client.ListPlatformKnowledgeAsync(
-            BaseUrl, ApiKey, vaultId, page: 2, pageSize: 50);
+            BaseUrl, ApiKey, vaultId, page: 2, pageSize: 50, search: "deploy");
 
         Assert.Equal(2, result.Page);
         Assert.Equal(50, result.PageSize);
+        Assert.Equal(51, result.TotalCount);
         Assert.Single(result.Items);
         Assert.Equal(itemId, result.Items[0].Id);
         Assert.Equal("How to deploy", result.Items[0].Title);
@@ -262,6 +263,84 @@ public class PlatformBrowsingTests
         Assert.Contains($"/api/v1/vaults/{vaultId}/knowledge", _handler.LastRequest!.RequestUri!.PathAndQuery);
         Assert.Contains("page=2", _handler.LastRequest.RequestUri.Query);
         Assert.Contains("pageSize=50", _handler.LastRequest.RequestUri.Query);
+        Assert.Contains("paged=true", _handler.LastRequest.RequestUri.Query);
+        Assert.Contains("search=deploy", _handler.LastRequest.RequestUri.Query);
+        Assert.Single(_handler.Requests);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ListPlatformKnowledge_OlderServerFiltersAndPagesTheCompleteArray(bool pagingOnly)
+    {
+        var matching = new[] { Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid() };
+        var legacy = JsonSerializer.Serialize(new
+        {
+            success = true,
+            data = new object[]
+            {
+                new { id = matching[2], title = "Current updates", aiSummary = "Release notes here", createdAt = "2026-04-10T00:00:00Z" },
+                new { id = Guid.NewGuid(), title = "Unrelated", createdAt = "2026-04-13T00:00:00Z" },
+                new { id = matching[0], title = "First release", createdAt = "2026-04-12T00:00:00Z" },
+                new { id = matching[1], title = "Second release", createdAt = "2026-04-11T00:00:00Z" }
+            }
+        });
+        if (pagingOnly)
+        {
+            var unfilteredPage = JsonSerializer.Serialize(new
+            {
+                success = true,
+                data = new[] { new { id = Guid.NewGuid(), title = "Unrelated" } }
+            });
+            _handler.RespondTo = request => request.RequestUri!.Query.Contains("paged=true")
+                ? BrowseMockHttpMessageHandler.Response(HttpStatusCode.OK, unfilteredPage, ("X-Total-Count", "4"))
+                : BrowseMockHttpMessageHandler.Response(HttpStatusCode.OK, legacy);
+        }
+        else
+        {
+            _handler.SetResponse(HttpStatusCode.OK, legacy);
+        }
+
+        var result = await _client.ListPlatformKnowledgeAsync(
+            BaseUrl, ApiKey, Guid.NewGuid(), page: 2, pageSize: 2, search: " ReLeAsE ");
+
+        Assert.Equal(3, result.TotalCount);
+        Assert.Equal(2, result.Page);
+        Assert.Equal(matching[2], Assert.Single(result.Items).Id);
+        Assert.Equal(pagingOnly ? 2 : 1, _handler.Requests.Count);
+        Assert.Contains("paged=true", _handler.Requests[0].Query);
+        if (pagingOnly)
+            Assert.DoesNotContain("paged=true", _handler.Requests[1].Query);
+    }
+
+    [Theory]
+    [InlineData("invalid")]
+    [InlineData("-1")]
+    [InlineData("0")]
+    public async Task ListPlatformKnowledge_InvalidTotalBecomesSanitizedRemoteError(string total)
+    {
+        var body = JsonSerializer.Serialize(new
+        {
+            success = true,
+            data = new[] { new { id = Guid.NewGuid(), title = "Generated note" } }
+        });
+        _handler.SetResponse(HttpStatusCode.OK, body, ("X-Total-Count", total));
+
+        var exception = await Assert.ThrowsAsync<PlatformBrowseException>(() =>
+            _client.ListPlatformKnowledgeAsync(BaseUrl, ApiKey, Guid.NewGuid(), 1, 25));
+
+        Assert.Equal(PlatformBrowseErrorKind.Unreachable, exception.Kind);
+        Assert.Equal("Failed to fetch from platform", exception.Message);
+    }
+
+    [Fact]
+    public async Task ListPlatformKnowledge_LegacyOverflowCannotExposeRemoteGuidance()
+    {
+        _handler.SetResponse((HttpStatusCode)413, "{\"success\":false,\"message\":\"Use an explicit page.\"}");
+        var exception = await Assert.ThrowsAsync<PlatformBrowseException>(() =>
+            _client.ListPlatformKnowledgeAsync(BaseUrl, ApiKey, Guid.NewGuid(), 1, 25));
+        Assert.Equal(PlatformBrowseErrorKind.Unreachable, exception.Kind);
+        Assert.Equal("Failed to fetch from platform", exception.Message);
     }
 
     [Fact]
@@ -382,14 +461,18 @@ public class PlatformBrowsingTests
     {
         private HttpStatusCode _statusCode = HttpStatusCode.OK;
         private string _responseContent = "";
+        private (string Name, string Value)[] _headers = [];
         private Exception? _exception;
 
         public HttpRequestMessage? LastRequest { get; private set; }
+        public List<Uri> Requests { get; } = [];
+        public Func<HttpRequestMessage, HttpResponseMessage>? RespondTo { get; set; }
 
-        public void SetResponse(HttpStatusCode statusCode, string content)
+        public void SetResponse(HttpStatusCode statusCode, string content, params (string Name, string Value)[] headers)
         {
             _statusCode = statusCode;
             _responseContent = content;
+            _headers = headers;
             _exception = null;
         }
 
@@ -402,14 +485,24 @@ public class PlatformBrowsingTests
             HttpRequestMessage request, CancellationToken cancellationToken)
         {
             LastRequest = request;
+            Requests.Add(request.RequestUri!);
 
             if (_exception != null)
                 throw _exception;
 
-            return Task.FromResult(new HttpResponseMessage(_statusCode)
+            return Task.FromResult(RespondTo?.Invoke(request) ?? Response(_statusCode, _responseContent, _headers));
+        }
+
+        public static HttpResponseMessage Response(
+            HttpStatusCode statusCode, string content, params (string Name, string Value)[] headers)
+        {
+            var response = new HttpResponseMessage(statusCode)
             {
-                Content = new StringContent(_responseContent, Encoding.UTF8, "application/json")
-            });
+                Content = new StringContent(content, Encoding.UTF8, "application/json")
+            };
+            foreach (var (name, value) in headers)
+                response.Headers.Add(name, value);
+            return response;
         }
     }
 }

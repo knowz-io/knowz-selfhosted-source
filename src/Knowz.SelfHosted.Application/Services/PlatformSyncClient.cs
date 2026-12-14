@@ -1,5 +1,6 @@
 namespace Knowz.SelfHosted.Application.Services;
 
+using System.Globalization;
 using System.Net;
 using System.Net.Http.Json;
 using System.Text.Json;
@@ -247,20 +248,45 @@ public class PlatformSyncClient : IPlatformSyncClient
         var safePageSize = pageSize is < 1 or > 100 ? 25 : pageSize;
 
         var path = $"/api/v1/vaults/{vaultId}/knowledge?page={safePage}&pageSize={safePageSize}";
-        if (!string.IsNullOrWhiteSpace(search))
+        var searchTerm = string.IsNullOrWhiteSpace(search) ? null : search.Trim();
+        if (searchTerm is not null)
         {
             // Cap at 200 chars to keep the outbound URL small and mitigate log-volume abuse.
-            var trimmed = search.Trim();
-            if (trimmed.Length > 200) trimmed = trimmed.Substring(0, 200);
-            path += $"&search={Uri.EscapeDataString(trimmed)}";
+            if (searchTerm.Length > 200)
+                searchTerm = searchTerm[..200];
+            path += $"&search={Uri.EscapeDataString(searchTerm)}";
         }
-        var response = await SendBrowseRequestAsync(client, HttpMethod.Get, path, ct);
 
-        var envelope = await DeserializeBrowseEnvelopeAsync<List<PlatformKnowledgeWire>>(response, ct);
-        var rawItems = envelope?.Data ?? new List<PlatformKnowledgeWire>();
+        var remote = await ReadPlatformKnowledgePageAsync(client, path + "&paged=true", ct);
+        if (remote.TotalCount.HasValue && searchTerm is not null && !remote.SearchApplied)
+        {
+            // A paging-only Platform version ignores search. Its legacy array can still be filtered locally.
+            remote = await ReadPlatformKnowledgePageAsync(client, path, ct);
+            if (remote.TotalCount.HasValue)
+                throw InvalidPlatformKnowledgePage();
+        }
 
-        var safeItems = new List<PlatformKnowledgeSummaryDto>(rawItems.Count);
-        foreach (var raw in rawItems)
+        IEnumerable<PlatformKnowledgeWire> items = remote.Items;
+        if (remote.TotalCount is null)
+        {
+            if (searchTerm is not null)
+            {
+                items = items.Where(item =>
+                    (item.Title?.Contains(searchTerm, StringComparison.OrdinalIgnoreCase) ?? false) ||
+                    ((item.Summary ?? item.AiSummary)?.Contains(searchTerm, StringComparison.OrdinalIgnoreCase) ?? false));
+            }
+            items = items.OrderByDescending(item => item.CreatedAt)
+                .ThenByDescending(item => item.Id, StringComparer.OrdinalIgnoreCase);
+        }
+        else if (remote.Items.Count > safePageSize)
+        {
+            throw InvalidPlatformKnowledgePage();
+        }
+
+        var safeItems = new List<PlatformKnowledgeSummaryDto>(safePageSize);
+        var offset = (long)(safePage - 1) * safePageSize;
+        var matched = 0;
+        foreach (var raw in items)
         {
             if (!TryParsePlatformGuid(raw.Id, out var id))
             {
@@ -268,6 +294,13 @@ public class PlatformSyncClient : IPlatformSyncClient
                     "Rejecting platform knowledge item with invalid Id in vault {VaultId}; skipping entry.",
                     vaultId);
                 continue;
+            }
+
+            if (remote.TotalCount is null)
+            {
+                matched++;
+                if (matched <= offset || safeItems.Count == safePageSize)
+                    continue;
             }
 
             safeItems.Add(new PlatformKnowledgeSummaryDto(
@@ -282,8 +315,34 @@ public class PlatformSyncClient : IPlatformSyncClient
             Items: safeItems,
             Page: safePage,
             PageSize: safePageSize,
-            TotalCount: safeItems.Count);
+            TotalCount: remote.TotalCount ?? matched);
     }
+
+    private async Task<(List<PlatformKnowledgeWire> Items, int? TotalCount, bool SearchApplied)>
+        ReadPlatformKnowledgePageAsync(HttpClient client, string path, CancellationToken ct)
+    {
+        using var response = await SendBrowseRequestAsync(client, HttpMethod.Get, path, ct);
+        var totalHeader = response.Headers.TryGetValues("X-Total-Count", out var totals)
+            ? string.Join(",", totals)
+            : null;
+        var searchApplied = response.Headers.TryGetValues("X-Vault-Search-Applied", out var flags) &&
+            string.Equals(string.Join(",", flags), "true", StringComparison.OrdinalIgnoreCase);
+        var envelope = await DeserializeBrowseEnvelopeAsync<List<PlatformKnowledgeWire>>(response, ct);
+        var items = envelope?.Data ?? [];
+        if (totalHeader is null)
+            return (items, null, searchApplied);
+
+        if (!int.TryParse(totalHeader, NumberStyles.None, CultureInfo.InvariantCulture, out var total) ||
+            total < items.Count)
+        {
+            throw InvalidPlatformKnowledgePage();
+        }
+
+        return (items, total, searchApplied);
+    }
+
+    private static PlatformBrowseException InvalidPlatformKnowledgePage() =>
+        new(PlatformBrowseErrorKind.Unreachable, "Failed to fetch from platform");
 
     public async Task<PlatformKnowledgeDetailDto> GetPlatformKnowledgeAsync(
         string platformApiUrl, string apiKey,
@@ -459,6 +518,7 @@ public class PlatformSyncClient : IPlatformSyncClient
         public string? Title { get; set; }
         public string? Summary { get; set; }
         public string? AiSummary { get; set; }
+        public DateTime? CreatedAt { get; set; }
         public DateTime? UpdatedAt { get; set; }
         public string? CreatedByUserName { get; set; }
     }

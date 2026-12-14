@@ -5,9 +5,11 @@ using Knowz.Core.Models;
 using Knowz.SelfHosted.Application.Services;
 using Knowz.SelfHosted.Infrastructure.Data;
 using Knowz.SelfHosted.Infrastructure.Data.Entities;
+using Knowz.SelfHosted.Infrastructure.Extensions;
 using Knowz.SelfHosted.Infrastructure.Interfaces;
 using Knowz.SelfHosted.Infrastructure.Services;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
 using NSubstitute;
@@ -200,6 +202,26 @@ public sealed class PortableProcessingSafetyTests : IDisposable
     }
 
     [Fact]
+    public async Task ConnectedSearchFindsOrdinaryLocalKnowledgeAndOmitsSealedSources()
+    {
+        var ordinary = await SeedAsync();
+        await SeedAsync("sealed");
+        var settings = new ConfigurationBuilder().AddInMemoryCollection(
+            new Dictionary<string, string?> { ["KnowzPlatform:Enabled"] = "true" }).Build();
+        var services = new ServiceCollection();
+        services.AddScoped(_ => Open());
+        services.AddSingleton(_tenantProvider);
+        services.AddLogging();
+        services.AddSelfHostedSearch(settings);
+
+        await using var provider = services.BuildServiceProvider();
+        await using var scope = provider.CreateAsyncScope();
+        var search = scope.ServiceProvider.GetRequiredService<ISearchService>();
+        var results = await search.HybridSearchAsync("stale-ciphertext-token", [1f, 0f, 0f]);
+        Assert.Equal(ordinary, Assert.Single(results).KnowledgeId);
+    }
+
+    [Fact]
     public async Task LocalVectorSearchCannotMatchLockedCiphertextOrStaleChunk()
     {
         var id = await SeedAsync("sealed"); await using var db = Open();
@@ -246,6 +268,11 @@ public sealed class PortableProcessingSafetyTests : IDisposable
         await service.AttachToKnowledgeAsync(file.Id, id);
         Assert.Equal("allowed ordinary content", (await db.FileRecords.SingleAsync()).ExtractedText);
         Assert.Equal("private-file-name.pdf", (await db.FileRecords.SingleAsync()).FileName);
+        var other = await SeedAsync();
+        await Assert.ThrowsAsync<SealedItemLockedException>(() => service.AttachToKnowledgeAsync(file.Id, other));
+        db.ShPayloadKeyReferences.Add(new() { Id = Guid.NewGuid(), TenantId = _tenant, OwnerId = file.Id, OwnerKind = "file", Role = "binary" });
+        await db.SaveChangesAsync();
+        await Assert.ThrowsAsync<SealedItemLockedException>(() => service.AttachToKnowledgeAsync(file.Id, id));
     }
 
     public void Dispose() => _services.Dispose();

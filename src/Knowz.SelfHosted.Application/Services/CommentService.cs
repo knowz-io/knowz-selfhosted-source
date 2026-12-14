@@ -1,7 +1,9 @@
+using System.Text.Json;
 using Knowz.SelfHosted.Infrastructure.Services;
 using Knowz.Core.Entities;
 using Knowz.Core.Interfaces;
 using Knowz.SelfHosted.Application.DTOs;
+using Knowz.SelfHosted.Application.Interfaces;
 using Knowz.SelfHosted.Infrastructure.Data;
 using Knowz.SelfHosted.Infrastructure.Interfaces;
 using Microsoft.EntityFrameworkCore;
@@ -9,7 +11,7 @@ using Microsoft.Extensions.Logging;
 
 namespace Knowz.SelfHosted.Application.Services;
 
-public class CommentService
+public class CommentService : ICommentService
 {
     private readonly SelfHostedDbContext _db;
     private readonly ITenantProvider _tenantProvider;
@@ -67,11 +69,126 @@ public class CommentService
         };
 
         _db.Comments.Add(comment);
-        await _db.SaveChangesAsync(ct);
+        await OrdinaryWriteCustody.SaveAsync(_db, [knowledgeId], null, ct, commentId: parentCommentId);
 
         await TriggerEnrichmentAsync(knowledgeId, tenantId, ct);
 
         return MapToResponse(comment, new List<CommentResponse>(), 0);
+    }
+
+    public async Task<CloudContributionImportResult?> ImportCloudContributionAsync(
+        Guid knowledgeId,
+        string contributionId,
+        string shortCode,
+        string body,
+        string authorName,
+        string? authorContact,
+        DateTime? createdAt,
+        CancellationToken ct)
+    {
+        var knowledge = await _db.KnowledgeItems
+            .FirstOrDefaultAsync(k => k.Id == knowledgeId, ct);
+        if (knowledge == null)
+            return null;
+
+        await SelfHostedInactiveShelf.RequireMutableAsync(_db, knowledgeId, ct);
+        var isSealed = await _db.ShSealedKnowledge
+            .AnyAsync(s => s.KnowledgeId == knowledgeId, ct);
+        if (isSealed)
+            throw new SealedItemLockedException();
+
+        var normalizedId = contributionId.Trim();
+        var existingMetadata = await _db.Comments
+            .AsNoTracking()
+            .Where(c => c.KnowledgeId == knowledgeId && c.PlatformData != null)
+            .Select(c => c.PlatformData)
+            .ToListAsync(ct);
+
+        foreach (var rawMeta in existingMetadata)
+        {
+            if (MatchesContributionId(rawMeta, normalizedId))
+                return new CloudContributionImportResult(Imported: false, AlreadyExists: true, Comment: null);
+        }
+
+        var cleanAuthor = string.IsNullOrWhiteSpace(authorName) ? "Visitor" : authorName.Trim();
+        if (cleanAuthor.Length > 120)
+            cleanAuthor = cleanAuthor[..120];
+        var attributedAuthor = cleanAuthor.Contains("Knowz Cloud", StringComparison.OrdinalIgnoreCase)
+            ? cleanAuthor
+            : $"{cleanAuthor} (via Knowz Cloud)";
+
+        var cleanBody = body.Trim();
+        if (cleanBody.Length > 50_000)
+            cleanBody = cleanBody[..50_000];
+
+        var metadata = new Dictionary<string, object?>
+        {
+            ["moderationStatus"] = "Approved",
+            ["source"] = "knowz-cloud-share",
+            ["cloudShareContributionId"] = normalizedId,
+            ["cloudShareShortCode"] = shortCode.Trim()
+        };
+        if (!string.IsNullOrWhiteSpace(authorContact))
+        {
+            var trimmedContact = authorContact.Trim();
+            metadata["authorContact"] = trimmedContact.Length > 200 ? trimmedContact[..200] : trimmedContact;
+        }
+
+        var timestamp = createdAt.HasValue
+            ? (createdAt.Value.Kind == DateTimeKind.Unspecified
+                ? DateTime.SpecifyKind(createdAt.Value, DateTimeKind.Utc)
+                : createdAt.Value.ToUniversalTime())
+            : DateTime.UtcNow;
+
+        var tenantId = _tenantProvider.TenantId;
+        var comment = new KnowledgeComment
+        {
+            TenantId = tenantId,
+            KnowledgeId = knowledgeId,
+            ParentCommentId = null,
+            PlatformData = JsonSerializer.Serialize(metadata),
+            AuthorName = attributedAuthor,
+            Body = cleanBody,
+            CreatedAt = timestamp,
+            UpdatedAt = timestamp
+        };
+
+        _db.Comments.Add(comment);
+        await OrdinaryWriteCustody.SaveAsync(_db, [knowledgeId], null, ct);
+
+        await TriggerEnrichmentAsync(knowledgeId, tenantId, ct);
+
+        return new CloudContributionImportResult(
+            Imported: true,
+            AlreadyExists: false,
+            Comment: MapToResponse(comment, new List<CommentResponse>(), 0));
+    }
+
+    private static bool MatchesContributionId(string? platformData, string contributionId)
+    {
+        if (string.IsNullOrWhiteSpace(platformData))
+            return false;
+        if (!platformData.Contains(contributionId, StringComparison.Ordinal))
+            return false;
+
+        try
+        {
+            using var doc = JsonDocument.Parse(platformData);
+            if (doc.RootElement.ValueKind != JsonValueKind.Object)
+                return false;
+
+            if (doc.RootElement.TryGetProperty("cloudShareContributionId", out var prop)
+                && prop.ValueKind == JsonValueKind.String)
+            {
+                return string.Equals(prop.GetString(), contributionId, StringComparison.Ordinal);
+            }
+        }
+        catch (JsonException)
+        {
+            // Ignore malformed metadata rows.
+        }
+
+        return false;
     }
 
     public async Task<List<CommentResponse>> ListCommentsAsync(
@@ -138,7 +255,7 @@ public class CommentService
         }
 
         comment.UpdatedAt = DateTime.UtcNow;
-        await _db.SaveChangesAsync(ct);
+        await OrdinaryWriteCustody.SaveAsync(_db, [comment.KnowledgeId], null, ct, commentId: commentId);
 
         if (bodyChanged)
         {
@@ -164,7 +281,10 @@ public class CommentService
     /// Self-hosted has NO grace period — blob deletion is synchronous and irreversible.
     /// </param>
     /// <returns>A <see cref="CommentDeleteResult"/> with preserved/deleted file counts, or null if not found.</returns>
-    public async Task<CommentDeleteResult?> DeleteCommentAsync(Guid commentId, bool deleteFiles, CancellationToken ct)
+    public Task<CommentDeleteResult?> DeleteCommentAsync(Guid commentId, bool deleteFiles, CancellationToken ct) =>
+        DeleteCommentAsync(commentId, deleteFiles, ct, null);
+
+    public async Task<CommentDeleteResult?> DeleteCommentAsync(Guid commentId, bool deleteFiles, CancellationToken ct, Guid? preserveForUser)
     {
         var comment = await _db.Comments
             .FirstOrDefaultAsync(c => c.Id == commentId, ct);
@@ -201,7 +321,7 @@ public class CommentService
             // records don't surprise us (cross-reference check still needs their metadata).
             var fileRecords = await _db.FileRecords
                 .IgnoreQueryFilters()
-                .Where(f => uniqueFileRecordIds.Contains(f.Id))
+                .Where(f => f.TenantId == _tenantProvider.TenantId && uniqueFileRecordIds.Contains(f.Id))
                 .ToDictionaryAsync(f => f.Id, ct);
 
             // Capture the junction-row IDs we're about to remove so we can exclude them from the
@@ -211,11 +331,14 @@ public class CommentService
             foreach (var fileRecordId in uniqueFileRecordIds)
             {
                 fileRecords.TryGetValue(fileRecordId, out var fileRecord);
-                var fileName = fileRecord?.FileName ?? fileRecordId.ToString();
+                var fileName = fileRecord == null ? fileRecordId.ToString() : ProtectedFileMetadata.FileName(fileRecord);
 
                 if (!deleteFiles)
                 {
-                    // Preserve path: FileRecord stays exactly as-is (junction row removal happens below).
+                    if (fileRecord != null && preserveForUser.HasValue && !await _db.FileAttachments.AnyAsync(a =>
+                        a.FileRecordId == fileRecordId && !attachmentIdsBeingRemoved.Contains(a.Id), ct))
+                        fileRecord.StagedByUserId = preserveForUser;
+                    // Preserve the physical file while removing the selected junctions below.
                     // This is also the fix for the pre-existing self-hosted orphan bug — the previous
                     // code hard-deleted junction rows and left FileRecord/blob dangling forever.
                     // Now the FileRecord is explicitly preserved and queryable.

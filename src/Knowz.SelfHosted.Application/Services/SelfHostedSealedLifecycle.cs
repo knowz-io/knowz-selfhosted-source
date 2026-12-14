@@ -9,6 +9,7 @@ namespace Knowz.SelfHosted.Application.Services;
 public sealed record SealedCatalogResponse(List<ExportedCryptoContext> Contexts, List<ExportedCryptoKeyIdentity> Keys,
     List<ExportedVaultCryptoContextLink> Links, string Revision)
 {
+    public bool HasInitialWriterSlot { get; init; }
     public List<ShAcceptedCustodyKey> AcceptedCustodyKeys { get; init; } = [];
     public bool IsEligible(ExportedCryptoKeyIdentity key) => key.SourceLifecycle is "active" or "Active"
         && (key.Custody == "customer-held-public-only" || AcceptedCustodyKeys.Any(a => a.ContextId == key.ContextId && a.Generation == key.Generation && a.Fingerprint == key.Fingerprint));
@@ -39,28 +40,113 @@ public partial class SelfHostedSealedStore
             var context = storedContexts.SingleOrDefault(c => c.Id == key.PortableCryptoContextId);
             if (context != null && await SelfHostedRecoveredCustodyService.IsAcceptedAsync(_db, _tenant.TenantId, context, key, ct)) accepted.Add(new(context.Id, key.Generation, key.Fingerprint));
         }
-        return new(contexts, keys, exportedLinks, Digest(new { contexts, keys, links = exportedLinks, accepted })) { AcceptedCustodyKeys = accepted };
+        // Old versions discarded the primary fingerprint when a selected key retired. A retained
+        // retired generation on an unmarked link is therefore ambiguous. New imports carry provenance.
+        var initial = links.Count > 0 && links.All(l => !l.IsPrimaryWriteContext && l.PrimaryWriteFingerprint == null &&
+            l.PrimaryWriteGeneration == null && (l.VerifiedUnselectedImport || !storedKeys.Any(k =>
+                k.PortableCryptoContextId == l.PortableCryptoContextId && k.SourceLifecycle is not ("active" or "Active"))));
+        return new(contexts, keys, exportedLinks, Digest(new { contexts, keys, links = exportedLinks, accepted, initial }))
+            { AcceptedCustodyKeys = accepted, HasInitialWriterSlot = initial };
     }
 
-    public async Task<SealedStoreResult> SelectPrimaryAsync(Guid vaultId, Guid contextId, string fingerprint, string expectedRevision, CancellationToken ct, int? generation = null)
+    public async Task<bool> CanManageWriterAsync(Guid actor, Guid vault, CancellationToken ct)
     {
-        var catalog = await GetCatalogAsync(vaultId, ct);
-        if (catalog == null) return SealedStoreResult.Fail(404, "Vault unavailable.");
-        if (catalog.Revision != expectedRevision.Trim('"')) return SealedStoreResult.Fail(409, "Key catalog changed; reload before selecting a key.");
-        var candidates = await _db.ShCryptoKeyIdentities.Where(k => k.PortableCryptoContextId == contextId && k.Fingerprint == fingerprint).ToListAsync(ct);
-        if (!generation.HasValue && candidates.Count != 1) return SealedStoreResult.Fail(400, "Select an exact key generation.");
-        var key = candidates.SingleOrDefault(k => !generation.HasValue || k.Generation == generation);
-        var selected = await _db.ShVaultCryptoContextLinks.SingleOrDefaultAsync(l => l.DestinationVaultId == vaultId && l.PortableCryptoContextId == contextId, ct);
-        var context = await _db.ShPortableCryptoContexts.AsNoTracking().SingleOrDefaultAsync(c => c.Id == contextId, ct);
-        if (key == null || selected == null || key.SourceLifecycle is not ("active" or "Active")
-            || key.Custody != "customer-held-public-only" && (context == null || !await SelfHostedRecoveredCustodyService.IsAcceptedAsync(_db, _tenant.TenantId, context, key, ct))
-            || context?.BindingKind != "vault" || context.AlgorithmProfile != "x25519-vault")
-            return SealedStoreResult.Fail(400, "Only a linked original active key generation can be selected for new writes.");
-        var links = await _db.ShVaultCryptoContextLinks.Where(l => l.DestinationVaultId == vaultId).ToListAsync(ct);
-        foreach (var link in links) { link.IsPrimaryWriteContext = link.Id == selected.Id; link.PrimaryWriteFingerprint = link.Id == selected.Id ? fingerprint : null; link.PrimaryWriteGeneration = link.Id == selected.Id ? key.Generation : null; }
-        key.Lifecycle = "active";
-        await _db.SaveChangesAsync(ct);
-        return SealedStoreResult.Success(contextId, 200, 1);
+        var tenant = _tenant.TenantId;
+        if (actor == Guid.Empty || !await _db.Tenants.AsNoTracking().AnyAsync(t => t.Id == tenant && t.IsActive, ct) ||
+            !await _db.Vaults.AsNoTracking().AnyAsync(v => v.Id == vault && v.TenantId == tenant && !v.IsDeleted, ct)) return false;
+        var user = await _db.Users.AsNoTracking().SingleOrDefaultAsync(u => u.Id == actor && u.IsActive, ct);
+        var membership = await _db.UserTenantMemberships.AsNoTracking().SingleOrDefaultAsync(m => m.UserId == actor && m.TenantId == tenant, ct);
+        if (user == null || (membership == null ? user.TenantId != tenant : !membership.IsActive)) return false;
+        var role = membership?.Role ?? user.Role;
+        if (role is Knowz.Core.Enums.UserRole.Admin or Knowz.Core.Enums.UserRole.SuperAdmin &&
+            !await _db.UserPermissions.AsNoTracking().AnyAsync(p => p.UserId == actor && (p.TenantId != tenant || !p.HasAllVaultsAccess), ct))
+            return true;
+        return await _db.UserVaultAccess.AsNoTracking().AnyAsync(a =>
+            a.UserId == actor && a.TenantId == tenant && a.VaultId == vault && a.CanRead && a.CanManage, ct);
+    }
+
+    public Task<SealedStoreResult> SelectPrimaryForActorAsync(Guid actor, Guid vaultId, Guid contextId, string fingerprint,
+        string expectedRevision, CancellationToken ct, int? generation = null) =>
+        SelectPrimaryAsync(vaultId, contextId, fingerprint, expectedRevision, ct, generation, actor);
+
+    // Low-level lifecycle entry point for persistence tests. HTTP callers supply an authenticated actor.
+    internal async Task<SealedStoreResult> SelectPrimaryAsync(Guid vaultId, Guid contextId, string fingerprint,
+        string expectedRevision, CancellationToken ct, int? generation = null, Guid? actor = null)
+    {
+        if (!_db.Database.IsNpgsql())
+        {
+            if (_db.Database.ProviderName != "Microsoft.EntityFrameworkCore.InMemory")
+                return SealedStoreResult.Fail(409, "Writer selection requires PostgreSQL transaction support.");
+            return await SelectCurrentAsync();
+        }
+        return await _db.Database.CreateExecutionStrategy().ExecuteAsync(async () =>
+        {
+            await using var transaction = await _db.Database.BeginTransactionAsync(ct);
+            var tenant = _tenant.TenantId;
+            await _db.Database.SqlQuery<Guid>($"""SELECT "Id" AS "Value" FROM "Vaults" WHERE "Id"={vaultId} AND "TenantId"={tenant} FOR UPDATE""").ToListAsync(ct);
+            if (actor.HasValue)
+            {
+                var id = actor.Value;
+                await _db.Database.SqlQuery<Guid>($"""SELECT "Id" AS "Value" FROM "Tenants" WHERE "Id"={tenant} FOR SHARE""").ToListAsync(ct);
+                await _db.Database.SqlQuery<Guid>($"""SELECT "Id" AS "Value" FROM "Users" WHERE "Id"={id} FOR UPDATE""").ToListAsync(ct);
+                await _db.Database.SqlQuery<Guid>($"""SELECT "Id" AS "Value" FROM "UserPermissions" WHERE "UserId"={id} FOR SHARE""").ToListAsync(ct);
+                await _db.Database.SqlQuery<Guid>($"""SELECT "Id" AS "Value" FROM "UserTenantMemberships" WHERE "UserId"={id} AND "TenantId"={tenant} FOR SHARE""").ToListAsync(ct);
+                await _db.Database.SqlQuery<Guid>($"""SELECT "Id" AS "Value" FROM "UserVaultAccess" WHERE "UserId"={id} AND "TenantId"={tenant} AND "VaultId"={vaultId} FOR SHARE""").ToListAsync(ct);
+            }
+            await _db.Database.SqlQuery<Guid>($"""SELECT "Id" AS "Value" FROM "ShCryptoKeyIdentities" WHERE "TenantId"={tenant} AND "PortableCryptoContextId"={contextId} AND "Fingerprint"={fingerprint} FOR UPDATE""").ToListAsync(ct);
+            var result = await SelectCurrentAsync();
+            if (result.Ok) await transaction.CommitAsync(ct);
+            return result;
+        });
+
+        async Task<SealedStoreResult> SelectCurrentAsync()
+        {
+            if (actor.HasValue && !await CanManageWriterAsync(actor.Value, vaultId, ct))
+                return SealedStoreResult.Fail(403, "Current destination management authority is required.");
+            var catalog = await GetCatalogAsync(vaultId, ct);
+            if (catalog == null) return SealedStoreResult.Fail(404, "Vault unavailable.");
+            if (catalog.Revision != expectedRevision.Trim('"')) return SealedStoreResult.Fail(409, "Key catalog changed; reload before selecting a key.");
+            var candidates = catalog.Keys.Where(k => k.ContextId == contextId && k.Fingerprint == fingerprint &&
+                (!generation.HasValue || k.Generation == generation)).ToList();
+            if (candidates.Count != 1 || !catalog.IsEligible(candidates[0]) ||
+                !catalog.Contexts.Any(c => c.ContextId == contextId && c.BindingKind == "vault" && c.AlgorithmProfile == "x25519-vault"))
+                return SealedStoreResult.Fail(400, "Select an eligible exact original key generation.");
+            var chosen = candidates[0];
+            if (!catalog.HasInitialWriterSlot)
+            {
+                var recorded = catalog.Links.Where(l => l.IsPrimaryWriteContext || l.PrimaryWriteFingerprint != null || l.PrimaryWriteGeneration != null).ToList();
+                var exact = recorded.Count == 1 && recorded[0].IsPrimaryWriteContext && recorded[0].ContextId == contextId &&
+                    recorded[0].PrimaryWriteFingerprint == fingerprint && (recorded[0].PrimaryWriteGeneration == chosen.Generation ||
+                        recorded[0].PrimaryWriteGeneration == null && catalog.Keys.Count(k => k.ContextId == contextId && k.Fingerprint == fingerprint) == 1);
+                return exact
+                    ? SealedStoreResult.Success(contextId, 200, 0)
+                    : SealedStoreResult.Fail(409, "An established or ambiguous writer requires verified rotation.");
+            }
+            var selection = _db.ShVaultCryptoContextLinks.Where(l => l.TenantId == _tenant.TenantId && l.DestinationVaultId == vaultId &&
+                l.PortableCryptoContextId == contextId && !l.IsPrimaryWriteContext && l.PrimaryWriteFingerprint == null && l.PrimaryWriteGeneration == null);
+            var identity = _db.ShCryptoKeyIdentities.Where(k => k.TenantId == _tenant.TenantId && k.PortableCryptoContextId == contextId &&
+                k.Fingerprint == fingerprint && k.Generation == chosen.Generation);
+            if (_db.Database.IsRelational())
+            {
+                // Fresh statements also keep execution-strategy retries independent of tracked rows from a rolled-back attempt.
+                var changed = await selection.ExecuteUpdateAsync(set => set.SetProperty(l => l.IsPrimaryWriteContext, true)
+                    .SetProperty(l => l.PrimaryWriteFingerprint, fingerprint).SetProperty(l => l.PrimaryWriteGeneration, chosen.Generation)
+                    .SetProperty(l => l.VerifiedUnselectedImport, false), ct);
+                if (changed != 1) return SealedStoreResult.Fail(409, "Writer selection changed.");
+                await identity.ExecuteUpdateAsync(set => set.SetProperty(k => k.Lifecycle, "active"), ct);
+            }
+            else
+            {
+                var link = await selection.SingleAsync(ct);
+                link.IsPrimaryWriteContext = true;
+                link.PrimaryWriteFingerprint = fingerprint;
+                link.PrimaryWriteGeneration = chosen.Generation;
+                link.VerifiedUnselectedImport = false;
+                (await identity.SingleAsync(ct)).Lifecycle = "active";
+                await _db.SaveChangesAsync(ct);
+            }
+            return SealedStoreResult.Success(contextId, 200, 1);
+        }
     }
 
     public async Task<List<object>> GetVersionsAsync(Guid knowledgeId, CancellationToken ct)

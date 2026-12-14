@@ -3,10 +3,13 @@ using System.Reflection;
 using System.Text.Json;
 using FluentAssertions;
 using Knowz.MCP.Config;
+using Knowz.MCP.Services;
 using Knowz.MCP.Services.Proxy;
 using Knowz.MCP.Tools;
+using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using ModelContextProtocol.Server;
 using Xunit;
@@ -109,6 +112,142 @@ public class SelfHostedToolVisibilityTests
     {
         AdvertisedNames(BuildOptions("selfhosted")).Should().NotContain(toolName);
         AdvertisedNames(BuildOptions("proxy")).Should().Contain(toolName);
+    }
+
+    // ---- MCP_ConsolidationTools VERIFY-MC9 (R9) -------------------------
+    // Consolidation is a platform feature: the proxy declares the three tools (hosted MCP
+    // advertises them), and the public self-hosted edition hides them.
+
+    [Theory]
+    [InlineData("preview_consolidation")]
+    [InlineData("consolidate_knowledge_items")]
+    [InlineData("get_consolidation_status")]
+    public void ConsolidationTools_AreHiddenOnSelfHosted_AndAdvertisedByTheProxy(string toolName)
+    {
+        DeclaredToolNames().Should().Contain(toolName);
+        SelfHostedToolVisibility.HiddenTools.Should().Contain(toolName);
+        AdvertisedNames(BuildOptions("selfhosted")).Should().NotContain(toolName);
+        AdvertisedNames(BuildOptions("proxy")).Should().Contain(toolName);
+    }
+
+    [Theory]
+    [InlineData("preview_consolidation", "knowledgeIds,strategy,targetVaultId,title")]
+    [InlineData("consolidate_knowledge_items", "knowledgeIds,targetVaultId,strategy,title,userGuidance,idempotencyKey")]
+    [InlineData("get_consolidation_status", "consolidationId")]
+    public void ConsolidationTools_SchemaMirrorsTheHostedArguments_WithNoRevokeSourceShares(
+        string toolName, string expectedProperties)
+    {
+        BuildOptions("proxy").ToolCollection!.TryGetPrimitive(toolName, out var tool).Should().BeTrue();
+
+        var properties = tool!.ProtocolTool.InputSchema.GetProperty("properties")
+            .EnumerateObject().Select(p => p.Name).ToList();
+
+        properties.Should().BeEquivalentTo(expectedProperties.Split(','));
+        properties.Should().NotContain("revokeSourceShares", "MCP deliberately does not expose share revocation (R5)");
+    }
+
+    [Fact]
+    public async Task PreviewConsolidation_ForwardsNameAndArgumentsUnchanged()
+    {
+        var backend = new RecordingToolBackend();
+        var ids = new[] { Guid.NewGuid().ToString(), Guid.NewGuid().ToString() };
+        var vaultId = Guid.NewGuid().ToString();
+
+        await NewProxyTools(backend).PreviewConsolidation(
+            knowledgeIds: ids, strategy: "StructuredMerge", targetVaultId: vaultId, title: "Merged");
+
+        backend.LastToolName.Should().Be("preview_consolidation");
+        backend.LastArguments.Keys.Should().BeEquivalentTo("knowledgeIds", "strategy", "targetVaultId", "title");
+        backend.LastArguments["knowledgeIds"].Should().BeSameAs(ids);
+        backend.LastArguments["strategy"].Should().Be("StructuredMerge");
+        backend.LastArguments["targetVaultId"].Should().Be(vaultId);
+        backend.LastArguments["title"].Should().Be("Merged");
+    }
+
+    [Fact]
+    public async Task PreviewConsolidation_OmitsAbsentOptionalArguments_AndDoesNotValidate()
+    {
+        var backend = new RecordingToolBackend();
+        var oneId = new[] { "not-a-guid" };
+
+        // The hosted tool owns validation (2..25 GUIDs); the proxy forwards as-is.
+        await NewProxyTools(backend).PreviewConsolidation(knowledgeIds: oneId);
+
+        backend.LastToolName.Should().Be("preview_consolidation");
+        backend.LastArguments.Keys.Should().BeEquivalentTo("knowledgeIds");
+        backend.LastArguments["knowledgeIds"].Should().BeSameAs(oneId);
+    }
+
+    [Fact]
+    public async Task ConsolidateKnowledgeItems_ForwardsNameAndArgumentsUnchanged()
+    {
+        var backend = new RecordingToolBackend();
+        var ids = new[] { Guid.NewGuid().ToString(), Guid.NewGuid().ToString(), Guid.NewGuid().ToString() };
+        var vaultId = Guid.NewGuid().ToString();
+
+        await NewProxyTools(backend).ConsolidateKnowledgeItems(
+            knowledgeIds: ids,
+            targetVaultId: vaultId,
+            strategy: "AiSynthesized",
+            title: "Merged",
+            userGuidance: "Keep the newest figures",
+            idempotencyKey: "client:retry-1");
+
+        backend.LastToolName.Should().Be("consolidate_knowledge_items");
+        backend.LastArguments.Keys.Should().BeEquivalentTo(
+            "knowledgeIds", "targetVaultId", "strategy", "title", "userGuidance", "idempotencyKey");
+        backend.LastArguments["knowledgeIds"].Should().BeSameAs(ids);
+        backend.LastArguments["targetVaultId"].Should().Be(vaultId);
+        backend.LastArguments["strategy"].Should().Be("AiSynthesized");
+        backend.LastArguments["title"].Should().Be("Merged");
+        backend.LastArguments["userGuidance"].Should().Be("Keep the newest figures");
+        backend.LastArguments["idempotencyKey"].Should().Be("client:retry-1");
+    }
+
+    [Fact]
+    public async Task ConsolidateKnowledgeItems_MissingTargetVault_IsForwardedForTheHostedToolToReject()
+    {
+        var backend = new RecordingToolBackend();
+        var ids = new[] { Guid.NewGuid().ToString(), Guid.NewGuid().ToString() };
+
+        await NewProxyTools(backend).ConsolidateKnowledgeItems(knowledgeIds: ids);
+
+        backend.LastToolName.Should().Be("consolidate_knowledge_items");
+        backend.LastArguments.Keys.Should().BeEquivalentTo("knowledgeIds");
+    }
+
+    [Fact]
+    public async Task GetConsolidationStatus_ForwardsNameAndIdUnchanged()
+    {
+        var backend = new RecordingToolBackend();
+        var consolidationId = Guid.NewGuid().ToString();
+
+        await NewProxyTools(backend).GetConsolidationStatus(consolidationId: consolidationId);
+
+        backend.LastToolName.Should().Be("get_consolidation_status");
+        backend.LastArguments.Keys.Should().BeEquivalentTo("consolidationId");
+        backend.LastArguments["consolidationId"].Should().Be(consolidationId);
+    }
+
+    private static KnowzProxyTools NewProxyTools(IToolBackend backend) =>
+        new(backend,
+            new HttpContextAccessor { HttpContext = new DefaultHttpContext() },
+            NullLogger<KnowzProxyTools>.Instance);
+
+    private sealed class RecordingToolBackend : IToolBackend
+    {
+        public string? LastToolName { get; private set; }
+        public Dictionary<string, object> LastArguments { get; private set; } = new();
+
+        public Task<string> ExecuteToolAsync(
+            string toolName,
+            Dictionary<string, object> arguments,
+            CancellationToken cancellationToken = default)
+        {
+            LastToolName = toolName;
+            LastArguments = new Dictionary<string, object>(arguments);
+            return Task.FromResult("{}");
+        }
     }
 
     // ---- VERIFY-T2 (api.knowz.io regression guard, R5) --------------------

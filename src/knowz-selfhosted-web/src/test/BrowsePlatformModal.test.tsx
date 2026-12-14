@@ -144,6 +144,30 @@ describe('BrowsePlatformModal', () => {
     )
   })
 
+  it('Should_NavigateByRemoteTotal_AndRestartAtTheFirstSearchPage', async () => {
+    mockListKnowledge.mockImplementation(async (_id, page = 1, pageSize = 25, search) => ({
+      items: [{ ...knowledgeItem, title: search ? 'Search match' : `Result on page ${page}` }],
+      page,
+      pageSize,
+      totalCount: search ? 1 : 63,
+    }))
+    const user = userEvent.setup()
+    renderWithProviders(<BrowsePlatformModal links={[link]} onClose={() => {}} />)
+    await user.click(await screen.findByText('Vault A'))
+    expect(await screen.findByText('Page 1 of 3')).toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: 'Next page' }))
+    expect(await screen.findByText('Result on page 2')).toBeInTheDocument()
+    expect(screen.getByText('Page 2 of 3')).toBeInTheDocument()
+    expect(mockListKnowledge).toHaveBeenCalledWith('vault-a', 2, 25, undefined, undefined)
+
+    await user.type(screen.getByPlaceholderText('Search items...'), 'incident')
+    expect(await screen.findByText('Search match')).toBeInTheDocument()
+    await waitFor(() => expect(mockListKnowledge).toHaveBeenLastCalledWith('vault-a', 1, 25, 'incident', undefined))
+    expect(mockListKnowledge.mock.calls.filter(([, , , search]) => search)).toEqual([
+      ['vault-a', 1, 25, 'incident', undefined],
+    ])
+  })
+
   it('Should_DefaultStrategyToSkip_WhenVaultSelected', async () => {
     const user = userEvent.setup()
     renderWithProviders(<BrowsePlatformModal links={[link]} onClose={() => {}} />)

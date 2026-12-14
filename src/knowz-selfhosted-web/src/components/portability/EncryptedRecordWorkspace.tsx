@@ -1,9 +1,9 @@
 import { useEffect, useRef, useState } from 'react';
-import { PortableCryptoError, fingerprintPublicKey, PortableKeyring, PORTABLE_LIMITS, extractPortableGraph, decryptPayload, recoverLegacyPayload, encryptPayload, proveRecoveredCustody, type LegacyAttribution, rewriteEncryptedRecord, createEncryptedFileRecord, createEncryptedKnowledgeRecord, type PortableGraphRecord, type PortableKeyIdentity, type PortablePayloadReference } from '../../lib/vendored/portable/portable';
+import { PortableCryptoError, encodeBase64, fingerprintPublicKey, PortableKeyring, PORTABLE_LIMITS, extractPortableGraph, decryptPayload, recoverLegacyPayload, encryptPayload, proveRecoveredCustody, type LegacyAttribution, rewriteEncryptedRecord, createEncryptedFileRecord, createEncryptedKnowledgeRecord, type PortableGraphRecord, type PortableKeyIdentity, type PortablePayloadReference } from '../../lib/vendored/portable/portable';
 import { saveLocalDownload } from '../../lib/archive-browser';
 import type { EncryptedRecordTransport, EncryptedRecordReply, EncryptedCatalogReply, LocalAiPolicyReply } from '../../lib/encrypted-record-api';
 import './archive-workbench.css';
-interface Props { vaultId: string; knowledgeId: string; scopeKey: string; transport: EncryptedRecordTransport; canEdit?: boolean; custodyActor?: { actorId: string; tenantId: string }; onLock?: () => void; onKnowledgeChanged?: () => void; onKnowledgeKeyReady?: (key: Uint8Array) => void; onDecryptionStateChange?: (value: boolean) => void }
+interface Props { vaultId: string; knowledgeId: string; scopeKey: string; transport: EncryptedRecordTransport; canEdit?: boolean; custodyActor?: { actorId: string; tenantId: string }; onLock?: () => void; onKnowledgeChanged?: () => void; onKnowledgeKeyReady?: (key: Uint8Array) => void; onDecryptionStateChange?: (value: boolean) => void; initialSessionKeys?: () => Array<{ fingerprint: string; bytes: Uint8Array }>; autoDecryptWithSessionKey?: boolean }
 const collections: Record<string, string> = { knowledge: 'sealedItems', comment: 'sealedComments', file: 'sealedFiles', attachment: 'sealedAttachments', version: 'sealedVersions' };
 function graphFrom(reply: EncryptedRecordReply) {
   const collection = collections[reply.ownerKind];
@@ -20,7 +20,7 @@ function graphFrom(reply: EncryptedRecordReply) {
 }
 const keyId = (key: PortableKeyIdentity) => `${key.contextId}:${key.generation}:${key.fingerprint}`;
 const originalKeyId = (key: PortableKeyIdentity) => `${key.contextId}:${key.fingerprint}`;
-export function EncryptedRecordWorkspace({ vaultId, knowledgeId, scopeKey, transport, canEdit = true, custodyActor, onLock, onKnowledgeChanged, onKnowledgeKeyReady, onDecryptionStateChange }: Props) {
+export function EncryptedRecordWorkspace({ vaultId, knowledgeId, scopeKey, transport, canEdit = true, custodyActor, onLock, onKnowledgeChanged, onKnowledgeKeyReady, onDecryptionStateChange, initialSessionKeys, autoDecryptWithSessionKey = false }: Props) {
   const [catalog, setCatalog] = useState<EncryptedCatalogReply | null>(null); const [keys, setKeys] = useState<PortableKeyIdentity[]>([]);
   const [reply, setReply] = useState<EncryptedRecordReply | null>(null); const [row, setRow] = useState<PortableGraphRecord | null>(null);
   const [related, setRelated] = useState<Array<{ kind: string; id: string }>>([]); const [selection, setSelection] = useState(`knowledge:${knowledgeId}`);
@@ -40,6 +40,43 @@ export function EncryptedRecordWorkspace({ vaultId, knowledgeId, scopeKey, trans
   const clearPlaintext = () => { clearLocalAi(); setOrdinaryDraft(null); setLegacyAttributions([]); setBody(null); setFields({}); original.current = { body: null, fields: {} }; setComment(''); setAttachment(null); setReplacement(null); setNewTitle(''); setNewBody(''); onDecryptionStateChange?.(false); };
   const clearSecrets = () => { setPrivateText(''); setFileLoaded(false); setPassphrase(''); setDerivation(''); if (keyInput.current) keyInput.current.value = ''; };
   const lock = () => { ++epoch.current; controller.current?.abort(); controller.current = null; ring.current?.lock(); clearPlaintext(); clearSecrets(); setBusy(''); setStatus('Original keys and decrypted content cleared.'); };
+  const hydrateSessionKeysIntoRing = async (session: PortableKeyring, catalogKeys: PortableKeyIdentity[], signal: AbortSignal): Promise<boolean> => {
+    if (!initialSessionKeys) return false;
+    const sessionKeys = initialSessionKeys();
+    if (sessionKeys.length === 0) return false;
+    let importedAny = false;
+    try {
+      for (const sk of sessionKeys) {
+        const matches = catalogKeys.filter(k => k.fingerprint.toLowerCase() === sk.fingerprint.toLowerCase());
+        for (const match of matches) {
+          if (session.snapshot().unlocked.includes(originalKeyId(match))) continue;
+          try {
+            await session.importKey(encodeBase64(sk.bytes), { contextId: match.contextId, signal });
+            importedAny = true;
+          } catch {
+            /* ignore non-matching context key */
+          }
+        }
+      }
+      return importedAny;
+    } finally {
+      for (const sk of sessionKeys) sk.bytes.fill(0);
+    }
+  };
+  const decryptLoadedRecord = async (targetRow: PortableGraphRecord, signal: AbortSignal, alive: () => boolean) => {
+    const values: Record<string, string> = {}; let content: string | null = null; const attributions: LegacyAttribution[] = [];
+    for (const payload of targetRow.payloads.filter(value => value.reference.role !== 'binary' && value.reference.role !== 'variant')) {
+      let bytes: Uint8Array;
+      if (payload.reference.legacyUnattributed) { const recovered = await recoverLegacyPayload(payload, ring.current!, { candidates: allowLegacy && identity ? [identity] : [], signal }); bytes = recovered.plaintext; attributions.push(recovered.attribution); }
+      else bytes = await decryptPayload(payload, ring.current!, { signal });
+      try { const value = new TextDecoder('utf-8', { fatal: true }).decode(bytes); if (payload.reference.role === 'body') content = value; else values[payload.reference.fieldName!] = value; } finally { bytes.fill(0); }
+    }
+    const bodyPayload = targetRow.payloads.find(payload => payload.reference.role === 'body');
+    const recoveredBody = attributions.find(value => value.role === 'body');
+    const bodyReference = recoveredBody && bodyPayload ? { ...bodyPayload.reference, fingerprint: recoveredBody.fingerprint, generation: recoveredBody.generation ?? recoveredBody.possibleGenerations[0] } : bodyPayload?.reference;
+    if (targetRow.ownerKind === 'knowledge' && bodyReference && onKnowledgeKeyReady) await ring.current!.withKey(bodyReference, async key => { if (alive()) onKnowledgeKeyReady(key); }, signal);
+    if (alive()) { setLegacyAttributions(attributions); setBody(content); setFields(values); original.current = { body: content, fields: { ...values } }; if (targetRow.ownerKind === 'knowledge') onDecryptionStateChange?.(content !== null); }
+  };
   const load = async (kind: string, id: string, signal: AbortSignal, alive: () => boolean) => {
     const result = await transport.payload(vaultId, kind, id, signal);
     if (!alive()) return;
@@ -53,11 +90,16 @@ export function EncryptedRecordWorkspace({ vaultId, knowledgeId, scopeKey, trans
       ring.current.dispose(); const session = new PortableKeyring({ userId: scopeKey, tenantId: vaultId, sessionId: crypto.randomUUID() }, freshGraph.catalog); ring.current = session;
       session.subscribe(() => { if (ring.current === session) { setUnlocked(session.snapshot().unlocked); clearPlaintext(); } }); setUnlocked([]); setChosenKey(freshGraph.catalog[0] ? keyId(freshGraph.catalog[0]) : '');
     }
+    if (ring.current) {
+      await hydrateSessionKeysIntoRing(ring.current, freshGraph.catalog, signal);
+      if (!alive()) return;
+    }
     setCatalog(fresh); setKeys(freshGraph.catalog); setCustodyConsent(false);
     const required = graph.payloads.find(payload => payload.reference.role === 'body' || payload.reference.role === 'binary')?.reference ?? graph.payloads[0]?.reference;
     const preferred = required && freshGraph.catalog.find(key => key.contextId === required.contextId && key.fingerprint === required.fingerprint && (required.generation == null || key.generation === required.generation));
     if (preferred) setChosenKey(current => graph.payloads.some(payload => freshGraph.catalog.some(key => keyId(key) === current && key.contextId === payload.reference.contextId && key.fingerprint === payload.reference.fingerprint && (payload.reference.generation == null || key.generation === payload.reference.generation))) ? current : keyId(preferred));
-    setReply(result); setRow(graph.records[0] ?? null); clearPlaintext(); setDeleteConfirm(false);
+    const loadedRow = graph.records[0] ?? null;
+    setReply(result); setRow(loadedRow); clearPlaintext(); setDeleteConfirm(false);
     if (kind === 'knowledge') {
       currentBodyShape.current = graph.payloads.some(payload => payload.reference.role === 'body') ? 'encrypted' : 'ordinary';
       currentRevision.current = result.revision; originalKnowledgeId.current = typeof result.record.originalItemId === 'string' ? result.record.originalItemId : knowledgeId;
@@ -68,6 +110,19 @@ export function EncryptedRecordWorkspace({ vaultId, knowledgeId, scopeKey, trans
         relatives.push(...ids.map(value => ({ kind: relatedKind, id: value })));
       }
       setRelated(relatives);
+    }
+    if (autoDecryptWithSessionKey && loadedRow && ring.current) {
+      const unlockedKeys = ring.current.snapshot().unlocked;
+      const textPayloads = loadedRow.payloads.filter(value => value.reference.role !== 'binary' && value.reference.role !== 'variant');
+      const canAutoDecrypt = textPayloads.length > 0 && textPayloads.every(p => !p.reference.legacyUnattributed && unlockedKeys.includes(`${p.reference.contextId}:${p.reference.fingerprint}`));
+      if (canAutoDecrypt) {
+        try {
+          await decryptLoadedRecord(loadedRow, signal, alive);
+          if (alive()) setStatus('Decrypted automatically with your unlocked vault session key.');
+        } catch {
+          /* stay fail-closed if auto-decrypt fails */
+        }
+      }
     }
   };
   const run = async (label: string, work: (signal: AbortSignal, alive: () => boolean) => Promise<void>) => {
@@ -137,7 +192,7 @@ export function EncryptedRecordWorkspace({ vaultId, knowledgeId, scopeKey, trans
     try { if (!payload) bytes = ciphertext.slice(); else if (payload.reference.legacyUnattributed) { const recovered = await recoverLegacyPayload(payload, ring.current!, { candidates: allowLegacy && identity ? [identity] : [], binary: ciphertext, signal }); bytes = recovered.plaintext; if (alive()) setLegacyAttributions([recovered.attribution]); } else bytes = await decryptPayload(payload, ring.current!, { binary: ciphertext, signal }); if (alive()) saveLocalDownload(new Blob([new Uint8Array(bytes)], { type: 'application/octet-stream' }), fields.fileName || `download-${row.id}.bin`); }
     finally { ciphertext.fill(0); bytes?.fill(0); }
   });
-  const selectPrimary = () => identity && catalog && run('Selecting original write generation…', async (signal, alive) => {
+  const selectPrimary = () => identity && catalog?.canSelectInitialWriter && run('Selecting original write generation…', async (signal, alive) => {
     if (!unlocked.includes(originalKeyId(identity))) throw new PortableCryptoError('missing-key', 'Unlock this original generation before selecting it for writing.');
     await transport.selectPrimary(vaultId, identity.contextId, identity.fingerprint, catalog.revision, signal, identity.generation);
     const next = await transport.contexts(vaultId, signal); if (!alive()) return;
@@ -228,7 +283,7 @@ export function EncryptedRecordWorkspace({ vaultId, knowledgeId, scopeKey, trans
       <label>Protected key file passphrase<input type="password" autoComplete="off" value={passphrase} disabled={!!busy} onChange={e => setPassphrase(e.target.value)} /></label>
       <details><summary>Optional recovery derivation passphrase</summary><label>Original derivation passphrase<input type="password" autoComplete="off" value={derivation} disabled={!!busy} onChange={e => setDerivation(e.target.value)} /></label></details>
       <button type="button" disabled={!!busy || !privateText || !identity} onClick={() => identity && void run('Unlocking original key…', async (signal, alive) => { await ring.current!.importKey(privateText, { contextId: identity.contextId, passphrase, derivationPassphrase: derivation, signal }); if (alive()) setStatus('Original key unlocked in this session.'); })}>Unlock original generation</button>
-      {canEdit && <button type="button" disabled={!!busy || !identity || !unlocked.includes(originalKeyId(identity)) || !eligible} onClick={() => void selectPrimary()}>Use this original generation for new writes</button>}
+      {canEdit && <button type="button" disabled={!!busy || !identity || !unlocked.includes(originalKeyId(identity)) || !eligible || !catalog?.canSelectInitialWriter} onClick={() => void selectPrimary()}>Use this original generation for new writes</button>}
       {canEdit && identity && anchor && custodyActor && identity.custody && identity.custody !== 'customer-held-public-only' && !custodyAccepted && <div className="archive-panel"><h4>Accept local custody of this original key</h4><p>The original source custody remains {identity.custody}. Proving this generation is in your possession records separate consent in this account. It does not verify the full archive or change source trust.</p><label className="archive-check"><input type="checkbox" checked={custodyConsent} disabled={!!busy} onChange={event => setCustodyConsent(event.target.checked)} />I hold this original private key and accept local custody of this generation</label><button type="button" disabled={!!busy || !custodyConsent || !unlocked.includes(originalKeyId(identity))} onClick={() => void acceptCustody()}>Verify key possession and accept local custody</button></div>}
       {row.payloads.some(payload => payload.reference.legacyUnattributed) && <div><p>This older record has incomplete key attribution. An explicit trial uses only the selected original key and its declared version 1 format; it does not try newer formats.</p><label className="archive-check"><input type="checkbox" checked={allowLegacy} disabled={!!busy} onChange={event => setAllowLegacy(event.target.checked)} />Use the selected original key for legacy recovery</label></div>}
     </div><div className="archive-panel"><h3>{row.ownerKind === 'version' ? 'Encrypted history snapshot' : 'Body and encrypted fields'}</h3>

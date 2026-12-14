@@ -288,7 +288,7 @@ public class McpSSOService : IMcpSSOService
             return new McpSSOCallbackResult { Success = false, ErrorMessage = "No email found in ID token" };
 
         // 4. Resolve email to API key via platform internal endpoint
-        var (apiKey, userId) = await ResolveEmailToApiKeyAsync(email, ssoState.Provider);
+        var (apiKey, userId, canonicalEmail, emailVerified) = await ResolveEmailToApiKeyAsync(email, ssoState.Provider);
 
         if (string.IsNullOrEmpty(apiKey))
             return new McpSSOCallbackResult
@@ -304,7 +304,8 @@ public class McpSSOService : IMcpSSOService
             Success = true,
             RequestId = ssoState.RequestId,
             ApiKey = apiKey,
-            Email = email,
+            Email = canonicalEmail,
+            EmailVerified = emailVerified,
             UserId = userId,
             IssuerBaseUrl = ssoState.IssuerBaseUrl,
         };
@@ -643,7 +644,7 @@ public class McpSSOService : IMcpSSOService
         => provider.Equals("Microsoft", StringComparison.OrdinalIgnoreCase) ||
             provider.Equals("MicrosoftEntraId", StringComparison.OrdinalIgnoreCase);
 
-    private async Task<(string? ApiKey, string? UserId)> ResolveEmailToApiKeyAsync(string email, string provider)
+    private async Task<(string? ApiKey, string? UserId, string? Email, bool EmailVerified)> ResolveEmailToApiKeyAsync(string email, string provider)
     {
         var platformUrl = _configuration["Knowz:BaseUrl"]
             ?? throw new InvalidOperationException("Knowz:BaseUrl is not configured");
@@ -652,7 +653,7 @@ public class McpSSOService : IMcpSSOService
         if (string.IsNullOrEmpty(serviceKey))
         {
             _logger.LogError("MCP:ServiceKey not configured -- cannot resolve SSO email to API key");
-            return (null, null);
+            return (null, null, null, false);
         }
 
         var httpClient = _httpClientFactory.CreateClient("McpApiClient");
@@ -670,27 +671,30 @@ public class McpSSOService : IMcpSSOService
                 var errorBody = await response.Content.ReadAsStringAsync();
                 _logger.LogWarning("Platform SSO resolve failed: {Status} {Error}",
                     response.StatusCode, errorBody);
-                return (null, null);
+                return (null, null, null, false);
             }
 
             var body = await response.Content.ReadFromJsonAsync<JsonElement>();
             if (body.TryGetProperty("data", out var data) &&
                 data.TryGetProperty("apiKey", out var apiKeyEl))
             {
-                // userId is the stable OIDC subject for /oauth/userinfo; older platform
-                // builds omit it and the caller falls back to a key-derived subject.
                 var userId = data.TryGetProperty("userId", out var userIdEl) && userIdEl.ValueKind == JsonValueKind.String
                     ? userIdEl.GetString()
                     : null;
-                return (apiKeyEl.GetString(), userId);
+                var canonicalEmail = data.TryGetProperty("email", out var emailEl) && emailEl.ValueKind == JsonValueKind.String
+                    ? emailEl.GetString()
+                    : null;
+                var emailVerified = data.TryGetProperty("emailVerified", out var verifiedEl)
+                    && verifiedEl.ValueKind == JsonValueKind.True;
+                return (apiKeyEl.GetString(), userId, canonicalEmail, emailVerified);
             }
 
-            return (null, null);
+            return (null, null, null, false);
         }
         catch (Exception ex)
         {
             _logger.LogError(ex, "Failed to resolve SSO email to API key via platform API");
-            return (null, null);
+            return (null, null, null, false);
         }
     }
 

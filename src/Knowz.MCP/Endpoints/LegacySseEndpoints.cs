@@ -36,10 +36,12 @@ public static class LegacySseEndpoints
             context.Response.Headers["Connection"] = "keep-alive";
             context.Response.Headers["X-Accel-Buffering"] = "no";
 
+            var sandboxVaultId = context.GetSandboxVaultId();
             var connection = new SseConnection
             {
                 ConnectionId = sessionId,
                 ApiKey = apiKey,
+                SandboxVaultId = sandboxVaultId,
                 ResponseStream = context.Response.Body,
                 LastActivity = DateTime.UtcNow
             };
@@ -56,7 +58,9 @@ public static class LegacySseEndpoints
                          ?? (context.Request.IsHttps ? "https" : "http");
             var host = context.Request.Headers["X-Forwarded-Host"].FirstOrDefault()
                        ?? context.Request.Host.ToString();
-            var endpointUrl = $"{scheme}://{host}/message?sessionId={sessionId}";
+            var endpointUrl = string.IsNullOrWhiteSpace(sandboxVaultId)
+                ? $"{scheme}://{host}/message?sessionId={sessionId}"
+                : $"{scheme}://{host}/message?sessionId={sessionId}&vaultId={Uri.EscapeDataString(sandboxVaultId)}";
 
             try
             {
@@ -73,7 +77,7 @@ public static class LegacySseEndpoints
                     // Redis unreachable: serve this stream locally only. /message POSTs that land on this
                     // copy still reach it; ones routed to another copy get 404 until Redis is back.
                     loggerFactory.CreateLogger(typeof(LegacySseEndpoints)).LogWarning(ex,
-                        "Cross-copy SSE relay unavailable for session {SessionId}; delivering locally only", sessionId);
+                        "Cross-copy SSE relay unavailable for an SSE session; delivering locally only");
                 }
 
                 await connectionManager.SendSerializedAsync(sessionId, "endpoint", endpointUrl, streamToken);
@@ -118,10 +122,16 @@ public static class LegacySseEndpoints
             // only its owner may post to it. A stream owned by another key answers exactly like an unknown
             // session (404), so session ids cannot be probed. Checked BEFORE the tool call runs.
             var owner = SseStreamOwner.For(apiKey);
-            bool HeldLocally() => SseStreamOwner.Matches(connectionManager.GetConnection(sessionId)?.Owner, owner);
+            var localConnection = connectionManager.GetConnection(sessionId);
+            bool HeldLocally() => SseStreamOwner.Matches(localConnection?.Owner, owner);
             if (!HeldLocally() && !await IsLiveOnAnyCopyAsync(relay, sessionId, owner, logger, context.RequestAborted))
             {
                 return Results.NotFound(new { error = "Session not found or expired" });
+            }
+
+            if (HeldLocally() && !string.IsNullOrWhiteSpace(localConnection?.SandboxVaultId))
+            {
+                context.Items["SandboxVaultId"] = localConnection!.SandboxVaultId;
             }
 
             JsonElement? request;
@@ -160,20 +170,83 @@ public static class LegacySseEndpoints
             }
 
             // ping is part of every handshake-era revision and needs no backend: answer it here.
-            object? result = string.Equals(method, "ping", StringComparison.Ordinal)
-                ? new { }
-                : await proxyService.ProxyRequestAsync<JsonElement?, object>(
-                    method ?? "",
-                    requestParams,
-                    apiKey,
-                    context.RequestAborted);
-
-            var response = new
+            object response;
+            try
             {
-                jsonrpc = "2.0",
-                id = idElement.Clone(),
-                result
-            };
+                object? result = string.Equals(method, "ping", StringComparison.Ordinal)
+                    ? new { }
+                    : await proxyService.ProxyRequestAsync<JsonElement?, object>(
+                        method ?? "",
+                        requestParams,
+                        apiKey,
+                        context.RequestAborted);
+
+                response = new
+                {
+                    jsonrpc = "2.0",
+                    id = idElement.Clone(),
+                    result
+                };
+            }
+            catch (McpProxyException ex)
+            {
+                var formatted = ProxyToolBackend.FormatProxyError(ex, method ?? "request", context.TraceIdentifier);
+                logger.LogWarning(
+                    ex,
+                    "Legacy SSE method {Method} failed with HTTP {StatusCode} (CorrelationId={CorrelationId}, ErrorCode={ErrorCode}, RetryAfter={RetryAfterSeconds}): {Error}",
+                    method ?? "(unknown)",
+                    formatted.StatusCode,
+                    formatted.CorrelationId ?? "(none)",
+                    formatted.ErrorCode ?? "(none)",
+                    formatted.RetryAfterSeconds,
+                    formatted.Message);
+
+                response = new
+                {
+                    jsonrpc = "2.0",
+                    id = idElement.Clone(),
+                    error = new
+                    {
+                        code = -32000,
+                        message = formatted.Message,
+                        data = formatted.ToJsonRpcErrorData()
+                    }
+                };
+            }
+            catch (TimeoutException ex)
+            {
+                var formatted = ProxyToolBackend.FormatTimeoutError(method ?? "request", context.TraceIdentifier);
+                logger.LogError(ex, "Legacy SSE method {Method} timed out waiting for Knowz API", method ?? "(unknown)");
+
+                response = new
+                {
+                    jsonrpc = "2.0",
+                    id = idElement.Clone(),
+                    error = new
+                    {
+                        code = -32000,
+                        message = formatted.Message,
+                        data = formatted.ToJsonRpcErrorData()
+                    }
+                };
+            }
+            catch (HttpRequestException ex)
+            {
+                var formatted = ProxyToolBackend.FormatUnreachableError(method ?? "request", context.TraceIdentifier);
+                logger.LogError(ex, "Legacy SSE method {Method} failed because Knowz API was unreachable", method ?? "(unknown)");
+
+                response = new
+                {
+                    jsonrpc = "2.0",
+                    id = idElement.Clone(),
+                    error = new
+                    {
+                        code = -32000,
+                        message = formatted.Message,
+                        data = formatted.ToJsonRpcErrorData()
+                    }
+                };
+            }
 
             // Residual window: if the stream closes (client gone, holder copy stopping) between the check
             // above and this delivery, the tool call has run but its response is dropped and the client gets
@@ -204,7 +277,7 @@ public static class LegacySseEndpoints
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            logger.LogWarning(ex, "Cross-copy SSE relay unavailable checking session {SessionId}; local streams only", sessionId);
+            logger.LogWarning(ex, "Cross-copy SSE relay unavailable checking an SSE session; local streams only");
             return false;
         }
     }
@@ -218,7 +291,7 @@ public static class LegacySseEndpoints
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            logger.LogWarning(ex, "Cross-copy SSE relay unavailable delivering to session {SessionId}", sessionId);
+            logger.LogWarning(ex, "Cross-copy SSE relay unavailable delivering to an SSE session");
             return false;
         }
     }

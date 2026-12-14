@@ -415,6 +415,100 @@ public class PlatformAIServiceTests
             () => _svc.ApplyContentUpdateAsync("Content", "Instruction"));
     }
 
+    [Fact]
+    public async Task ApplyContentUpdate_SendsMaxTokensAbove4000()
+    {
+        var responseBody = JsonSerializer.Serialize(new
+        {
+            success = true,
+            data = new { content = "Updated document.", finishReason = "stop" },
+            errors = (List<string>?)null
+        });
+        _handler.SetResponse(HttpStatusCode.OK, responseBody);
+
+        await _svc.ApplyContentUpdateAsync("Original content", "Expand details");
+
+        var body = await _handler.LastRequest!.Content!.ReadAsStringAsync();
+        using var doc = JsonDocument.Parse(body);
+        Assert.True(doc.RootElement.GetProperty("maxTokens").GetInt32() > 4000,
+            "ApplyContentUpdateAsync must request more than the old 4000-token ceiling");
+    }
+
+    [Fact]
+    public async Task ApplyContentUpdate_WhenFinishReasonIsLength_ThrowsTruncationError()
+    {
+        var responseBody = JsonSerializer.Serialize(new
+        {
+            success = true,
+            data = new { content = "Partial text that masks more secret", finishReason = "length" },
+            errors = (List<string>?)null
+        });
+        _handler.SetResponse(HttpStatusCode.OK, responseBody);
+
+        var ex = await Assert.ThrowsAsync<InvalidOperationException>(
+            () => _svc.ApplyContentUpdateAsync("Original intact content", "Append update"));
+
+        Assert.Contains("AMEND_OUTPUT_TRUNCATED", ex.Message);
+    }
+
+    [Fact]
+    public async Task ApplyContentUpdate_WhenContentIsEmpty_ThrowsIncompleteError()
+    {
+        var responseBody = JsonSerializer.Serialize(new
+        {
+            success = true,
+            data = new { content = "   ", finishReason = "stop" },
+            errors = (List<string>?)null
+        });
+        _handler.SetResponse(HttpStatusCode.OK, responseBody);
+
+        var ex = await Assert.ThrowsAsync<InvalidOperationException>(
+            () => _svc.ApplyContentUpdateAsync("Original intact content", "Fix typo"));
+
+        Assert.Contains("AMEND_EMPTY_OUTPUT", ex.Message);
+    }
+
+    [Fact]
+    public async Task ApplyContentUpdate_WhenFinishReasonIsNullOrMissing_ThrowsIncompleteError()
+    {
+        var responseBody = JsonSerializer.Serialize(new
+        {
+            success = true,
+            data = new { content = "Partial text without finish reason", finishReason = (string?)null },
+            errors = (List<string>?)null
+        });
+        _handler.SetResponse(HttpStatusCode.OK, responseBody);
+
+        var ex = await Assert.ThrowsAsync<InvalidOperationException>(
+            () => _svc.ApplyContentUpdateAsync("Original intact content", "Fix typo"));
+
+        Assert.Contains("AMEND_INCOMPLETE_OUTPUT", ex.Message);
+    }
+
+    [Fact]
+    public async Task ApplyContentUpdate_OnLargeDocument_UsesTargetedPatchModeAndPreservesTags()
+    {
+        var bodyMiddle = string.Join("\n", Enumerable.Range(1, 220).Select(i => $"- Milestone {i:D3}: preserved verbatim."));
+        var original = $"# Record\n\n{bodyMiddle}\n\n## Log\n- Entry 1\n\n[TAGS]\nselfhosted, test";
+        Assert.True(original.Length >= 6_000);
+
+        const string patchJson = """
+            {"mode":"patch","edits":[{"op":"insert_after","anchor":"- Entry 1","text":"\n- Entry 2: patched cleanly"}]}
+            """;
+        var responseBody = JsonSerializer.Serialize(new
+        {
+            success = true,
+            data = new { content = patchJson, finishReason = "stop" },
+            errors = (List<string>?)null
+        });
+        _handler.SetResponse(HttpStatusCode.OK, responseBody);
+
+        var updated = await _svc.ApplyContentUpdateAsync(original, "Add Entry 2");
+
+        Assert.Contains("- Entry 2: patched cleanly", updated);
+        Assert.EndsWith("[TAGS]\nselfhosted, test", updated);
+    }
+
     // ===== BuildContext / FormatSourceBlock Tests =====
 
     [Fact]

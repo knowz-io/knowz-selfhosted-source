@@ -37,6 +37,9 @@ public static class SelfHostedToolVisibility
         // exposes no /pages, /map, /findings or /brief routes.
         "list_pages", "get_page", "find_pages", "create_page", "compile_page",
         "get_brief", "get_vault_map", "list_findings",
+        // Knowledge consolidation is a platform feature (MCP_ConsolidationTools R9): the public API
+        // has no consolidation routes.
+        "preview_consolidation", "consolidate_knowledge_items", "get_consolidation_status",
     };
 
     /// <summary>

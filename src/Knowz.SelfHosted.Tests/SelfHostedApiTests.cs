@@ -290,6 +290,52 @@ public class SelfHostedApiTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task OrdinaryMutationRoutesRecheckDestinationAfterCustodyChanges()
+    {
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<SelfHostedDbContext>();
+        var actor = Guid.NewGuid();
+        if (!await db.Tenants.AnyAsync(t => t.Id == TestTenantId))
+            db.Tenants.Add(new() { Id = TestTenantId, Name = "Ordinary custody fixture", Slug = "ordinary-custody" });
+        db.Users.Add(new() { Id = actor, TenantId = TestTenantId, Username = "custody-member", PasswordHash = "unused", ApiKey = "ksh_isolated-ordinary-custody" });
+        using var member = _factory.CreateClient();
+        member.DefaultRequestHeaders.Add("X-Api-Key", "ksh_isolated-ordinary-custody");
+        var vault = Guid.NewGuid();
+        var alternate = Guid.NewGuid();
+        var file = Guid.NewGuid();
+        var comment = Guid.NewGuid();
+        db.Vaults.Add(new() { Id = vault, TenantId = TestTenantId, Name = "Native" });
+        db.Vaults.Add(new() { Id = alternate, TenantId = TestTenantId, Name = "Alternative" });
+        db.FileRecords.Add(new() { Id = file, TenantId = TestTenantId, StagedByUserId = actor, ContentType = "text/plain", FileName = "fixture.txt", BlobUri = "fixture", SizeBytes = 1 });
+        await db.SaveChangesAsync();
+
+        var native = new { title = "Native title", content = "Native body", vaultId = vault };
+        using var ordinary = await member.PostAsJsonAsync("/api/v1/knowledge", native);
+        ordinary.EnsureSuccessStatusCode();
+        var owner = (await ordinary.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("id").GetGuid();
+        db.Comments.Add(new() { Id = comment, TenantId = TestTenantId, KnowledgeId = owner, Body = "Initial comment" });
+        db.ShVaultCryptoContextLinks.Add(new() { Id = Guid.NewGuid(), TenantId = TestTenantId, DestinationVaultId = vault,
+            PortableCryptoContextId = Guid.NewGuid(), VerifiedUnselectedImport = true });
+        await db.SaveChangesAsync();
+
+        Assert.Equal(HttpStatusCode.Conflict, (await member.PostAsJsonAsync("/api/v1/knowledge", native)).StatusCode);
+        Assert.Equal(HttpStatusCode.Conflict, (await member.PostAsJsonAsync("/api/v1/knowledge/quick", native)).StatusCode);
+        Assert.Equal(HttpStatusCode.Conflict, (await member.PutAsJsonAsync($"/api/v1/knowledge/{owner}", new { title = "Changed" })).StatusCode);
+        Assert.Equal(HttpStatusCode.Conflict, (await member.DeleteAsync($"/api/v1/knowledge/{owner}")).StatusCode);
+        Assert.Equal(HttpStatusCode.Conflict, (await member.PostAsJsonAsync($"/api/v1/knowledge/{owner}/amend", new { instruction = "Update fixture" })).StatusCode);
+        Assert.Equal(HttpStatusCode.Conflict, (await member.PostAsJsonAsync("/api/v1/knowledge/batch-move",
+            new { knowledgeIds = new[] { owner }, targetVaultId = alternate })).StatusCode);
+        Assert.Equal(HttpStatusCode.Conflict, (await member.PostAsJsonAsync($"/api/v1/knowledge/{owner}/attachments", new { fileRecordId = file })).StatusCode);
+        Assert.Equal(HttpStatusCode.Conflict, (await member.PostAsJsonAsync($"/api/v1/comments/{comment}/attachments", new { fileRecordId = file })).StatusCode);
+        Assert.Equal(HttpStatusCode.Conflict, (await member.PostAsJsonAsync($"/api/v1/knowledge/{owner}/comments", new { body = "New fixture" })).StatusCode);
+        Assert.Equal(HttpStatusCode.Conflict, (await member.PutAsJsonAsync($"/api/v1/comments/{comment}", new { body = "Changed" })).StatusCode);
+        Assert.Equal("Native title", await db.KnowledgeItems.Where(k => k.Id == owner).Select(k => k.Title).SingleAsync());
+        Assert.Equal("Initial comment", await db.Comments.Where(c => c.Id == comment).Select(c => c.Body).SingleAsync());
+        Assert.False(await db.FileAttachments.AnyAsync(f => f.FileRecordId == file));
+        Assert.False(await db.KnowledgeVaults.AnyAsync(p => p.KnowledgeId == owner && p.VaultId == alternate));
+    }
+
+    [Fact]
     public async Task Knowledge_CreateInVault()
     {
         // Create vault first

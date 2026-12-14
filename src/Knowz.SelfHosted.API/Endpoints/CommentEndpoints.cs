@@ -151,38 +151,16 @@ public static class CommentEndpoints
     private static async Task<IResult> DeleteComment(
         Guid id,
         CommentService commentService,
-        KnowledgeService knowledgeService,
-        IVaultAccessService vaultAccessService,
         HttpContext context,
         CancellationToken ct,
         bool deleteFiles = false)
     {
-        // Get comment to find its knowledge ID
-        var comment = await commentService.GetCommentAsync(id, ct);
-        if (comment == null)
-            return Results.NotFound(new { error = "Comment not found" });
-
-        // Check vault write access on the parent knowledge item
-        var vaultIds = await knowledgeService.GetKnowledgeVaultIdsAsync(comment.KnowledgeId, ct);
-        if (vaultIds.Count > 0)
+        return await OrdinaryFileScope.RunAsync(context, async custody =>
         {
-            var hasWriteAccess = false;
-            foreach (var vaultId in vaultIds)
-            {
-                if (await VaultEndpoints.HasVaultAccessAsync(context, vaultAccessService, vaultId, requireWrite: true, ct: ct))
-                {
-                    hasWriteAccess = true;
-                    break;
-                }
-            }
-            if (!hasWriteAccess)
-                return Results.Json(new { error = "Access denied. Write permission required." }, statusCode: 403);
-        }
-
-        var result = await commentService.DeleteCommentAsync(id, deleteFiles, ct);
-        return result != null
-            ? Results.Ok(result)
-            : Results.NotFound(new { error = "Comment not found" });
+            if (!await custody.CanDeleteCommentTreeAsync(id, deleteFiles, ct)) return Results.NotFound();
+            var result = await commentService.DeleteCommentAsync(id, deleteFiles, ct, custody.ActorId);
+            return result != null ? Results.Ok(result) : Results.NotFound();
+        }, ct, effectful: true);
     }
 
     private static string ResolveAuthorName(HttpContext context, string? requestAuthorName)

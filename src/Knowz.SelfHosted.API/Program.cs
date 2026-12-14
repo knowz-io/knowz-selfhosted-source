@@ -541,6 +541,15 @@ if (rateLimitingEnabled)
 
 // Auth middleware (replaces legacy ApiKeyAuthMiddleware)
 app.UseMiddleware<AuthenticationMiddleware>();
+app.Use(async (context, next) =>
+{
+    try { await next(); }
+    catch (SealedItemLockedException ex) when (!context.Response.HasStarted)
+    {
+        context.Response.StatusCode = StatusCodes.Status409Conflict;
+        await context.Response.WriteAsJsonAsync(new { error = ex.Message }, context.RequestAborted);
+    }
+});
 
 // Swagger (configurable)
 // Config-gated only. appsettings.Development.json sets EnableSwagger=true for
@@ -575,6 +584,7 @@ app.MapConfigurationEndpoints();
 app.MapPortabilityEndpoints();
 app.MapEncryptedVaultEndpoints();
 app.MapSyncEndpoints();
+app.MapCloudShareEndpoints();
 app.MapApiKeyEndpoints();
 app.MapChatEndpoints();
 app.MapFileEndpoints();
