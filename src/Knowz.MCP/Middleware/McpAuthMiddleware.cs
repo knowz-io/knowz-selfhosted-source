@@ -66,9 +66,9 @@ public class McpAuthMiddleware
                     diagnosticHint = "MCP session was found but the associated API key has expired or was lost (server restart). " +
                                      "Re-authenticate by running the MCP login flow again.";
                     _logger.LogWarning(
-                        "Auth failed on /mcp: session found (header={SessionHeader}, cookie={SessionCookie}) but no API key in store. " +
+                        "Auth failed on /mcp: session found (header={SessionHeaderPresence}, cookie={SessionCookiePresence}) but no API key in store. " +
                         "Likely cause: server restart or session expiry.",
-                        mcpSessionId ?? "(none)", cookieSession ?? "(none)");
+                        DescribePresence(mcpSessionId), DescribePresence(cookieSession));
                 }
                 else if (hasAuthHeader)
                 {
@@ -184,14 +184,16 @@ public class McpAuthMiddleware
 
         if (!string.IsNullOrWhiteSpace(vaultId))
         {
-            context.Items["SandboxVaultId"] = vaultId;
-            _logger.LogInformation("MCP session sandboxed to vault: {VaultId}", vaultId);
+            var trimmedVaultId = vaultId.Trim();
+            context.Items["SandboxVaultId"] = trimmedVaultId;
+            _logger.LogInformation("MCP session sandboxed to vault: {VaultId}", trimmedVaultId);
         }
 
         if (!string.IsNullOrWhiteSpace(defaultVaultId))
         {
-            context.Items["DefaultVaultId"] = defaultVaultId;
-            _logger.LogInformation("MCP session default vault: {VaultId}", defaultVaultId);
+            var trimmedDefaultVaultId = defaultVaultId.Trim();
+            context.Items["DefaultVaultId"] = trimmedDefaultVaultId;
+            _logger.LogInformation("MCP session default vault: {VaultId}", trimmedDefaultVaultId);
         }
     }
 
@@ -216,6 +218,19 @@ public class McpAuthMiddleware
         return credential;
     }
 
+    /// <summary>Log-safe description of a credential or session header: presence only.</summary>
+    internal static string DescribePresence(string? value) =>
+        string.IsNullOrWhiteSpace(value) ? "(none)" : "present";
+
+    /// <summary>Log-safe description of an Authorization header: the Bearer scheme name and presence only.</summary>
+    internal static string DescribeAuthorizationPresence(string? header)
+    {
+        if (string.IsNullOrWhiteSpace(header))
+            return "(none)";
+        // Only a known scheme name is echoed; an unknown first token could itself be a raw credential.
+        return header.TrimStart().StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase) ? "Bearer present" : "present";
+    }
+
     private static bool IsValidKnowzKeyFormat(string apiKey)
     {
         return (apiKey.StartsWith("kz_") || apiKey.StartsWith("ukz_") || apiKey.StartsWith("ksh_") || apiKey.StartsWith("sh-")) && apiKey.Length >= 20;
@@ -226,21 +241,12 @@ public class McpAuthMiddleware
     /// </summary>
     private void ExtractApiKeyForProxy(HttpContext context, IMcpSessionStore sessionStore)
     {
-        // Log all authorization-related headers for debugging
-        var authHeaderPreview = context.Request.Headers["Authorization"].FirstOrDefault();
-        if (!string.IsNullOrEmpty(authHeaderPreview) && authHeaderPreview.Length > 20)
-            authHeaderPreview = authHeaderPreview.Substring(0, 20) + "...";
-
-        var xApiKeyRaw = context.Request.Headers["X-Api-Key"].FirstOrDefault();
-        var xApiKeyMasked = xApiKeyRaw is not null && xApiKeyRaw.Length > 4
-            ? xApiKeyRaw[..4] + "****"
-            : xApiKeyRaw ?? "(none)";
-
-        _logger.LogInformation("ExtractApiKey: Path={Path}, X-Api-Key={XApiKey}, Authorization={Auth}, Mcp-Session-Id={SessionId}",
+        // Presence only: never log any part of a credential or session id (no prefix, suffix or hash).
+        _logger.LogInformation("ExtractApiKey: Path={Path}, X-Api-Key={XApiKeyPresence}, Authorization={AuthorizationPresence}, Mcp-Session-Id={SessionIdPresence}",
             context.Request.Path,
-            xApiKeyMasked,
-            authHeaderPreview ?? "(none)",
-            context.Request.Headers["Mcp-Session-Id"].FirstOrDefault() ?? "(none)");
+            DescribePresence(context.Request.Headers["X-Api-Key"].FirstOrDefault()),
+            DescribeAuthorizationPresence(context.Request.Headers["Authorization"].FirstOrDefault()),
+            DescribePresence(context.Request.Headers["Mcp-Session-Id"].FirstOrDefault()));
 
         var apiKey = ResolveOpaqueAccessToken(ExtractApiKeyFromRequest(context), sessionStore);
         var sessionId = context.Request.Headers["Mcp-Session-Id"].FirstOrDefault();
@@ -257,7 +263,7 @@ public class McpAuthMiddleware
             sessionId = context.Request.Cookies["mcp_session"];
             if (!string.IsNullOrWhiteSpace(sessionId))
             {
-                _logger.LogInformation("Using session from cookie fallback: {SessionId}", sessionId);
+                _logger.LogInformation("Using MCP session from cookie fallback");
             }
         }
 
@@ -267,11 +273,11 @@ public class McpAuthMiddleware
             apiKey = sessionStore.GetApiKey(sessionId);
             if (!string.IsNullOrWhiteSpace(apiKey))
             {
-                _logger.LogInformation("Retrieved API key from session store for session {SessionId}", sessionId);
+                _logger.LogInformation("Retrieved API key from session store for the presented MCP session");
             }
             else
             {
-                _logger.LogWarning("No API key found in session store for session {SessionId}", sessionId);
+                _logger.LogWarning("No API key found in session store for the presented MCP session");
             }
         }
 
@@ -287,9 +293,7 @@ public class McpAuthMiddleware
                 var boundSessionId = McpSessionBinding.BindOrRotate(sessionStore, sessionId, apiKey)!;
                 if (boundSessionId != sessionId)
                 {
-                    _logger.LogWarning(
-                        "Session {SessionId} is bound to a different API key; issued a fresh session {NewSessionId}",
-                        sessionId, boundSessionId);
+                    _logger.LogWarning("Presented MCP session is bound to a different API key; issued a fresh session");
                     sessionId = boundSessionId;
                 }
 
@@ -303,12 +307,12 @@ public class McpAuthMiddleware
                     MaxAge = OAuthService.SessionCookieMaxAge
                 });
 
-                _logger.LogInformation("Stored API key in session store for session {SessionId}", sessionId);
+                _logger.LogInformation("Stored API key in session store for the MCP session");
             }
         }
         else if (!string.IsNullOrWhiteSpace(apiKey))
         {
-            _logger.LogWarning("API key found but invalid format: {Prefix}...", apiKey.Substring(0, Math.Min(5, apiKey.Length)));
+            _logger.LogWarning("API key found but invalid format");
         }
         else
         {

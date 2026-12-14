@@ -19,6 +19,7 @@ public class ShPortableCryptoContext
 
 public class ShVaultCryptoContextLink
 {
+    public bool VerifiedUnselectedImport { get; set; }
     public int? PrimaryWriteGeneration { get; set; }
     public string? PrimaryWriteFingerprint { get; set; }
     public Guid Id { get; set; }

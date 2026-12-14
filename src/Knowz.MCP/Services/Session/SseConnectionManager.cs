@@ -8,6 +8,7 @@ public class SseConnection
 {
     public required string ConnectionId { get; init; }
     public required string ApiKey { get; init; }
+    public string? SandboxVaultId { get; init; }
 
     /// <summary><see cref="SseStreamOwner.For"/> of <see cref="ApiKey"/>; /message callers must match it.</summary>
     public string Owner => _owner ??= SseStreamOwner.For(ApiKey);
@@ -43,7 +44,7 @@ public class SseConnectionManager : ISseConnectionManager
     public void AddConnection(string connectionId, SseConnection connection)
     {
         _connections[connectionId] = connection;
-        _logger.LogInformation("SSE connection added: {ConnectionId}", connectionId);
+        _logger.LogInformation("SSE connection added");
     }
 
     public void RemoveConnection(string connectionId)
@@ -52,7 +53,7 @@ public class SseConnectionManager : ISseConnectionManager
         {
             connection.CancellationToken.Cancel();
             connection.CancellationToken.Dispose();
-            _logger.LogInformation("SSE connection removed: {ConnectionId}", connectionId);
+            _logger.LogInformation("SSE connection removed");
         }
     }
 
@@ -70,7 +71,7 @@ public class SseConnectionManager : ISseConnectionManager
         var connection = GetConnection(connectionId);
         if (connection == null)
         {
-            _logger.LogWarning("Connection not found: {ConnectionId}", connectionId);
+            _logger.LogWarning("SSE connection not found");
             return;
         }
 
@@ -91,11 +92,11 @@ public class SseConnectionManager : ISseConnectionManager
             }
 
             connection.LastActivity = DateTime.UtcNow;
-            _logger.LogDebug("Sent SSE message to {ConnectionId}: {EventType}", connectionId, eventType);
+            _logger.LogDebug("Sent SSE message: {EventType}", eventType);
         }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "Error sending SSE message to {ConnectionId}", connectionId);
+            _logger.LogError(ex, "Error sending SSE message");
             RemoveConnection(connectionId);
         }
     }
@@ -126,7 +127,7 @@ public class SseConnectionManager : ISseConnectionManager
         }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "Error sending keep-alive to {ConnectionId}", connectionId);
+            _logger.LogError(ex, "Error sending SSE keep-alive");
             RemoveConnection(connectionId);
         }
     }

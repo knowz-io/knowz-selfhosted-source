@@ -15,6 +15,7 @@ import ContentTabs from '../components/ContentTabs'
 import DetailSidebar from '../components/DetailSidebar'
 import EnrichmentBanner from '../components/EnrichmentBanner'
 import AttachmentViewer from '../components/AttachmentViewer'
+import CloudSharePopover from '../components/CloudSharePopover'
 import type { TabId } from '../components/ContentTabs'
 import type { FileMetadataDto, KnowledgeVersion, CommitHistoryEntry, CommitHistoryResponse } from '../lib/types'
 import { formatFileSize } from '../lib/format-utils'
@@ -449,6 +450,18 @@ export default function KnowledgeDetailPage() {
           <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between sm:gap-4">
             <h1 className="min-w-0 break-words text-2xl font-bold">{data.title}</h1>
             <div className="flex flex-wrap gap-2 sm:flex-shrink-0 sm:justify-end">
+              <CloudSharePopover
+                knowledgeId={data.id}
+                knowledgeTitle={data.title}
+                disabled={
+                  !!data.portableRecoveryState ||
+                  !!data.isEncrypted ||
+                  !!data.hasEncryptedFields ||
+                  !!data.hasEncryptedAttachments ||
+                  looksLikeEncryptedEnvelope(data.content)
+                }
+                disabledReason="Encrypted or protected items cannot be shared via Knowz Cloud."
+              />
               <button
                 disabled={!!data.portableRecoveryState}
                 onClick={startEditing}

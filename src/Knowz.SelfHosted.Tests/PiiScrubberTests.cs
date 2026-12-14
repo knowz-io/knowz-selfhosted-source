@@ -72,16 +72,23 @@ public class PiiScrubberTests
         Assert.Equal(input, result);
     }
 
-    /// <summary>
-    /// Verifies that on RegexMatchTimeoutException, the scrubber returns
-    /// partially-scrubbed text (result so far) rather than the original input.
-    ///
-    /// This test validates the fix: returning 'result' (partial scrub) instead of 'text' (original).
-    /// We can't easily trigger a real timeout in a unit test, but we verify the code path
-    /// by checking the method's behavior with the patterns applied sequentially.
-    /// The critical semantic is: if email scrub succeeds but a later pattern times out,
-    /// the email should still be scrubbed in the output.
-    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Scrub_InterruptedPassNeverReturnsUncheckedText(bool retryTimesOut)
+    {
+        const string input = "first@example.invalid and second@example.invalid with phone 555-123-4567";
+        int calls = 0;
+        var cleaned = PiiScrubber.Scrub(input, (pattern, value, placeholder) =>
+        {
+            calls++;
+            if (calls == 1 || (calls == 2 && retryTimesOut))
+                throw new System.Text.RegularExpressions.RegexMatchTimeoutException();
+            return pattern.Replace(value, placeholder);
+        });
+        Assert.Equal(retryTimesOut ? "[REDACTION_TIMEOUT]" : "[EMAIL] and [EMAIL] with phone [PHONE]", cleaned);
+    }
+
     [Fact]
     public void Scrub_SequentialPatternApplication_EarlierPatternsAppliedFirst()
     {

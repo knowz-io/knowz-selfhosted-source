@@ -224,31 +224,112 @@ public class AzureOpenAIService : IOpenAIService, IContentAmendmentService, IStr
         string instruction,
         CancellationToken cancellationToken = default)
     {
-        var messages = new List<ChatMessage>
-        {
-            ChatMessage.CreateSystemMessage(
-                "You are a document editor. Apply the user's instruction to modify the document. " +
-                "Return ONLY the updated document content — no explanations, no markdown fences."),
-            ChatMessage.CreateUserMessage(
-                $"Document:\n\n{existingContent}\n\n---\n\nInstruction: {instruction}")
-        };
-
-        var options = new ChatCompletionOptions();
         var isUnsupportedMaxTokens = _chatDeployment.Contains("o1", StringComparison.OrdinalIgnoreCase) ||
                                      _chatDeployment.Contains("o3", StringComparison.OrdinalIgnoreCase) ||
                                      _chatDeployment.Contains("o4-mini", StringComparison.OrdinalIgnoreCase) ||
-                                     _chatDeployment.Contains("gpt-5", StringComparison.OrdinalIgnoreCase);
-        if (!isUnsupportedMaxTokens)
-        {
-            options.MaxOutputTokenCount = 4000;
-        }
+                                     _chatDeployment.Contains("gpt-5", StringComparison.OrdinalIgnoreCase) ||
+                                     _chatDeployment.Contains("gpt-6", StringComparison.OrdinalIgnoreCase);
 
         _logger.LogInformation(
             "Amending content: instructionLength={InstructionLength}, contentLength={ContentLength}",
             instruction.Length, existingContent.Length);
 
+        if (existingContent.Length >= SelfHostedContentAmendmentHelper.PatchModeThresholdChars)
+        {
+            var patchMessages = new List<ChatMessage>
+            {
+                ChatMessage.CreateSystemMessage(SelfHostedContentAmendmentHelper.BuildPatchSystemPrompt()),
+                ChatMessage.CreateUserMessage(SelfHostedContentAmendmentHelper.BuildUserPrompt(existingContent, instruction))
+            };
+            var patchOptions = new ChatCompletionOptions();
+            if (!isUnsupportedMaxTokens)
+            {
+                patchOptions.MaxOutputTokenCount = SelfHostedContentAmendmentHelper.ComputePatchMaxOutputTokens(instruction.Length);
+            }
+
+            var patchResult = await _chatClient.CompleteChatAsync(patchMessages, patchOptions, cancellationToken);
+            var patchCompletion = patchResult.Value;
+            if (!string.IsNullOrEmpty(patchCompletion.Refusal))
+            {
+                throw new InvalidOperationException(
+                    $"AMEND_MODEL_REFUSED: Model refused amendment ({patchCompletion.Refusal}). Original content was preserved unchanged.");
+            }
+            if (patchCompletion.FinishReason == ChatFinishReason.ContentFilter)
+            {
+                throw new InvalidOperationException(
+                    "AMEND_CONTENT_FILTERED: Amendment response was blocked by content filtering. Original content was preserved unchanged.");
+            }
+            if (patchCompletion.FinishReason == ChatFinishReason.Stop)
+            {
+                var rawPatch = ExtractFullText(patchCompletion);
+                if (SelfHostedContentAmendmentHelper.TryParseAndApplyPatch(existingContent, rawPatch, out var applied))
+                {
+                    return applied.UpdatedContent!;
+                }
+                if (applied.Status == SelfHostedPatchApplyStatus.NoOp)
+                {
+                    return existingContent;
+                }
+            }
+        }
+
+        var messages = new List<ChatMessage>
+        {
+            ChatMessage.CreateSystemMessage(SelfHostedContentAmendmentHelper.BuildRewriteSystemPrompt()),
+            ChatMessage.CreateUserMessage(SelfHostedContentAmendmentHelper.BuildUserPrompt(existingContent, instruction))
+        };
+
+        var options = new ChatCompletionOptions();
+        var rewriteMaxTokens = SelfHostedContentAmendmentHelper.ComputeRewriteMaxOutputTokens(existingContent.Length, instruction.Length);
+        if (!isUnsupportedMaxTokens)
+        {
+            options.MaxOutputTokenCount = rewriteMaxTokens;
+        }
+
         var result = await _chatClient.CompleteChatAsync(messages, options, cancellationToken);
-        return result.Value.Content[0].Text;
+        var completion = result.Value;
+
+        if (!string.IsNullOrEmpty(completion.Refusal))
+        {
+            throw new InvalidOperationException(
+                $"AMEND_MODEL_REFUSED: Model refused amendment ({completion.Refusal}). Original content was preserved unchanged.");
+        }
+
+        if (completion.FinishReason == ChatFinishReason.Length)
+        {
+            throw new InvalidOperationException(
+                $"AMEND_OUTPUT_TRUNCATED: Amended output was truncated at the model output limit (requestedMaxTokens={rewriteMaxTokens}, originalChars={existingContent.Length}). Original content was preserved unchanged. Use update_knowledge for whole-document rewrites of very large items.");
+        }
+
+        if (completion.FinishReason == ChatFinishReason.ContentFilter)
+        {
+            throw new InvalidOperationException(
+                "AMEND_CONTENT_FILTERED: Amendment response was blocked by content filtering. Original content was preserved unchanged.");
+        }
+
+        if (completion.FinishReason != ChatFinishReason.Stop)
+        {
+            throw new InvalidOperationException(
+                $"AMEND_INCOMPLETE_OUTPUT: Amendment ended with unexpected finish_reason={completion.FinishReason}. Original content was preserved unchanged.");
+        }
+
+        var cleaned = SelfHostedContentAmendmentHelper.StripThinkingBlocksOnly(ExtractFullText(completion));
+        if (!string.IsNullOrWhiteSpace(existingContent) && string.IsNullOrWhiteSpace(cleaned))
+        {
+            throw new InvalidOperationException(
+                "AMEND_EMPTY_OUTPUT: Amendment model returned empty content for a non-empty document. Original content was preserved unchanged.");
+        }
+
+        return cleaned;
+    }
+
+    private static string ExtractFullText(ChatCompletion completion)
+    {
+        if (completion.Content == null || completion.Content.Count == 0)
+            return string.Empty;
+        if (completion.Content.Count == 1)
+            return completion.Content[0].Text ?? string.Empty;
+        return string.Concat(completion.Content.Select(p => p.Text ?? string.Empty));
     }
 
     // --- Internal helpers (visible for testing) ---

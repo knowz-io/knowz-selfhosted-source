@@ -31,17 +31,12 @@ builder.Services.AddApplicationInsightsTelemetry();
 builder.Services.AddSingleton<ITelemetryInitializer, KnowzMcpRoleNameInitializer>();
 
 // Add Sentry (optional - empty DSN disables Sentry)
-var sentryDsn = builder.Configuration["Sentry:Dsn"] ?? "";
 builder.WebHost.UseSentry(options =>
-{
-    options.Dsn = sentryDsn;
-    options.Environment = builder.Environment.EnvironmentName;
-    options.Release = typeof(Program).Assembly.GetName().Version?.ToString();
-    options.TracesSampleRate = 1.0;
-});
+    McpSentryOptions.Configure(options, builder.Configuration, builder.Environment, typeof(Program).Assembly));
 
 // Add HttpContextAccessor for tool access to API key
 builder.Services.AddHttpContextAccessor();
+builder.Services.AddSingleton<McpIngressBudget>();
 
 var mcpApiTimeoutSeconds = builder.Configuration.GetValue<int?>("MCP_API_TIMEOUT_SECONDS")
                            ?? builder.Configuration.GetValue<int?>("MCP:ApiTimeoutSeconds")
@@ -175,6 +170,7 @@ if (string.IsNullOrWhiteSpace(redisConnection))
 // While draining, every response carries Connection: close so the router moves to the other copy.
 app.UseMcpDrainConnectionClose();
 
+app.UseMiddleware<McpIngressMiddleware>();
 app.UseCors();
 
 // OPS_McpDurableSessions R2: a Redis error in the session/OAuth store answers 503 + Retry-After, never 401.
@@ -182,6 +178,7 @@ app.UseMiddleware<SessionStoreUnavailableMiddleware>();
 
 // Auth middleware extracts API key and stores in HttpContext.Items["ApiKey"]
 app.UseMiddleware<McpAuthMiddleware>();
+app.Use(McpIngressMiddleware.LimitResolvedCredentialAsync);
 
 // Defensive: ensure Mcp-Session-Id is in response headers (the stateless SDK never sets it).
 app.UseMcpSessionIdEcho();
@@ -221,5 +218,72 @@ public static class McpRequestBodyLimits
     {
         options.Limits.MaxRequestBodySize =
             configuration.GetValue<long?>("MCP_MAX_REQUEST_BODY_BYTES") ?? DefaultMaxRequestBodyBytes;
+    }
+}
+
+public static class McpSentryOptions
+{
+    public const double DefaultTracesSampleRate = 0.25;
+
+    public static string? ResolveRelease(IConfiguration configuration, System.Reflection.Assembly assembly)
+    {
+        var configured = configuration["Sentry:Release"];
+        if (!string.IsNullOrWhiteSpace(configured))
+        {
+            return configured.Trim();
+        }
+
+        var informational = assembly
+            .GetCustomAttributes(typeof(System.Reflection.AssemblyInformationalVersionAttribute), inherit: false)
+            .OfType<System.Reflection.AssemblyInformationalVersionAttribute>()
+            .FirstOrDefault()?.InformationalVersion;
+        if (!string.IsNullOrWhiteSpace(informational))
+        {
+            return informational.Trim();
+        }
+
+        return assembly.GetName().Version?.ToString();
+    }
+
+    public static double ResolveTracesSampleRate(IConfiguration configuration)
+    {
+        var raw = configuration["Sentry:TracesSampleRate"];
+        if (double.TryParse(raw, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var parsed)
+            && !double.IsNaN(parsed)
+            && !double.IsInfinity(parsed))
+        {
+            return Math.Clamp(parsed, 0.0, 1.0);
+        }
+
+        return DefaultTracesSampleRate;
+    }
+
+    public static void Configure(
+        Sentry.AspNetCore.SentryAspNetCoreOptions options,
+        IConfiguration configuration,
+        IHostEnvironment environment,
+        System.Reflection.Assembly assembly)
+    {
+        options.Dsn = configuration["Sentry:Dsn"] ?? "";
+        var configuredEnv = configuration["Sentry:Environment"];
+        options.Environment = !string.IsNullOrWhiteSpace(configuredEnv)
+            ? configuredEnv.Trim()
+            : environment.EnvironmentName;
+        options.Release = ResolveRelease(configuration, assembly);
+        options.TracesSampleRate = ResolveTracesSampleRate(configuration);
+
+        if (Enum.TryParse<LogLevel>(configuration["Sentry:MinimumEventLevel"], ignoreCase: true, out var minEventLevel))
+        {
+            options.MinimumEventLevel = minEventLevel;
+        }
+        if (Enum.TryParse<LogLevel>(configuration["Sentry:MinimumBreadcrumbLevel"], ignoreCase: true, out var minBreadcrumbLevel))
+        {
+            options.MinimumBreadcrumbLevel = minBreadcrumbLevel;
+        }
+        if (int.TryParse(configuration["Sentry:MaxBreadcrumbs"], System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out var maxBreadcrumbs)
+            && maxBreadcrumbs > 0)
+        {
+            options.MaxBreadcrumbs = maxBreadcrumbs;
+        }
     }
 }

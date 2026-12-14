@@ -107,6 +107,9 @@ public class SelfHostedToolBackendContractTests
     [InlineData("graph_query")]
     [InlineData("amend_knowledge_async")]
     [InlineData("get_amend_request_status")]
+    [InlineData("preview_consolidation")]
+    [InlineData("consolidate_knowledge_items")]
+    [InlineData("get_consolidation_status")]
     public async Task HiddenTool_DegradesHonestly_AndIssuesNoHttpRequest(string toolName)
     {
         var (backend, handler) = Build();

@@ -15,6 +15,9 @@
     "test:e2e": "playwright test",
     "test:e2e:ui": "playwright test --ui"
   },
+  "overrides": {
+    "postcss-selector-parser@6.x": "6.1.6"
+  },
   "dependencies": {
     "@noble/curves": "2.4.0",
     "@noble/hashes": "2.4.0",

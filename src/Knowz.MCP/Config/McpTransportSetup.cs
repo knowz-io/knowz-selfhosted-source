@@ -70,11 +70,11 @@ public static class McpTransportSetup
                     MaxAge = OAuthService.SessionCookieMaxAge
                 });
 
-                logger.LogDebug("MCP session {SessionId} request with authenticated user", sessionId);
+                logger.LogDebug("MCP session request with authenticated user");
             }
             else
             {
-                logger.LogWarning("MCP session {SessionId} started without authentication", sessionId);
+                logger.LogWarning("MCP session started without authentication");
             }
 
             try

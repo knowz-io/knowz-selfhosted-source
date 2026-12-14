@@ -4,6 +4,7 @@ using Knowz.Core.Interfaces;
 using Knowz.SelfHosted.Application.DTOs;
 using Knowz.SelfHosted.Infrastructure.Interfaces;
 using Knowz.SelfHosted.Infrastructure.Data;
+using Knowz.SelfHosted.Infrastructure.Data.Entities;
 using Knowz.SelfHosted.Infrastructure.Services;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
@@ -46,7 +47,7 @@ public class FileStorageService
     }
 
     public async Task<FileUploadResult> UploadAsync(
-        Stream stream, string fileName, string contentType, CancellationToken ct = default)
+        Stream stream, string fileName, string contentType, CancellationToken ct = default, Guid? stageForUser = null)
     {
         if (stream == null)
             throw new ArgumentException("Stream cannot be null");
@@ -94,6 +95,7 @@ public class FileStorageService
             {
                 Id = fileRecordId,
                 TenantId = tenantId,
+                StagedByUserId = stageForUser,
                 FileName = fileName,
                 ContentType = contentType,
                 SizeBytes = sizeBytes,
@@ -204,48 +206,55 @@ public class FileStorageService
         return new DeleteResult(fileRecordId, true);
     }
 
-    private static readonly Expression<Func<FileRecord, FileMetadataDto>> FileRecordProjection =
+    private static Expression<Func<FileRecord, FileMetadataDto>> MetadataProjection(IQueryable<Guid> readableVaults) =>
         f => new FileMetadataDto(
             f.Id, ProtectedFileMetadata.FileName(f), f.ContentType, f.SizeBytes, f.BlobUri,
             f.TranscriptionText, f.ExtractedText, f.VisionDescription,
             f.BlobMigrationPending, f.CreatedAt, f.UpdatedAt,
-            f.Attachments.Where(a => a.KnowledgeId != null).Select(a => a.KnowledgeId).FirstOrDefault(),
-            f.Attachments.Where(a => a.KnowledgeId != null && a.Knowledge != null)
+            f.Attachments.Where(a => a.TenantId == f.TenantId && a.KnowledgeId != null).Select(a => a.KnowledgeId).FirstOrDefault(),
+            f.Attachments.Where(a => a.TenantId == f.TenantId && a.KnowledgeId != null && a.Knowledge != null)
                 .Select(a => a.Knowledge!.Title).FirstOrDefault(),
-            f.Attachments.Where(a => a.KnowledgeId != null && a.Knowledge != null)
+            f.Attachments.Where(a => a.TenantId == f.TenantId && a.KnowledgeId != null && a.Knowledge != null)
                 .SelectMany(a => a.Knowledge!.KnowledgeVaults)
+                .Where(kv => readableVaults.Contains(kv.VaultId))
+                .OrderByDescending(kv => kv.IsPrimary).ThenBy(kv => kv.VaultId)
                 .Select(kv => (Guid?)kv.VaultId).FirstOrDefault(),
-            f.Attachments.Where(a => a.KnowledgeId != null && a.Knowledge != null)
+            f.Attachments.Where(a => a.TenantId == f.TenantId && a.KnowledgeId != null && a.Knowledge != null)
                 .SelectMany(a => a.Knowledge!.KnowledgeVaults)
+                .Where(kv => readableVaults.Contains(kv.VaultId))
+                .OrderByDescending(kv => kv.IsPrimary).ThenBy(kv => kv.VaultId)
                 .Select(kv => kv.Vault.Name).FirstOrDefault(),
             f.VisionTagsJson, f.VisionObjectsJson, f.VisionExtractedText,
             f.VisionAnalyzedAt, f.LayoutDataJson, f.TextExtractionStatus,
             f.TextExtractedAt, f.AttachmentAIProvider
         );
 
-    public async Task<FileMetadataDto?> GetMetadataAsync(Guid fileRecordId, CancellationToken ct = default)
+    public async Task<FileMetadataDto?> GetMetadataAsync(Guid fileRecordId, CancellationToken ct = default,
+        IQueryable<Guid>? visibleIds = null, IQueryable<Guid>? readableVaults = null)
     {
-        return await _db.FileRecords
-            .Where(f => f.Id == fileRecordId)
-            .Select(FileRecordProjection)
+        var files = _db.FileRecords.Where(f => f.Id == fileRecordId);
+        if (visibleIds != null) files = files.Where(f => visibleIds.Contains(f.Id));
+        return await files
+            .Select(MetadataProjection(readableVaults ?? _db.Vaults.Select(v => v.Id)))
             .FirstOrDefaultAsync(ct)
             .ConfigureAwait(false);
     }
 
     public async Task<FileListResponse> ListAsync(
         int page = 1, int pageSize = 20, string? search = null, string? contentTypeFilter = null,
-        CancellationToken ct = default)
+        CancellationToken ct = default, IQueryable<Guid>? visibleIds = null, IQueryable<Guid>? readableVaults = null)
     {
         if (page < 1) page = 1;
         if (pageSize < 1) pageSize = 20;
         if (pageSize > 100) pageSize = 100;
 
         var query = _db.FileRecords.AsQueryable();
+        if (visibleIds != null) query = query.Where(f => visibleIds.Contains(f.Id));
 
         if (!string.IsNullOrWhiteSpace(search))
         {
             var searchLower = search.ToLowerInvariant();
-            query = query.Where(f => f.FileName.ToLower().Contains(searchLower));
+            query = query.Where(f => f.EncryptedFieldsJson == null ? f.FileName.ToLower().Contains(searchLower) : "encrypted-file".Contains(searchLower));
         }
 
         if (!string.IsNullOrWhiteSpace(contentTypeFilter))
@@ -259,7 +268,7 @@ public class FileStorageService
         var items = await query
             .Skip((page - 1) * pageSize)
             .Take(pageSize)
-            .Select(FileRecordProjection)
+            .Select(MetadataProjection(readableVaults ?? _db.Vaults.Select(v => v.Id)))
             .ToListAsync(ct)
             .ConfigureAwait(false);
 
@@ -285,7 +294,7 @@ public class FileStorageService
     // --- Attachment Operations ---
 
     public async Task<FileAttachmentDto> AttachToKnowledgeAsync(
-        Guid fileRecordId, Guid knowledgeId, CancellationToken ct = default)
+        Guid fileRecordId, Guid knowledgeId, CancellationToken ct = default, bool processingAlreadyQueued = false)
     {
         var fileRecord = await _fileRepo.GetByIdAsync(fileRecordId, ct).ConfigureAwait(false);
         if (fileRecord == null)
@@ -305,7 +314,10 @@ public class FileStorageService
             .ConfigureAwait(false);
 
         if (existing != null)
+        {
+            await OrdinaryWriteCustody.RequireAsync(_db, [knowledgeId], null, ct, fileRecordId);
             return new FileAttachmentDto(existing.Id, existing.FileRecordId, existing.KnowledgeId, existing.CommentId, existing.CreatedAt);
+        }
 
         var attachment = new FileAttachment
         {
@@ -317,8 +329,12 @@ public class FileStorageService
             CreatedAt = DateTime.UtcNow
         };
 
+        fileRecord.StagedByUserId = null;
         _db.FileAttachments.Add(attachment);
-        await _db.SaveChangesAsync(ct).ConfigureAwait(false);
+        await OrdinaryWriteCustody.SaveAsync(_db, [knowledgeId], null, ct, fileRecordId).ConfigureAwait(false);
+
+        if (processingAlreadyQueued)
+            return new FileAttachmentDto(attachment.Id, attachment.FileRecordId, attachment.KnowledgeId, attachment.CommentId, attachment.CreatedAt);
 
         // Extract content if not already done (idempotent)
         if (string.IsNullOrEmpty(fileRecord.ExtractedText) && _contentExtractor != null
@@ -333,7 +349,7 @@ public class FileStorageService
                 {
                     fileRecord.ExtractedText = extraction.ExtractedText;
                     fileRecord.UpdatedAt = DateTime.UtcNow;
-                    await _db.SaveChangesAsync(ct);
+                    await OrdinaryWriteCustody.SaveAsync(_db, [knowledgeId], null, ct, fileRecordId);
                 }
             }
             catch (Exception ex)
@@ -382,7 +398,10 @@ public class FileStorageService
             .ConfigureAwait(false);
 
         if (existing != null)
+        {
+            await OrdinaryWriteCustody.RequireAsync(_db, [comment.KnowledgeId], null, ct, fileRecordId, commentId);
             return new FileAttachmentDto(existing.Id, existing.FileRecordId, existing.KnowledgeId, existing.CommentId, existing.CreatedAt);
+        }
 
         var attachment = new FileAttachment
         {
@@ -394,8 +413,9 @@ public class FileStorageService
             CreatedAt = DateTime.UtcNow
         };
 
+        fileRecord.StagedByUserId = null;
         _db.FileAttachments.Add(attachment);
-        await _db.SaveChangesAsync(ct).ConfigureAwait(false);
+        await OrdinaryWriteCustody.SaveAsync(_db, [comment.KnowledgeId], null, ct, fileRecordId, commentId).ConfigureAwait(false);
 
         // Extract content if not already done
         if (string.IsNullOrEmpty(fileRecord.ExtractedText) && _contentExtractor != null
@@ -410,7 +430,7 @@ public class FileStorageService
                 {
                     fileRecord.ExtractedText = extraction.ExtractedText;
                     fileRecord.UpdatedAt = DateTime.UtcNow;
-                    await _db.SaveChangesAsync(ct);
+                    await OrdinaryWriteCustody.SaveAsync(_db, [comment.KnowledgeId], null, ct, fileRecordId, commentId);
                 }
             }
             catch (Exception ex)
@@ -448,7 +468,7 @@ public class FileStorageService
     /// </param>
     /// <returns>A <see cref="DetachResult"/>, or null if the attachment did not exist.</returns>
     public async Task<DetachResult?> DetachFromKnowledgeAsync(
-        Guid fileRecordId, Guid knowledgeId, bool? deleteFiles, CancellationToken ct = default)
+        Guid fileRecordId, Guid knowledgeId, bool? deleteFiles, CancellationToken ct = default, Guid? preserveForUser = null)
     {
         var attachment = await _db.FileAttachments
             .FirstOrDefaultAsync(fa => fa.FileRecordId == fileRecordId && fa.KnowledgeId == knowledgeId, ct)
@@ -465,8 +485,7 @@ public class FileStorageService
 
         // Cleanup decision MUST run while the junction row still exists so the last-link guard
         // counts it as one of the rows being removed (mirrors platform "Attachment"-type lookup).
-        var fileRecord = await _db.FileRecords
-            .IgnoreQueryFilters()
+        var fileRecord = await FileHistory(_db, _tenantProvider.TenantId)
             .FirstOrDefaultAsync(f => f.Id == fileRecordId, ct)
             .ConfigureAwait(false);
         var fileName = fileRecord == null ? fileRecordId.ToString() : ProtectedFileMetadata.FileName(fileRecord);
@@ -534,6 +553,9 @@ public class FileStorageService
         }
 
         // Remove the junction row (existing behavior preserved) and persist.
+        if (preserveForUser.HasValue && fileRecord != null && !fileRecord.IsDeleted &&
+            !await _db.FileAttachments.AnyAsync(a => a.FileRecordId == fileRecordId && a.Id != attachment.Id, ct))
+            fileRecord.StagedByUserId = preserveForUser;
         _db.FileAttachments.Remove(attachment);
         await _db.SaveChangesAsync(ct).ConfigureAwait(false);
 
@@ -557,7 +579,7 @@ public class FileStorageService
     /// Resolves the effective destructive flag from the configured mode + the optional per-request
     /// override, fail-safe. See R2 of FEAT_SelfHostedFileCleanupPolicy.
     /// </summary>
-    internal static bool ResolveEffectiveDeleteFiles(FileCleanupMode mode, bool? deleteFiles) => mode switch
+    public static bool ResolveEffectiveDeleteFiles(FileCleanupMode mode, bool? deleteFiles) => mode switch
     {
         FileCleanupMode.AutoCleanup => true,
         FileCleanupMode.PreserveAlways => false,
@@ -567,7 +589,7 @@ public class FileStorageService
     };
 
     public async Task<bool> DetachFromCommentAsync(
-        Guid fileRecordId, Guid commentId, CancellationToken ct = default)
+        Guid fileRecordId, Guid commentId, CancellationToken ct = default, Guid? preserveForUser = null)
     {
         if (!await IsCommentVisibleAsync(commentId, ct)) return false;
         var attachment = await _db.FileAttachments
@@ -577,6 +599,11 @@ public class FileStorageService
         if (attachment == null)
             return false;
 
+        if (preserveForUser.HasValue && !await _db.FileAttachments.AnyAsync(a => a.FileRecordId == fileRecordId && a.Id != attachment.Id, ct))
+        {
+            var file = await _db.FileRecords.SingleOrDefaultAsync(f => f.Id == fileRecordId, ct);
+            if (file != null) file.StagedByUserId = preserveForUser;
+        }
         _db.FileAttachments.Remove(attachment);
         await _db.SaveChangesAsync(ct).ConfigureAwait(false);
 
@@ -598,11 +625,12 @@ public class FileStorageService
     }
 
     public async Task<List<FileMetadataDto>> GetAttachmentsForKnowledgeAsync(
-        Guid knowledgeId, CancellationToken ct = default)
+        Guid knowledgeId, CancellationToken ct = default, IQueryable<Guid>? visibleIds = null)
     {
-        var fileRecords = await _db.FileAttachments
-            .Where(fa => fa.KnowledgeId == knowledgeId)
-            .Include(fa => fa.FileRecord)
+        var attachments = _db.FileAttachments
+            .Where(fa => fa.KnowledgeId == knowledgeId);
+        if (visibleIds != null) attachments = attachments.Where(a => visibleIds.Contains(a.FileRecordId));
+        var fileRecords = await attachments
             .Select(fa => fa.FileRecord)
             .Where(f => !f.IsDeleted)
             .ToListAsync(ct)
@@ -612,12 +640,13 @@ public class FileStorageService
     }
 
     public async Task<List<FileMetadataDto>> GetAttachmentsForCommentAsync(
-        Guid commentId, CancellationToken ct = default)
+        Guid commentId, CancellationToken ct = default, IQueryable<Guid>? visibleIds = null)
     {
         if (!await IsCommentVisibleAsync(commentId, ct)) return [];
-        var fileRecords = await _db.FileAttachments
-            .Where(fa => fa.CommentId == commentId)
-            .Include(fa => fa.FileRecord)
+        var attachments = _db.FileAttachments
+            .Where(fa => fa.CommentId == commentId);
+        if (visibleIds != null) attachments = attachments.Where(a => visibleIds.Contains(a.FileRecordId));
+        var fileRecords = await attachments
             .Select(fa => fa.FileRecord)
             .Where(f => !f.IsDeleted)
             .ToListAsync(ct)
@@ -632,10 +661,20 @@ public class FileStorageService
         return data != null && OrdinaryCommentVisibility.IsVisible(data.PlatformData);
     }
 
+    // A logical deletion does not change stored ciphertext into ordinary bytes.
+    public static IQueryable<FileRecord> FileHistory(SelfHostedDbContext db, Guid tenant) =>
+        db.FileRecords.IgnoreQueryFilters().Where(f => f.TenantId == tenant);
+
+    public static IQueryable<ShSealedFile> SealedFileHistory(SelfHostedDbContext db, Guid tenant) =>
+        db.ShSealedFiles.IgnoreQueryFilters().Where(f => f.TenantId == tenant);
+
+    internal static Task<bool> HasSealedFileAsync(SelfHostedDbContext db, Guid tenant, Guid file, CancellationToken ct) =>
+        SealedFileHistory(db, tenant).AnyAsync(f => f.Id == file, ct);
+
     private async Task RequireOrdinaryFileAsync(FileRecord file, CancellationToken ct)
     {
         if (file.TenantId != _tenantProvider.TenantId || file.TenantId != _db.CurrentTenantId) throw new UnauthorizedAccessException("File processing tenant mismatch.");
-        if (await _db.ShSealedFiles.IgnoreQueryFilters().AnyAsync(f => f.TenantId == file.TenantId && f.Id == file.Id, ct)) throw new SealedItemLockedException();
+        if (await HasSealedFileAsync(_db, file.TenantId, file.Id, ct)) throw new SealedItemLockedException();
     }
 
     private async Task<FileExtractionResult> ExtractPlainFileAsync(FileRecord file, Stream stream, CancellationToken ct)

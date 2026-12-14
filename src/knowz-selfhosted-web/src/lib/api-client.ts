@@ -77,6 +77,10 @@ import type {
   VaultSyncResult,
   VaultSyncStatusDto,
   PlatformSyncRunDto,
+  CloudShareStatusDto,
+  CloudRelayShareDto,
+  CreateCloudShareRequest,
+  PullCloudShareContributionsResponse,
 } from './types'
 
 const getApiUrl = (): string =>
@@ -1094,5 +1098,35 @@ export const api = {
         pageSize: String(pageSize),
         vaultSyncLinkId,
       })}`,
+    ),
+
+  // --- Share via Knowz Cloud ---
+  getCloudShareStatus: () =>
+    request<CloudShareStatusDto>('/api/v1/cloud-shares/status'),
+
+  listCloudShares: (knowledgeId?: string) =>
+    request<CloudRelayShareDto[]>(
+      `/api/v1/cloud-shares${buildQuery({ knowledgeId })}`,
+    ),
+
+  createCloudShare: (body: CreateCloudShareRequest) =>
+    request<CloudRelayShareDto>('/api/v1/cloud-shares', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+
+  revokeCloudShare: (shortCode: string, knowledgeId?: string) =>
+    request<void>(
+      `/api/v1/cloud-shares/${encodeURIComponent(shortCode)}${buildQuery({ knowledgeId })}`,
+      { method: 'DELETE' },
+    ),
+
+  pullCloudShareContributions: (shortCode: string, knowledgeId: string) =>
+    request<PullCloudShareContributionsResponse>(
+      `/api/v1/cloud-shares/${encodeURIComponent(shortCode)}/pull-contributions`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ knowledgeId }),
+      },
     ),
 }

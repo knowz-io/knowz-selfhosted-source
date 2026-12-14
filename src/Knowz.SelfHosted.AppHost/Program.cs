@@ -256,7 +256,8 @@ if (!string.IsNullOrWhiteSpace(mcpServiceKey))
 // For UI-only mode (no local API), run from the web client directory:
 //   npm run dev:cloud    (proxies to rg-knowz-sh deployed Container App)
 
-builder.AddNpmApp("selfhosted-web", "../knowz-selfhosted-web", "dev")
+builder.AddJavaScriptApp("selfhosted-web", "../knowz-selfhosted-web", "dev")
+    .WithNpm(install: false)
     .WithHttpEndpoint(targetPort: 5173, name: "http", isProxied: false)
     .WithReference(api);
 

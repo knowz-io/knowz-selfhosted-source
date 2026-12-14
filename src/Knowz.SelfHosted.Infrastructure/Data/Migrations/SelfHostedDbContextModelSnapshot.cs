@@ -282,6 +282,9 @@ namespace Knowz.SelfHosted.Infrastructure.Data.Migrations
                     b.Property<long>("SizeBytes")
                         .HasColumnType("bigint");
 
+                    b.Property<Guid?>("StagedByUserId")
+                        .HasColumnType("uuid");
+
                     b.Property<Guid>("TenantId")
                         .HasColumnType("uuid");
 
@@ -2522,6 +2525,9 @@ namespace Knowz.SelfHosted.Infrastructure.Data.Migrations
 
                     b.Property<Guid>("TenantId")
                         .HasColumnType("uuid");
+
+                    b.Property<bool>("VerifiedUnselectedImport")
+                        .HasColumnType("boolean");
 
                     b.HasKey("Id");
 

@@ -155,12 +155,12 @@ public class AnydocContentExtractor : IFileContentExtractor
             var run = await RunAsync(cli, format, bytes, hostedOcr: false, ct);
 
             // Hosted OCR is opt-in third-party egress and is retried EXACTLY ONCE (R10).
-            if (run.ExitCode == ExitNeedsOcr && HostedOcrEnabled(out var apiKey))
+            if (run.ExitCode == ExitNeedsOcr && string.Equals(_options.Ocr, "Hosted", StringComparison.OrdinalIgnoreCase))
             {
                 _logger.LogInformation(
                     "anydoc needs OCR for FileRecord {Id} — retrying once via hosted Firecrawl OCR ({Bytes} bytes sent off-box)",
                     fileRecord.Id, bytes.Length);
-                run = await RunAsync(cli, format, bytes, hostedOcr: true, ct, apiKey);
+                run = await RunAsync(cli, format, bytes, hostedOcr: true, ct);
             }
 
             if (run.TimedOut)
@@ -209,26 +209,10 @@ public class AnydocContentExtractor : IFileContentExtractor
         return new FileExtractionResult(false, ErrorMessage: reason, Declined: true);
     }
 
-    private bool HostedOcrEnabled(out string? apiKey)
-    {
-        apiKey = _configuration["Firecrawl:ApiKey"];
-        // Explicit Hosted mode authorizes the retry; Firecrawl also supports keyless requests.
-        return string.Equals(_options.Ocr, "Hosted", StringComparison.OrdinalIgnoreCase);
-    }
-
     private async Task<ProcessRun> RunAsync(
-        ResolvedCli cli, string format, byte[] input, bool hostedOcr, CancellationToken ct, string? apiKey = null)
+        ResolvedCli cli, string format, byte[] input, bool hostedOcr, CancellationToken ct)
     {
-        var startInfo = BuildStartInfo(cli, format, hostedOcr);
-        if (hostedOcr)
-        {
-            // Key/URL travel via the environment ONLY — never argv (R10).
-            if (!string.IsNullOrWhiteSpace(apiKey))
-                startInfo.Environment["FIRECRAWL_API_KEY"] = apiKey;
-            var apiUrl = _configuration["Firecrawl:ApiUrl"];
-            if (!string.IsNullOrWhiteSpace(apiUrl))
-                startInfo.Environment["FIRECRAWL_API_URL"] = apiUrl;
-        }
+        var startInfo = BuildStartInfo(cli, format, hostedOcr, _configuration);
 
         using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         timeoutCts.CancelAfter(TimeSpan.FromSeconds(Math.Max(1, _options.TimeoutSeconds)));
@@ -282,7 +266,8 @@ public class AnydocContentExtractor : IFileContentExtractor
     /// whitelist-derived and the payload travels on stdin via the <c>-</c> positional, so no
     /// user-controlled string ever reaches argv.
     /// </summary>
-    internal static ProcessStartInfo BuildStartInfo(ResolvedCli cli, string format, bool hostedOcr)
+    internal static ProcessStartInfo BuildStartInfo(
+        ResolvedCli cli, string format, bool hostedOcr, IConfiguration? configuration = null)
     {
         var startInfo = new ProcessStartInfo(cli.FileName)
         {
@@ -292,6 +277,8 @@ public class AnydocContentExtractor : IFileContentExtractor
             RedirectStandardOutput = true,
             RedirectStandardError = true
         };
+
+        RestrictEnvironment(startInfo.Environment, hostedOcr, configuration);
 
         foreach (var prefix in cli.PrefixArguments)
             startInfo.ArgumentList.Add(prefix);
@@ -306,6 +293,36 @@ public class AnydocContentExtractor : IFileContentExtractor
 
         startInfo.ArgumentList.Add("-");
         return startInfo;
+    }
+
+    private static readonly string[] RuntimeEnvironment =
+        ["PATH", "TMPDIR", "TMP", "TEMP", "SystemRoot", "WINDIR", "LANG", "LC_ALL", "LC_CTYPE"];
+
+    internal static void RestrictEnvironment(IDictionary<string, string?> environment, bool hostedOcr, IConfiguration? configuration)
+    {
+        // ProcessStartInfo starts with a copy of the server environment. Rebuild it from
+        // the runtime allowlist and the optional OCR settings authorized for this invocation.
+        var allowed = RuntimeEnvironment
+            .Where(environment.ContainsKey)
+            .ToDictionary(name => name, name => environment[name]);
+        if (hostedOcr)
+        {
+            CopyHostedSetting("FIRECRAWL_API_KEY", "Firecrawl:ApiKey");
+            CopyHostedSetting("FIRECRAWL_API_URL", "Firecrawl:ApiUrl");
+        }
+
+        environment.Clear();
+        foreach (var (name, value) in allowed)
+            environment[name] = value;
+
+        void CopyHostedSetting(string name, string setting)
+        {
+            var value = configuration?[setting];
+            if (string.IsNullOrWhiteSpace(value))
+                environment.TryGetValue(name, out value);
+            if (!string.IsNullOrWhiteSpace(value))
+                allowed[name] = value;
+        }
     }
 
     /// <summary>

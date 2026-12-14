@@ -9,7 +9,7 @@ namespace Knowz.SelfHosted.Tests;
 public class SearchExtensionsTests
 {
     [Fact]
-    public void AddSelfHostedSearch_RegistersPlatformSearchService_WhenPlatformEnabled()
+    public void AddSelfHostedSearch_UsesInstallationVectorIndex_WhenPlatformEnabled()
     {
         var config = BuildConfig(new Dictionary<string, string?>
         {
@@ -21,7 +21,7 @@ public class SearchExtensionsTests
 
         var descriptor = services.FirstOrDefault(d => d.ServiceType == typeof(ISearchService));
         Assert.NotNull(descriptor);
-        Assert.Equal(typeof(PlatformSearchService), descriptor.ImplementationType);
+        Assert.Equal(typeof(LocalVectorSearchService), descriptor.ImplementationType);
     }
 
     [Fact]
@@ -73,7 +73,7 @@ public class SearchExtensionsTests
     }
 
     [Fact]
-    public void AddSelfHostedSearch_PlatformTakesPriority_OverAzureSearch()
+    public void AddSelfHostedSearch_UsesInstallationVectorIndex_WhenPlatformAndExternalSearchAreConfigured()
     {
         var config = BuildConfig(new Dictionary<string, string?>
         {
@@ -88,7 +88,7 @@ public class SearchExtensionsTests
 
         var descriptor = services.FirstOrDefault(d => d.ServiceType == typeof(ISearchService));
         Assert.NotNull(descriptor);
-        Assert.Equal(typeof(PlatformSearchService), descriptor.ImplementationType);
+        Assert.Equal(typeof(LocalVectorSearchService), descriptor.ImplementationType);
     }
 
     [Fact]

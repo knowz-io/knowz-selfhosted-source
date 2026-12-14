@@ -2,6 +2,7 @@ using System.Net.Http.Json;
 using System.Text;
 using System.Text.Json;
 using Knowz.MCP.Helpers;
+using Knowz.MCP.Middleware;
 using Knowz.MCP.Services;
 using Knowz.MCP.Services.Session;
 
@@ -112,9 +113,9 @@ public static class OAuthEndpoints
 
             var claims = isRawApiKey ? null : oauthService.TryGetUserInfo(token);
 
-            // Tokens minted without claims (client_credentials, issued before OIDC support, or a
-            // raw API key): best-effort fill from the backend, stored so it happens once per token.
-            if (string.IsNullOrEmpty(claims?.Email))
+            // Older claims may contain a workspace contact. Re-establish person authority
+            // before returning userinfo, including for raw keys and older opaque tokens.
+            if (claims?.IdentityEvidenceChecked != true)
             {
                 ApiKeyOwner owner;
                 try
@@ -134,8 +135,8 @@ public static class OAuthEndpoints
                 if (!owner.IsValid)
                     return InvalidToken("The credential behind this access token is no longer valid.");
 
-                claims = BuildClaims(apiKey, claims?.Sub ?? owner.UserId, owner.Email);
-                if (claims.Email != null && !isRawApiKey)
+                claims = BuildClaims(apiKey, owner.UserId, owner.Email, owner.EmailVerified);
+                if (!isRawApiKey)
                     oauthService.StoreUserInfo(token, claims);
             }
 
@@ -330,6 +331,7 @@ public static class OAuthEndpoints
             if (string.IsNullOrEmpty(codeChallenge))
                 return Results.BadRequest(new { error = "invalid_request", error_description = "PKCE code_challenge is required" });
 
+            McpIngressMiddleware.AllowValidatedFormRedirect(context, redirectUri);
             var authRequest = oauthService.CreateAuthorizationRequest(
                 clientId, redirectUri, scope, state, codeChallenge, codeChallengeMethod);
 
@@ -362,6 +364,7 @@ public static class OAuthEndpoints
             if (authRequest == null)
                 return Results.BadRequest(new { error = "invalid_request", error_description = "Authorization request expired or not found" });
 
+            McpIngressMiddleware.AllowValidatedFormRedirect(context, authRequest.RedirectUri);
             var authPageOptions = await ResolveAuthPageOptionsAsync(mcpSSOService);
             var ssoProviders = authPageOptions.SsoProviders;
             var configuration = context.RequestServices.GetRequiredService<IConfiguration>();
@@ -417,11 +420,8 @@ public static class OAuthEndpoints
                     if (string.IsNullOrEmpty(apiKey))
                         return RenderError("Authentication succeeded but no API key was returned.");
 
-                    // The password just proved ownership of this Knowz account, so its email is
-                    // verified. Prefer the backend's canonical email/userId; older builds that omit
-                    // them still leave the submitted email.
-                    var owner = ReadApiKeyOwner(body);
-                    userClaims = BuildClaims(apiKey, owner.UserId, owner.Email ?? email);
+                    var owner = ReadAccountOwner(GetProperty(body, "data"));
+                    userClaims = BuildClaims(apiKey, owner.UserId, owner.Email, owner.EmailVerified);
                 }
                 catch (Exception)
                 {
@@ -441,7 +441,7 @@ public static class OAuthEndpoints
                     if (!owner.IsValid)
                         return RenderError("Invalid or expired API key. Please check your key and try again.");
 
-                    userClaims = BuildClaims(apiKey, owner.UserId, owner.Email);
+                    userClaims = BuildClaims(apiKey, owner.UserId, owner.Email, owner.EmailVerified);
                 }
                 catch (Exception)
                 {
@@ -587,9 +587,8 @@ public static class OAuthEndpoints
             string authCode;
             try
             {
-                // The identity provider verified this email during the OIDC handshake.
                 authCode = oauthService.CompleteAuthorization(result.RequestId!, result.ApiKey!,
-                    BuildClaims(result.ApiKey!, result.UserId, result.Email));
+                    BuildClaims(result.ApiKey!, result.UserId, result.Email, result.EmailVerified));
             }
             catch (InvalidOperationException)
             {
@@ -627,7 +626,7 @@ public static class OAuthEndpoints
     }
 
     /// <summary>Who a validated API key belongs to, as far as the backend told us.</summary>
-    private sealed record ApiKeyOwner(bool IsValid, string? UserId, string? Email);
+    private sealed record ApiKeyOwner(bool IsValid, string? UserId = null, string? Email = null, bool EmailVerified = false);
 
     /// <summary>
     /// Validates an API key against the backend and reads back its owner.
@@ -645,8 +644,9 @@ public static class OAuthEndpoints
                 ? "/api/v1/auth/me"
                 : "/api/v1/auth/validate-key");
 
+        var isPlatformValidation = validationEndpoint == "/api/v1/auth/validate-key";
         HttpRequestMessage request;
-        if (validationEndpoint == "/api/v1/auth/validate-key")
+        if (isPlatformValidation)
         {
             request = new HttpRequestMessage(HttpMethod.Post, $"{apiBaseUrl}{validationEndpoint}")
             {
@@ -659,58 +659,55 @@ public static class OAuthEndpoints
             request.Headers.Add("X-Api-Key", apiKey);
         }
 
-        var response = await client.SendAsync(request);
-        if (!response.IsSuccessStatusCode)
-            return new ApiKeyOwner(false, null, null);
+        using (request)
+        using (var response = await client.SendAsync(request))
+        {
+            if ((int)response.StatusCode >= 500 || response.StatusCode == System.Net.HttpStatusCode.TooManyRequests)
+                response.EnsureSuccessStatusCode();
+            if (!response.IsSuccessStatusCode)
+                return new ApiKeyOwner(false);
 
-        try
-        {
-            return ReadApiKeyOwner(await response.Content.ReadFromJsonAsync<JsonElement>());
-        }
-        catch (JsonException)
-        {
-            // The key is valid; an unreadable body only costs us the optional owner details.
-            return new ApiKeyOwner(true, null, null);
+            // Standalone and custom GET validators retain their status-based access contract.
+            // The stock standalone user DTO does not attest email ownership.
+            if (!isPlatformValidation)
+                return new ApiKeyOwner(true);
+
+            var body = await response.Content.ReadFromJsonAsync<JsonElement>();
+            var data = GetProperty(body, "data");
+            if (GetProperty(body, "success").ValueKind != JsonValueKind.True
+                || GetProperty(data, "isValid").ValueKind != JsonValueKind.True)
+                return new ApiKeyOwner(false);
+
+            return ReadAccountOwner(GetProperty(data, "user"));
         }
     }
 
-    /// <summary>
-    /// Reads owner details from the three backend shapes in use: platform validate-key
-    /// (<c>data.tenant.email</c>), authenticate / sso-resolve (<c>data.email</c>, <c>data.userId</c>)
-    /// and self-hosted /auth/me (root <c>email</c>, <c>id</c>). A tenant id is never read as a
-    /// user id — every member of a tenant would otherwise share one OIDC subject.
-    /// </summary>
-    private static ApiKeyOwner ReadApiKeyOwner(JsonElement body)
+    private static JsonElement GetProperty(JsonElement value, string name) =>
+        value.ValueKind == JsonValueKind.Object && value.TryGetProperty(name, out var property) ? property : default;
+
+    private static ApiKeyOwner ReadAccountOwner(JsonElement user)
     {
-        static string? ReadString(JsonElement obj, string name) =>
-            obj.ValueKind == JsonValueKind.Object &&
-            obj.TryGetProperty(name, out var el) &&
-            el.ValueKind == JsonValueKind.String &&
-            !string.IsNullOrWhiteSpace(el.GetString())
-                ? el.GetString()
-                : null;
+        var id = GetProperty(user, "userId");
+        if (id.ValueKind != JsonValueKind.String || !id.TryGetGuid(out var userId) || userId == Guid.Empty)
+            return new ApiKeyOwner(true);
 
-        var user = body.ValueKind == JsonValueKind.Object && body.TryGetProperty("data", out var data) ? data : body;
-        var tenant = user.ValueKind == JsonValueKind.Object && user.TryGetProperty("tenant", out var tenantEl) ? tenantEl : default;
-
-        return new ApiKeyOwner(
-            true,
-            ReadString(user, "userId") ?? ReadString(user, "id"),
-            ReadString(user, "email") ?? ReadString(tenant, "email"));
+        var email = GetProperty(user, "email");
+        return new ApiKeyOwner(true, userId.ToString(), email.ValueKind == JsonValueKind.String ? email.GetString() : null,
+            GetProperty(user, "emailVerified").ValueKind == JsonValueKind.True);
     }
 
-    /// <summary>
-    /// Every caller reaches this only after Knowz (password / validated key) or the identity
-    /// provider (SSO) vouched for the account, so a present email is a verified one.
-    /// </summary>
-    private static OidcUserClaims BuildClaims(string apiKey, string? userId, string? email)
+    private static OidcUserClaims BuildClaims(string apiKey, string? userId, string? email, bool emailVerified)
     {
-        var normalizedEmail = string.IsNullOrWhiteSpace(email) ? null : email.Trim().ToLowerInvariant();
+        var hasUser = Guid.TryParse(userId, out var accountId) && accountId != Guid.Empty;
+        var verifiedEmail = hasUser && emailVerified && !string.IsNullOrWhiteSpace(email)
+            ? email.Trim().ToLowerInvariant()
+            : null;
         return new OidcUserClaims
         {
-            Sub = string.IsNullOrWhiteSpace(userId) ? OidcUserClaims.SubjectFromApiKey(apiKey) : userId,
-            Email = normalizedEmail,
-            EmailVerified = normalizedEmail != null
+            Sub = hasUser ? accountId.ToString() : OidcUserClaims.SubjectFromApiKey(apiKey),
+            Email = verifiedEmail,
+            EmailVerified = verifiedEmail != null,
+            IdentityEvidenceChecked = true
         };
     }
 

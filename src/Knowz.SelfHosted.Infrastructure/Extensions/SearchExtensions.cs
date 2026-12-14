@@ -13,7 +13,7 @@ public static class SearchExtensions
 {
     /// <summary>
     /// Registers search services with four-tier priority:
-    /// 1. KnowzPlatform:Enabled → PlatformSearchService (proxies to Knowz Platform API)
+    /// 1. KnowzPlatform:Enabled → LocalVectorSearchService (platform embeddings, local corpus)
     /// 2. AzureAISearch configured → AzureSearchService (vector + keyword)
     /// 3. AzureOpenAI configured → LocalVectorSearchService (local vector + keyword)
     /// 4. Fallback → DatabaseSearchService (SQL LIKE keyword search)
@@ -28,13 +28,13 @@ public static class SearchExtensions
             return services;
         }
 
-        // Tier 1: Knowz Platform mode → proxy search to the platform API
+        // The connected AI service supplies embeddings. Source documents, membership and ranking stay local.
         var platformEnabled = string.Equals(
             configuration["KnowzPlatform:Enabled"], "true", StringComparison.OrdinalIgnoreCase);
 
         if (platformEnabled)
         {
-            services.AddScoped<ISearchService, PlatformSearchService>();
+            services.AddScoped<ISearchService, LocalVectorSearchService>();
             return services;
         }
 

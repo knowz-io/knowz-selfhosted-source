@@ -431,6 +431,28 @@ public class FileStorageServiceTests : IDisposable
     }
 
     [Fact]
+    public async Task NativeFileAlreadyLinkedToProtectedParentCannotBeReusedByOrdinaryWriter()
+    {
+        var file = await SeedFileRecord();
+        var protectedParent = await SeedKnowledge();
+        var ordinaryParent = await SeedKnowledge();
+        var vault = Guid.NewGuid();
+        _db.Vaults.Add(new() { Id = vault, TenantId = TenantId, Name = "Fixture" });
+        _db.KnowledgeVaults.Add(new() { TenantId = TenantId, KnowledgeId = protectedParent.Id, VaultId = vault });
+        _db.FileAttachments.Add(new() { TenantId = TenantId, FileRecordId = file.Id, KnowledgeId = protectedParent.Id });
+        var comment = new KnowledgeComment { TenantId = TenantId, KnowledgeId = protectedParent.Id, Body = "Fixture" };
+        _db.Comments.Add(comment);
+        _db.FileAttachments.Add(new() { TenantId = TenantId, FileRecordId = file.Id, CommentId = comment.Id });
+        _db.ShVaultCryptoContextLinks.Add(new() { Id = Guid.NewGuid(), TenantId = TenantId, DestinationVaultId = vault,
+            PortableCryptoContextId = Guid.NewGuid() });
+        await _db.SaveChangesAsync();
+        await Assert.ThrowsAsync<SealedItemLockedException>(() => _svc.AttachToKnowledgeAsync(file.Id, ordinaryParent.Id));
+        await Assert.ThrowsAsync<SealedItemLockedException>(() => _svc.AttachToKnowledgeAsync(file.Id, protectedParent.Id));
+        await Assert.ThrowsAsync<SealedItemLockedException>(() => _svc.AttachToCommentAsync(file.Id, comment.Id));
+        Assert.Equal(2, await _db.FileAttachments.CountAsync());
+    }
+
+    [Fact]
     public async Task AttachToKnowledge_ThrowsWhenFileRecordMissing()
     {
         var knowledge = await SeedKnowledge();

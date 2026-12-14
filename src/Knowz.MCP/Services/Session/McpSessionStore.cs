@@ -47,7 +47,7 @@ public class McpSessionStore : IMcpSessionStore
                 return existing;
             });
 
-        _logger.LogDebug("Stored API key for MCP session {SessionId}", sessionId);
+        _logger.LogDebug("Stored API key for MCP session");
     }
 
     public string? GetApiKey(string sessionId)
@@ -68,7 +68,7 @@ public class McpSessionStore : IMcpSessionStore
     {
         if (_sessions.TryRemove(sessionId, out _))
         {
-            _logger.LogDebug("Removed MCP session {SessionId}", sessionId);
+            _logger.LogDebug("Removed MCP session");
         }
     }
 

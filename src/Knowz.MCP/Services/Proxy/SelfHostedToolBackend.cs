@@ -372,8 +372,7 @@ public class SelfHostedToolBackend : IToolBackend
         }
 
         _logger.LogWarning(
-            "SelfHostedToolBackend: MCP search concurrency budget exceeded for API key prefix {ApiKeyPrefix}; maxConcurrent={MaxConcurrent}",
-            apiKey.Length <= 8 ? apiKey : apiKey[..8],
+            "SelfHostedToolBackend: MCP search concurrency budget exceeded for the caller's API key; maxConcurrent={MaxConcurrent}",
             maxConcurrent);
         return null;
     }

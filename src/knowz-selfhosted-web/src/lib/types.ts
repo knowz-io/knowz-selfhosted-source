@@ -882,6 +882,68 @@ export interface PlatformSyncRunDto {
   completedAt: string | null
 }
 
+// --- Share via Knowz Cloud ---
+
+export type CloudShareAccessLevel = 'Public' | 'ExplicitOnly'
+
+export type CloudSharePageLayout =
+  | 'auto'
+  | 'classic'
+  | 'spotlight'
+  | 'article'
+  | 'gallery'
+  | 'document'
+  | 'reference'
+  | 'timeline'
+  | 'audio'
+  | 'showcase'
+
+export type CloudSharePagePalette =
+  | 'auto'
+  | 'paper'
+  | 'sage'
+  | 'ocean'
+  | 'rose'
+  | 'midnight'
+
+export interface CloudShareStatusDto {
+  connected: boolean
+  destinationName?: string | null
+  platformUrl?: string | null
+}
+
+export interface CloudRelayShareDto {
+  shortCode: string
+  shareUrl: string
+  title: string
+  accessLevel: string
+  pageLayout: string
+  pagePalette: string
+  isActive: boolean
+  createdAt: string
+  pendingContributionCount: number
+  sourceItemId?: string | null
+}
+
+export interface CreateCloudShareRequest {
+  knowledgeId: string
+  accessLevel?: CloudShareAccessLevel
+  pageLayout?: CloudSharePageLayout
+  pagePalette?: CloudSharePagePalette
+  allowComments?: boolean
+  allowUploads?: boolean
+  hostPrompt?: string | null
+  requireApproval?: boolean
+  allowReactions?: boolean
+  allowNameOnlyContribution?: boolean
+  passcode?: string | null
+}
+
+export interface PullCloudShareContributionsResponse {
+  importedCount: number
+  skippedCount: number
+}
+
 // --- SSE Streaming Types ---
 
 export interface SSESourcesEvent {

@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react'
+import { useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   X,
@@ -79,11 +79,6 @@ export default function BrowsePlatformModal({
   const debouncedSearch = useDebounce(search, 300)
   const isDebouncing = search !== debouncedSearch
 
-  // Reset pagination when the debounced search value changes so page 1 is shown.
-  useEffect(() => {
-    setPage(1)
-  }, [debouncedSearch])
-
   const vaultsQuery = useQuery({
     queryKey: ['platform-sync', 'browse', 'vaults', browseConnectionId ?? 'primary'],
     queryFn: async () =>
@@ -108,7 +103,7 @@ export default function BrowsePlatformModal({
         debouncedSearch.trim() || undefined,
         browseConnectionId,
       )) ?? { items: [], page, pageSize: PAGE_SIZE, totalCount: 0 },
-    enabled: !!selectedVault,
+    enabled: !!selectedVault && !isDebouncing,
   })
 
   const previewQuery = useQuery({
@@ -377,7 +372,10 @@ export default function BrowsePlatformModal({
                         <input
                           type="text"
                           value={search}
-                          onChange={(e) => setSearch(e.target.value)}
+                          onChange={(e) => {
+                            setPage(1)
+                            setSearch(e.target.value)
+                          }}
                           placeholder="Search items..."
                           className="w-full pl-9 pr-3 py-1.5 text-sm border border-input rounded-md bg-card focus:outline-none focus:ring-2 focus:ring-ring"
                         />
@@ -438,6 +436,7 @@ export default function BrowsePlatformModal({
                         <div className="flex items-center gap-1">
                           <button
                             onClick={() => setPage((p) => Math.max(1, p - 1))}
+                            aria-label="Previous page"
                             disabled={page <= 1 || isPulling}
                             className="p-1 rounded hover:bg-muted disabled:opacity-50"
                           >
@@ -445,6 +444,7 @@ export default function BrowsePlatformModal({
                           </button>
                           <button
                             onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
+                            aria-label="Next page"
                             disabled={page >= totalPages || isPulling}
                             className="p-1 rounded hover:bg-muted disabled:opacity-50"
                           >

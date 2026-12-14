@@ -97,10 +97,19 @@ public class CommentEndpointsTests : IAsyncLifetime
             });
 
         _client = _factory.CreateClient();
-        _client.DefaultRequestHeaders.Add("X-Api-Key", _apiKey);
+        _client.DefaultRequestHeaders.Add("X-Api-Key", "ksh_isolated-comment-custody");
     }
 
-    public Task InitializeAsync() => Task.CompletedTask;
+    private readonly Guid fixtureVault = Guid.NewGuid();
+
+    public async Task InitializeAsync()
+    {
+        using var db = GetDb();
+        db.Tenants.Add(new Tenant { Id = TestTenantId, Name = "Attachments", Slug = "attachments" });
+        db.Users.Add(new User { TenantId = TestTenantId, Username = "uploader", PasswordHash = "unused", ApiKey = "ksh_isolated-comment-custody" });
+        db.Vaults.Add(new Vault { Id = fixtureVault, TenantId = TestTenantId, Name = "Ordinary files" });
+        await db.SaveChangesAsync();
+    }
 
     public async Task DisposeAsync()
     {
@@ -143,6 +152,7 @@ public class CommentEndpointsTests : IAsyncLifetime
             Content = "Test content"
         };
         db.KnowledgeItems.Add(knowledge);
+        db.KnowledgeVaults.Add(new KnowledgeVault { TenantId = TestTenantId, VaultId = fixtureVault, KnowledgeId = knowledge.Id });
 
         var comment = new KnowledgeComment
         {

@@ -14,6 +14,54 @@ public static class EncryptedGraphEndpoints
     public sealed record PrimarySelection(Guid ContextId, string Fingerprint, string ExpectedRevision, int? Generation = null);
     public static void MapEncryptedGraphEndpoints(this WebApplication app)
     {
+        app.MapGet("/api/v1/vaults/{vaultId:guid}/encryption", async (
+            Guid vaultId, HttpContext http, SelfHostedDbContext db, IVaultAccessService access, CancellationToken ct) =>
+        {
+            http.Response.Headers.CacheControl = "private, no-store";
+            if (AuthorizationHelpers.GetCallerTenantId(http) is not Guid tenant ||
+                !await AuthorizedAsync(http, vaultId, db, access, false, ct)) return AuthorizationHelpers.Forbidden();
+            var protectedVault = await SelfHostedInlineSyncPolicy.IsProtectedVaultAsync(db, tenant, vaultId, ct);
+            return Results.Ok(new { vaultId, status = protectedVault ? "Enabled" : "None" });
+        });
+        app.MapGet("/api/v1/vaults/{destination}/encryption/write-admission", async (
+            string destination, Guid? knowledgeId, HttpContext http, SelfHostedDbContext db, IVaultAccessService access, CancellationToken ct) =>
+        {
+            http.Response.Headers.CacheControl = "private, no-store";
+            var actor = await ArchivePortabilityEndpoints.ActorAsync(http, db, ct);
+            if (actor is null) return AuthorizationHelpers.Forbidden();
+            var tenant = actor.Value.TenantId;
+            Guid vaultId;
+            if (destination == "default" && !knowledgeId.HasValue)
+            {
+                // Ordinary standalone creation also falls back to the sole non-deleted tenant vault.
+                var candidates = await db.Vaults.AsNoTracking().Where(v => !v.IsDeleted && v.TenantId == tenant)
+                    .OrderByDescending(v => v.IsDefault).Select(v => new { v.Id, v.IsDefault }).Take(2).ToListAsync(ct);
+                if (candidates.Count == 0 || candidates.Count == 2 && candidates[0].IsDefault == candidates[1].IsDefault)
+                    return AuthorizationHelpers.Forbidden();
+                vaultId = candidates[0].Id;
+            }
+            else if (!Guid.TryParse(destination, out vaultId))
+                return AuthorizationHelpers.Forbidden();
+            if (!await AuthorizedAsync(http, vaultId, db, access, true, ct)) return AuthorizationHelpers.Forbidden();
+
+            var protectedVault = await SelfHostedInlineSyncPolicy.IsProtectedVaultAsync(db, tenant, vaultId, ct);
+            if (knowledgeId is Guid owner)
+            {
+                if (protectedVault || !await Knowz.SelfHosted.Infrastructure.Services.PortableProcessingPolicy.AllowedKnowledge(db)
+                        .AnyAsync(k => k.TenantId == tenant && k.Id == owner && k.EncryptedFieldsJson == null, ct) ||
+                    (await KnowledgeService.ProtectedFileOwnersAsync(db, [owner], ct)).Count != 0)
+                    return AuthorizationHelpers.Forbidden();
+
+                var placements = await db.KnowledgeVaults.AsNoTracking().Where(link => link.TenantId == tenant && link.KnowledgeId == owner)
+                    .Select(link => link.VaultId).Distinct().ToListAsync(ct);
+                if (!placements.Contains(vaultId)) return AuthorizationHelpers.Forbidden();
+                foreach (var other in placements.Where(other => other != vaultId))
+                    if (!await AuthorizedAsync(http, other, db, access, true, ct) ||
+                        await SelfHostedInlineSyncPolicy.IsProtectedVaultAsync(db, tenant, other, ct)) return AuthorizationHelpers.Forbidden();
+            }
+            return Results.Ok(new { vaultId, status = protectedVault ? "Enabled" : "None" });
+        });
+
         app.MapGet("/api/v1/encrypted/items/{knowledgeId:guid}/recovery-state", async (HttpContext http, Guid knowledgeId, Guid vaultId, SelfHostedDbContext db, IVaultAccessService access, CancellationToken ct) =>
         {
             var actor = await ArchivePortabilityEndpoints.ActorAsync(http, db, ct);
@@ -33,14 +81,17 @@ public static class EncryptedGraphEndpoints
             var contextIds = catalog.Contexts.Select(c => c.ContextId).ToList();
             var anchors = await db.ShCryptoContextImportAnchors.AsNoTracking().Where(a => contextIds.Contains(a.ContextId) && db.ShArchiveImportJournals.Any(j => j.PlanId == a.PlanId && j.Status == "committed" && j.ArchiveId == a.ArchiveId && j.ManifestSha256 == a.ManifestSha256 && j.MappingSha256 == a.MappingSha256)).OrderBy(a => a.ContextId).ThenBy(a => a.PlanId)
                 .Select(a => new { a.ContextId, a.PlanId, a.ArchiveId, a.SourceTrust, a.ManifestSha256, a.MappingSha256 }).ToListAsync(ct);
-            return Results.Ok(new { vaultId, catalog.Revision, cryptoContexts = catalog.Contexts, cryptoKeyCatalog = catalog.Keys,
+            var canSelectInitialWriter = catalog.HasInitialWriterSlot && AuthorizationHelpers.GetCallerId(http) is Guid actor &&
+                await store.CanManageWriterAsync(actor, vaultId, ct);
+            return Results.Ok(new { vaultId, catalog.Revision, canSelectInitialWriter, cryptoContexts = catalog.Contexts, cryptoKeyCatalog = catalog.Keys,
                 vaultCryptoContextLinks = catalog.Links, acceptedCustodyKeys = catalog.AcceptedCustodyKeys, importAnchors = anchors });
         });
         app.MapPut("/api/v1/vaults/{vaultId:guid}/encryption/primary-context", async (HttpContext http, Guid vaultId, PrimarySelection input, SelfHostedDbContext db, IVaultAccessService access, SelfHostedSealedStore store, CancellationToken ct) =>
         {
-            if (!await AuthorizedAsync(http, vaultId, db, access, true, ct)) return AuthorizationHelpers.Forbidden();
+            if (!await AuthorizedAsync(http, vaultId, db, access, false, ct) || AuthorizationHelpers.GetCallerId(http) is not Guid actor)
+                return AuthorizationHelpers.Forbidden();
             if (string.IsNullOrEmpty(input.ExpectedRevision)) return Results.BadRequest(new { error = "expectedRevision is required." });
-            var result = await store.SelectPrimaryAsync(vaultId, input.ContextId, input.Fingerprint, input.ExpectedRevision, ct, input.Generation);
+            var result = await store.SelectPrimaryForActorAsync(actor, vaultId, input.ContextId, input.Fingerprint, input.ExpectedRevision, ct, input.Generation);
             return result.Ok ? Results.Ok(new { result.Id, result.Written }) : Results.Json(new { error = result.Error }, statusCode: result.StatusCode);
         });
         app.MapGet("/api/v1/vaults/{vaultId:guid}/encryption/payloads/{ownerKind}/{ownerId:guid}", async (HttpContext http, Guid vaultId, string ownerKind, Guid ownerId, SelfHostedDbContext db, IVaultAccessService access, SelfHostedSealedStore store, CancellationToken ct) =>

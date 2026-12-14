@@ -7,7 +7,7 @@ public static class FileEndpoints
 {
     public static void MapFileEndpoints(this WebApplication app)
     {
-        var group = app.MapGroup("/api/v1/files").WithTags("Files");
+        var group = app.MapGroup("/api/v1/files").WithTags("Files").AddEndpointFilter(OrdinaryFileScope.RequireActor);
 
         // POST /api/files/upload -- multipart file upload
         // Ceiling: 500 MB. Matches Kestrel/Form limits in Program.cs and the
@@ -15,7 +15,7 @@ public static class FileEndpoints
         const long MaxUploadBytes = 500L * 1024 * 1024;
 
         group.MapPost("/upload", async (
-            FileStorageService svc,
+            HttpContext http, FileStorageService svc,
             IFormFile file,
             CancellationToken ct) =>
         {
@@ -30,9 +30,9 @@ public static class FileEndpoints
                 stream,
                 file.FileName,
                 file.ContentType ?? "application/octet-stream",
-                ct);
+                ct, OrdinaryFileScope.From(http).ActorId);
 
-            return Results.Created($"/api/v1/files/{result.FileRecordId}", result);
+            return Results.Created($"/api/v1/files/{result.FileRecordId}", result with { BlobUri = DownloadPath(http, result.FileRecordId) });
         })
         .Produces<FileUploadResult>(201)
         .Produces(400)
@@ -40,7 +40,7 @@ public static class FileEndpoints
 
         // GET /api/files -- paginated list with search/filter
         group.MapGet("/", async (
-            FileStorageService svc,
+            HttpContext http, FileStorageService svc,
             int page = 1,
             int pageSize = 20,
             string? search = null,
@@ -51,25 +51,30 @@ public static class FileEndpoints
             if (pageSize < 1) pageSize = 20;
             if (pageSize > 100) pageSize = 100;
 
-            var result = await svc.ListAsync(page, pageSize, search, contentTypeFilter, ct);
-            return Results.Ok(result);
+            var scope = OrdinaryFileScope.From(http);
+            var visibleIds = await scope.FileIdsAsync(FileGrant.Read, ct);
+            var result = await svc.ListAsync(page, pageSize, search, contentTypeFilter, ct, visibleIds, scope.ReadableVaultIds);
+            return Results.Ok(result with { Items = result.Items.Select(file => PublicMetadata(http, file)).ToList() });
         })
         .Produces<FileListResponse>();
 
         // GET /api/files/{id} -- get file metadata (no binary content)
         group.MapGet("/{id:guid}", async (
-            FileStorageService svc, Guid id, CancellationToken ct) =>
+            HttpContext http, FileStorageService svc, Guid id, CancellationToken ct) =>
         {
-            var result = await svc.GetMetadataAsync(id, ct);
-            return result is null ? Results.NotFound() : Results.Ok(result);
+            var scope = OrdinaryFileScope.From(http);
+            var visibleIds = await scope.FileIdsAsync(FileGrant.Read, ct, [id]);
+            var result = await svc.GetMetadataAsync(id, ct, visibleIds, scope.ReadableVaultIds);
+            return result is null ? Results.NotFound() : Results.Ok(PublicMetadata(http, result));
         })
         .Produces<FileMetadataDto>()
         .Produces(404);
 
         // GET /api/files/{id}/download -- stream file content
         group.MapGet("/{id:guid}/download", async (
-            FileStorageService svc, Guid id, CancellationToken ct) =>
+            HttpContext http, FileStorageService svc, Guid id, CancellationToken ct) =>
         {
+            if (!await OrdinaryFileScope.From(http).CanUseFileAsync(id, FileGrant.Read, ct)) return Results.NotFound();
             var result = await svc.DownloadAsync(id, ct);
             if (result is null)
                 return Results.NotFound();
@@ -80,31 +85,21 @@ public static class FileEndpoints
         .Produces(200)
         .Produces(404);
 
-        // GET /api/files/{id}/download-url -- get time-limited download URL
-        group.MapGet("/{id:guid}/download-url", async (
-            FileStorageService svc, Guid id, int? expiryMinutes = null, CancellationToken ct = default) =>
+        // Every use resolves authorization again. Filesystem paths and provider bearer URLs
+        // cannot re-check membership, attachment custody or a grant revoked since issuance.
+        group.MapGet("/{id:guid}/download-url", async (HttpContext http, Guid id, CancellationToken ct) =>
         {
-            try
-            {
-                var expiry = expiryMinutes.HasValue
-                    ? TimeSpan.FromMinutes(expiryMinutes.Value)
-                    : (TimeSpan?)null;
-
-                var url = await svc.GenerateDownloadUrlAsync(id, expiry, ct);
-                return Results.Ok(new { url });
-            }
-            catch (FileNotFoundException)
-            {
-                return Results.NotFound();
-            }
+            if (!await OrdinaryFileScope.From(http).CanUseFileAsync(id, FileGrant.Read, ct)) return Results.NotFound();
+            return Results.Ok(new { url = DownloadPath(http, id) });
         })
         .Produces<object>(200)
         .Produces(404);
 
         // DELETE /api/files/{id} -- soft-delete file
         group.MapDelete("/{id:guid}", async (
-            FileStorageService svc, Guid id, CancellationToken ct) =>
+            HttpContext http, FileStorageService svc, Guid id, CancellationToken ct) =>
         {
+            if (!await OrdinaryFileScope.From(http).CanUseFileAsync(id, FileGrant.Delete, ct)) return Results.NotFound();
             var result = await svc.DeleteAsync(id, ct);
             return result is null ? Results.NotFound() : Results.Ok(result);
         })
@@ -113,17 +108,21 @@ public static class FileEndpoints
 
         // Knowledge attachment endpoints
         var knowledgeGroup = app.MapGroup("/api/v1/knowledge/{knowledgeId:guid}/attachments")
-            .WithTags("Knowledge", "Files");
+            .WithTags("Knowledge", "Files").AddEndpointFilter(OrdinaryFileScope.RequireActor);
 
         // POST /api/knowledge/{knowledgeId}/attachments -- attach file to knowledge
         knowledgeGroup.MapPost("/", async (
-            FileStorageService svc,
+            HttpContext http, FileStorageService svc,
             Guid knowledgeId,
             AttachFileRequest req,
             CancellationToken ct) =>
         {
             if (req.FileRecordId == Guid.Empty)
                 return Results.BadRequest(new { error = "fileRecordId is required" });
+
+            var scope = OrdinaryFileScope.From(http);
+            if (!await scope.CanRegisterAtAsync(knowledgeId, false, ct) ||
+                !await scope.CanUseFileAsync(req.FileRecordId, FileGrant.Write, ct)) return Results.NotFound();
 
             try
             {
@@ -145,10 +144,13 @@ public static class FileEndpoints
 
         // GET /api/knowledge/{knowledgeId}/attachments -- list attached files
         knowledgeGroup.MapGet("/", async (
-            FileStorageService svc, Guid knowledgeId, CancellationToken ct) =>
+            HttpContext http, FileStorageService svc, Guid knowledgeId, CancellationToken ct) =>
         {
-            var result = await svc.GetAttachmentsForKnowledgeAsync(knowledgeId, ct);
-            return Results.Ok(result);
+            var scope = OrdinaryFileScope.From(http);
+            if (!await scope.CanUseOwnerAsync(knowledgeId, false, FileGrant.Read, ct)) return Results.NotFound();
+            var visibleIds = await scope.FileIdsAsync(FileGrant.Read, ct);
+            var result = await svc.GetAttachmentsForKnowledgeAsync(knowledgeId, ct, visibleIds);
+            return Results.Ok(result.Select(file => PublicMetadata(http, file)));
         })
         .Produces<List<FileMetadataDto>>();
 
@@ -157,10 +159,17 @@ public static class FileEndpoints
         // Absent under the default PromptUser mode => preserve (fail-safe). Self-hosted deletes
         // blobs IMMEDIATELY when the effective flag is true and no other entity references the file.
         knowledgeGroup.MapDelete("/{fileRecordId:guid}", async (
-            FileStorageService svc, Guid knowledgeId, Guid fileRecordId,
+            HttpContext http, FileStorageService svc, Guid knowledgeId, Guid fileRecordId,
             bool? deleteFiles, CancellationToken ct) =>
         {
-            var result = await svc.DetachFromKnowledgeAsync(fileRecordId, knowledgeId, deleteFiles, ct);
+            var scope = OrdinaryFileScope.From(http);
+            var cleanup = http.RequestServices.GetRequiredService<IFileCleanupPolicyResolver>().ResolveMode();
+            var destructive = FileStorageService.ResolveEffectiveDeleteFiles(cleanup, deleteFiles);
+            if (!await scope.CanUseOwnerAsync(knowledgeId, false, FileGrant.Write, ct) ||
+                !await scope.CanUseFileAsync(fileRecordId, FileGrant.Write, ct) ||
+                destructive && !await scope.CanUseFileAsync(fileRecordId, FileGrant.Delete, ct))
+                return Results.NotFound();
+            var result = await svc.DetachFromKnowledgeAsync(fileRecordId, knowledgeId, deleteFiles, ct, scope.ActorId);
             return result is null ? Results.NotFound() : Results.Ok(result);
         })
         .Produces<DetachResult>(200)
@@ -175,17 +184,21 @@ public static class FileEndpoints
 
         // Comment attachment endpoints (parallel structure)
         var commentGroup = app.MapGroup("/api/v1/comments/{commentId:guid}/attachments")
-            .WithTags("Comments", "Files");
+            .WithTags("Comments", "Files").AddEndpointFilter(OrdinaryFileScope.RequireActor);
 
         // POST /api/comments/{commentId}/attachments -- attach file to comment
         commentGroup.MapPost("/", async (
-            FileStorageService svc,
+            HttpContext http, FileStorageService svc,
             Guid commentId,
             AttachFileRequest req,
             CancellationToken ct) =>
         {
             if (req.FileRecordId == Guid.Empty)
                 return Results.BadRequest(new { error = "fileRecordId is required" });
+
+            var scope = OrdinaryFileScope.From(http);
+            if (!await scope.CanRegisterAtAsync(commentId, true, ct) ||
+                !await scope.CanUseFileAsync(req.FileRecordId, FileGrant.Write, ct)) return Results.NotFound();
 
             try
             {
@@ -207,18 +220,24 @@ public static class FileEndpoints
 
         // GET /api/comments/{commentId}/attachments -- list attached files
         commentGroup.MapGet("/", async (
-            FileStorageService svc, Guid commentId, CancellationToken ct) =>
+            HttpContext http, FileStorageService svc, Guid commentId, CancellationToken ct) =>
         {
-            var result = await svc.GetAttachmentsForCommentAsync(commentId, ct);
-            return Results.Ok(result);
+            var scope = OrdinaryFileScope.From(http);
+            if (!await scope.CanUseOwnerAsync(commentId, true, FileGrant.Read, ct)) return Results.NotFound();
+            var visibleIds = await scope.FileIdsAsync(FileGrant.Read, ct);
+            var result = await svc.GetAttachmentsForCommentAsync(commentId, ct, visibleIds);
+            return Results.Ok(result.Select(file => PublicMetadata(http, file)));
         })
         .Produces<List<FileMetadataDto>>();
 
         // DELETE /api/comments/{commentId}/attachments/{fileRecordId} -- detach file
         commentGroup.MapDelete("/{fileRecordId:guid}", async (
-            FileStorageService svc, Guid commentId, Guid fileRecordId, CancellationToken ct) =>
+            HttpContext http, FileStorageService svc, Guid commentId, Guid fileRecordId, CancellationToken ct) =>
         {
-            var success = await svc.DetachFromCommentAsync(fileRecordId, commentId, ct);
+            var scope = OrdinaryFileScope.From(http);
+            if (!await scope.CanUseOwnerAsync(commentId, true, FileGrant.Write, ct) ||
+                !await scope.CanUseFileAsync(fileRecordId, FileGrant.Write, ct)) return Results.NotFound();
+            var success = await svc.DetachFromCommentAsync(fileRecordId, commentId, ct, scope.ActorId);
             return success
                 ? Results.Ok(new { fileRecordId, commentId, detached = true })
                 : Results.NotFound();
@@ -226,6 +245,12 @@ public static class FileEndpoints
         .Produces<object>(200)
         .Produces(404);
     }
+
+    private static string DownloadPath(HttpContext http, Guid id) => $"{http.Request.PathBase}/api/v1/files/{id}/download";
+
+    private static FileMetadataDto PublicMetadata(HttpContext http, FileMetadataDto file) =>
+        file with { BlobUri = DownloadPath(http, file.Id) };
+
 }
 
 /// <summary>

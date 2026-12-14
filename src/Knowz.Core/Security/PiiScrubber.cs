@@ -1,6 +1,8 @@
 using System.Text.Json;
 using System.Text.RegularExpressions;
 
+[assembly: System.Runtime.CompilerServices.InternalsVisibleTo("Knowz.SelfHosted.Tests")]
+
 namespace Knowz.Core.Security;
 
 /// <summary>
@@ -79,6 +81,9 @@ public static class PiiScrubber
     /// <param name="text">Text potentially containing PII</param>
     /// <returns>Text with PII replaced by placeholders</returns>
     public static string Scrub(string? text)
+        => Scrub(text, static (pattern, value, replacement) => pattern.Replace(value, replacement));
+
+    internal static string Scrub(string? text, Func<Regex, string, string, string> replace)
     {
         if (string.IsNullOrWhiteSpace(text))
             return text ?? string.Empty;
@@ -97,13 +102,20 @@ public static class PiiScrubber
         {
             try
             {
-                result = pattern.Replace(result, placeholder);
+                result = replace(pattern, result, placeholder);
             }
             catch (RegexMatchTimeoutException)
             {
-                // Regex took too long on this pattern - return what we've scrubbed so far.
-                // Earlier patterns have already been applied to 'result', so partial scrub is preserved.
-                return result;
+                // A busy runner can interrupt ordinary input. One complete retry keeps
+                // valid diagnostics. A second timeout leaves no verified part of this value.
+                try
+                {
+                    result = replace(pattern, result, placeholder);
+                }
+                catch (RegexMatchTimeoutException)
+                {
+                    return "[REDACTION_TIMEOUT]";
+                }
             }
         }
 

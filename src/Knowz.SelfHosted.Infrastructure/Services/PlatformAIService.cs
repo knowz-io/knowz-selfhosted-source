@@ -307,29 +307,94 @@ public class PlatformAIService : IOpenAIService, IStreamingOpenAIService, IConte
     {
         try
         {
-            var completionRequest = new PlatformCompletionRequest(
-                Messages: new[]
-                {
-                    new PlatformChatMessage("user",
-                        $"Document:\n\n{existingContent}\n\n---\n\nInstruction: {instruction}")
-                },
-                MaxTokens: 4000,
-                SystemPrompt: "You are a document editor. Apply the user's instruction to modify the document. Return ONLY the updated document content -- no explanations, no markdown fences.");
-
             _logger.LogInformation(
                 "Amending content via platform: instructionLength={InstructionLength}, contentLength={ContentLength}",
                 instruction.Length, existingContent.Length);
 
-            var request = CreateRequest(HttpMethod.Post, "/api/v1/ai-services/completion", completionRequest);
-
             using var client = _httpClientFactory.CreateClient("KnowzPlatformClient");
-            var response = await client.SendAsync(request, cancellationToken);
+
+            if (existingContent.Length >= SelfHostedContentAmendmentHelper.PatchModeThresholdChars)
+            {
+                var patchMaxTokens = SelfHostedContentAmendmentHelper.ComputePatchMaxOutputTokens(instruction.Length);
+                var patchRequest = new PlatformCompletionRequest(
+                    Messages: new[]
+                    {
+                        new PlatformChatMessage("user",
+                            SelfHostedContentAmendmentHelper.BuildUserPrompt(existingContent, instruction))
+                    },
+                    MaxTokens: patchMaxTokens,
+                    SystemPrompt: SelfHostedContentAmendmentHelper.BuildPatchSystemPrompt());
+
+                var patchHttp = CreateRequest(HttpMethod.Post, "/api/v1/ai-services/completion", patchRequest);
+                using var patchResponse = await client.SendAsync(patchHttp, cancellationToken);
+                patchResponse.EnsureSuccessStatusCode();
+
+                var patchBody = await patchResponse.Content.ReadAsStringAsync(cancellationToken);
+                var patchResult = UnwrapResponse<PlatformCompletionResponse>(patchBody, "ApplyContentUpdatePatch");
+
+                if (string.Equals(patchResult.FinishReason, "content_filter", StringComparison.OrdinalIgnoreCase))
+                {
+                    throw new InvalidOperationException(
+                        "AMEND_CONTENT_FILTERED: Amendment response was blocked by content filtering. Original content was preserved unchanged.");
+                }
+
+                if (string.Equals(patchResult.FinishReason, "stop", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (SelfHostedContentAmendmentHelper.TryParseAndApplyPatch(existingContent, patchResult.Content, out var applied))
+                    {
+                        return applied.UpdatedContent!;
+                    }
+                    if (applied.Status == SelfHostedPatchApplyStatus.NoOp)
+                    {
+                        return existingContent;
+                    }
+                }
+            }
+
+            var rewriteMaxTokens = SelfHostedContentAmendmentHelper.ComputeRewriteMaxOutputTokens(existingContent.Length, instruction.Length);
+            var completionRequest = new PlatformCompletionRequest(
+                Messages: new[]
+                {
+                    new PlatformChatMessage("user",
+                        SelfHostedContentAmendmentHelper.BuildUserPrompt(existingContent, instruction))
+                },
+                MaxTokens: rewriteMaxTokens,
+                SystemPrompt: SelfHostedContentAmendmentHelper.BuildRewriteSystemPrompt());
+
+            var request = CreateRequest(HttpMethod.Post, "/api/v1/ai-services/completion", completionRequest);
+            using var response = await client.SendAsync(request, cancellationToken);
             response.EnsureSuccessStatusCode();
 
             var body = await response.Content.ReadAsStringAsync(cancellationToken);
             var result = UnwrapResponse<PlatformCompletionResponse>(body, "ApplyContentUpdate");
 
-            return result.Content;
+            if (string.Equals(result.FinishReason, "length", StringComparison.OrdinalIgnoreCase))
+            {
+                throw new InvalidOperationException(
+                    $"AMEND_OUTPUT_TRUNCATED: Amended output was truncated at the model output limit (requestedMaxTokens={rewriteMaxTokens}, originalChars={existingContent.Length}). Original content was preserved unchanged. Use update_knowledge for whole-document rewrites of very large items.");
+            }
+
+            if (string.Equals(result.FinishReason, "content_filter", StringComparison.OrdinalIgnoreCase))
+            {
+                throw new InvalidOperationException(
+                    "AMEND_CONTENT_FILTERED: Amendment response was blocked by content filtering. Original content was preserved unchanged.");
+            }
+
+            if (!string.Equals(result.FinishReason, "stop", StringComparison.OrdinalIgnoreCase))
+            {
+                var reported = string.IsNullOrWhiteSpace(result.FinishReason) ? "<missing>" : result.FinishReason;
+                throw new InvalidOperationException(
+                    $"AMEND_INCOMPLETE_OUTPUT: Amendment ended with unexpected finish_reason={reported}. Original content was preserved unchanged.");
+            }
+
+            var cleaned = SelfHostedContentAmendmentHelper.StripThinkingBlocksOnly(result.Content);
+            if (!string.IsNullOrWhiteSpace(existingContent) && string.IsNullOrWhiteSpace(cleaned))
+            {
+                throw new InvalidOperationException(
+                    "AMEND_EMPTY_OUTPUT: Amendment model returned empty content for a non-empty document. Original content was preserved unchanged.");
+            }
+
+            return cleaned;
         }
         catch (Exception ex) when (ex is not InvalidOperationException)
         {

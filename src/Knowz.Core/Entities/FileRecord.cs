@@ -6,6 +6,7 @@ public class FileRecord : ISelfHostedEntity
 {
     public Guid Id { get; set; } = Guid.NewGuid();
     public Guid TenantId { get; set; }
+    public Guid? StagedByUserId { get; set; }
     public Guid? OriginalFileId { get; set; }
     public int FileVersion { get; set; } = 1;
     public Guid? RootFileRecordId { get; set; }

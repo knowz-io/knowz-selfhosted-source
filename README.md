@@ -1,21 +1,23 @@
 # Knowz Self-Hosted
 
+Install commands in this revision target the 0.5.15 security candidate. Check your release channel for availability.
+
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 
 Knowz Self-Hosted runs the Knowz knowledge model on your own host: your database, your AI keys, and a Model Context Protocol (MCP) server so the AI tools you already use can read and write it.
 
 ## Install (customers)
 
-These instructions target **Knowz CLI 0.5.10**, which installs Self-Hosted **0.18.1** by default. The CLI version and selfhosted image version are separate. `knowz up` opens local browser setup, pulls published GHCR **release images**, and starts the web UI. No source checkout or build is required.
+These instructions target **Knowz CLI 0.5.15**, which installs Self-Hosted **0.19.0** by default. The CLI version and selfhosted image version are separate. `knowz up` opens local browser setup, pulls published GHCR **release images**, and starts the web UI. No source checkout or build is required.
 
 ```bash
-npx @knowzai/cli@0.5.10 up
+npx @knowzai/cli@0.5.15 up
 ```
 
 Or install once, then run:
 
 ```bash
-npm i -g @knowzai/cli@0.5.10
+npm i -g @knowzai/cli@0.5.15
 knowz up
 ```
 
@@ -61,7 +63,7 @@ It is not a copy of Knowz Cloud. There is no public sign-up — the installer cr
 
 **Optional integrations.** Azure OpenAI, Azure Blob Storage, and Azure AI Search can be configured if you already run them; none is required. The default stack is PostgreSQL + pgvector with local file storage and an OpenAI-compatible endpoint (or no AI provider at all).
 
-**Hosted OCR egress (off by default).** anydoc has no local OCR. When `Anydoc:Ocr=hosted` is set (env `Anydoc__Ocr=hosted`), a PDF whose pages need OCR is retried once through Firecrawl's hosted Parse API and therefore **leaves the machine**. The optional `Firecrawl:ApiKey` / `Firecrawl:ApiUrl` settings (env `Firecrawl__ApiKey` / `Firecrawl__ApiUrl`) are passed only through the child process environment, never argv. An inherited `FIRECRAWL_API_KEY` / `FIRECRAWL_API_URL` also works; without a key the explicit hosted retry is keyless, and the default URL is `https://api.firecrawl.dev`. Leave hosted OCR disabled to keep document handling fully local.
+**Hosted OCR egress (off by default).** anydoc has no local OCR. When `Anydoc:Ocr=hosted` is set (env `Anydoc__Ocr=hosted`), a PDF whose pages need OCR is retried once through Firecrawl's hosted Parse API and therefore **leaves the machine**. The optional `Firecrawl:ApiKey` / `Firecrawl:ApiUrl` settings (env `Firecrawl__ApiKey` / `Firecrawl__ApiUrl`) are passed only through the child process environment, never argv. The child receives only executable lookup, temporary directory, Windows system directory and locale settings during local conversion. On the hosted retry, `FIRECRAWL_API_KEY` and `FIRECRAWL_API_URL` also work as fallbacks for the corresponding Firecrawl settings; without a key the explicit hosted retry is keyless, and the default URL is `https://api.firecrawl.dev`. Leave hosted OCR disabled to keep document handling fully local.
 
 ## Architecture
 
@@ -228,7 +230,7 @@ docker compose up --build
 
 ## Azure Deployment
 
-**Azure deployment.** Azure deployment is not offered in this snapshot. The templates under `infrastructure/` and `terraform/` provision Microsoft SQL databases and are incompatible with the current PostgreSQL API; they are retained for a future update. Deploy with Docker Compose (above) or the `knowz` CLI.
+Azure deployment is not offered. The Azure templates (`infrastructure/`, `terraform/`) were removed on 2026-12-02. Deploy with Docker Compose (above) or the `knowz` CLI.
 
 ## Updating
 
@@ -238,7 +240,7 @@ Use `knowz up` to start or reconnect to an existing installation. Upgrade delibe
 
 ```bash
 knowz backup --edition selfhosted --encrypt --out knowz-before-upgrade.tar.gz.enc
-knowz runtime upgrade --edition selfhosted --version 0.18.1
+knowz runtime upgrade --edition selfhosted --version 0.19.0
 knowz runtime status --edition selfhosted
 ```
 
@@ -254,13 +256,13 @@ docker compose up --build -d
 Or use the helper script:
 
 ```bash
-./infrastructure/selfhosted-update-compose.sh
-./infrastructure/selfhosted-update-compose.sh --version 0.6.0
+./scripts/selfhosted-update-compose.sh
+./scripts/selfhosted-update-compose.sh --version 0.6.0
 ```
 
-### Azure and Terraform
+### Azure
 
-**Azure deployment.** Azure deployment is not offered in this snapshot. The templates under `infrastructure/` and `terraform/` provision Microsoft SQL databases and are incompatible with the current PostgreSQL API; they are retained for a future update. Deploy with Docker Compose (above) or the `knowz` CLI.
+Azure deployment is not offered. The Azure templates (`infrastructure/`, `terraform/`) were removed on 2026-12-02. Deploy with Docker Compose (above) or the `knowz` CLI.
 
 ### What Happens During Update
 
@@ -377,11 +379,6 @@ selfhosted/
 ├── docker-compose.yml              # Docker Compose for local stack
 ├── .env.example                    # Environment variable template
 ├── Knowz.SelfHosted.sln            # Visual Studio solution
-├── infrastructure/
-│   ├── selfhosted-test.bicep       # Azure Bicep template (infra + Container Apps)
-│   ├── selfhosted-test.bicepparam  # Bicep parameter file
-│   ├── selfhosted-deploy.ps1       # One-command deployment script
-│   └── selfhosted-teardown.ps1     # Resource cleanup script
 ├── docs/
 │   ├── QUICKSTART.md               # 5-minute Docker setup
 │   ├── CONFIGURATION.md            # Full environment variable reference
@@ -482,7 +479,7 @@ docker compose up --build
 
 | Document | Description |
 |----------|-------------|
-| [Quickstart Guide](docs/QUICKSTART.md) | Customer install via `npx @knowzai/cli@0.5.10 up` / `knowz up` (release images, no source) |
+| [Quickstart Guide](docs/QUICKSTART.md) | Customer install via `npx @knowzai/cli@0.5.15 up` / `knowz up` (release images, no source) |
 | [Configuration Reference](docs/CONFIGURATION.md) | All environment variables and settings |
 | [Architecture Overview](docs/ARCHITECTURE.md) | System design, service diagram, data flow |
 | [Contributing](CONTRIBUTING.md) | Development setup, PR process, coding standards |

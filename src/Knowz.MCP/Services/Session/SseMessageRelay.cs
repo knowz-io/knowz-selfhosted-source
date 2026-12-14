@@ -104,7 +104,7 @@ public sealed class RedisSseMessageRelay : ISseMessageRelay
             }
             catch (Exception ex)
             {
-                _logger.LogWarning(ex, "Failed to deliver relayed SSE message for session {SessionId}", sessionId);
+                _logger.LogWarning(ex, "Failed to deliver relayed SSE message");
             }
         });
         return new Subscription(queue);

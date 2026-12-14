@@ -1,12 +1,16 @@
 name: Self-Hosted Release
 
-on:
+"on":
   push:
     tags:
       - "v*.*.*"
 
   workflow_dispatch:
     inputs:
+      qualification_only:
+        description: "Check all runtime packages without publishing images or a release"
+        type: boolean
+        default: false
       reason:
         description: "Reason for manual release"
         required: false
@@ -14,7 +18,8 @@ on:
 
 jobs:
   release:
-    if: github.repository == 'knowz-io/knowz-selfhosted'
+    if: github.repository == 'knowz-io/knowz-selfhosted' && startsWith(github.ref, 'refs/tags/v') && !inputs.qualification_only
+    needs: verify-tag
     name: Build & Publish to GHCR
     runs-on: ubuntu-latest
     # 45 min gives headroom for cold-cache builds and GHCR contention.
@@ -26,17 +31,30 @@ jobs:
       contents: write
 
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
+      - &checkout
+        name: Checkout code
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@v3
+      - &qemu
+        name: Set up QEMU
+        uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3.7.0
 
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+      - &buildx
+        name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+
+      # Gate every final filesystem before any of the three semver tags becomes public.
+      # The subsequent build-push actions reuse this builder's local layer cache.
+      - &preflight
+        name: Check all release runtime packages on both architectures
+        run: |
+          platforms=linux/amd64,linux/arm64
+          docker buildx build --output=type=cacheonly --platform "$platforms" -f src/Knowz.SelfHosted.API/Dockerfile .
+          docker buildx build --output=type=cacheonly --platform "$platforms" -f src/Knowz.MCP/Dockerfile .
+          docker buildx build --output=type=cacheonly --platform "$platforms" --build-arg "VITE_APP_VERSION=${GITHUB_REF_NAME#v}" src/knowz-selfhosted-web
 
       - name: Login to GHCR
-        uses: docker/login-action@v3
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -45,7 +63,7 @@ jobs:
       # --- API Image ---
       - name: Extract metadata for API
         id: meta-api
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5.10.0
         with:
           images: ghcr.io/knowz-io/knowz-selfhosted-api
           flavor: |
@@ -54,7 +72,7 @@ jobs:
             type=semver,pattern={{version}}
 
       - name: Build and push API image
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
         with:
           context: .
           file: src/Knowz.SelfHosted.API/Dockerfile
@@ -66,7 +84,7 @@ jobs:
       # --- Web Image ---
       - name: Extract metadata for Web
         id: meta-web
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5.10.0
         with:
           images: ghcr.io/knowz-io/knowz-selfhosted-web
           flavor: |
@@ -75,7 +93,7 @@ jobs:
             type=semver,pattern={{version}}
 
       - name: Build and push Web image
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
         with:
           context: src/knowz-selfhosted-web
           file: src/knowz-selfhosted-web/Dockerfile
@@ -89,7 +107,7 @@ jobs:
       # --- MCP Image ---
       - name: Extract metadata for MCP
         id: meta-mcp
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5.10.0
         with:
           images: ghcr.io/knowz-io/knowz-selfhosted-mcp
           flavor: |
@@ -98,7 +116,7 @@ jobs:
             type=semver,pattern={{version}}
 
       - name: Build and push MCP image
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
         with:
           context: .
           file: src/Knowz.MCP/Dockerfile
@@ -149,14 +167,51 @@ jobs:
       # --- Summary ---
       - name: Release summary
         if: always()
+        env:
+          RELEASE_STATUS: ${{ job.status }}
         run: |
-          echo "## Self-Hosted Release" >> $GITHUB_STEP_SUMMARY
-          echo "" >> $GITHUB_STEP_SUMMARY
-          echo "**Status:** ${{ job.status }}" >> $GITHUB_STEP_SUMMARY
-          echo "**Tag:** ${{ github.ref_name }}" >> $GITHUB_STEP_SUMMARY
-          echo "**Triggered by:** ${{ github.actor }}" >> $GITHUB_STEP_SUMMARY
-          echo "" >> $GITHUB_STEP_SUMMARY
-          echo "### Images" >> $GITHUB_STEP_SUMMARY
-          echo "- \`ghcr.io/knowz-io/knowz-selfhosted-api\`" >> $GITHUB_STEP_SUMMARY
-          echo "- \`ghcr.io/knowz-io/knowz-selfhosted-web\`" >> $GITHUB_STEP_SUMMARY
-          echo "- \`ghcr.io/knowz-io/knowz-selfhosted-mcp\`" >> $GITHUB_STEP_SUMMARY
+          {
+            echo "## Self-Hosted Release"
+            echo ""
+            echo "**Status:** $RELEASE_STATUS"
+            echo "**Tag:** $GITHUB_REF_NAME"
+            echo "**Triggered by:** $GITHUB_ACTOR"
+            echo ""
+            echo "### Images"
+            echo "- \`ghcr.io/knowz-io/knowz-selfhosted-api\`"
+            echo "- \`ghcr.io/knowz-io/knowz-selfhosted-web\`"
+            echo "- \`ghcr.io/knowz-io/knowz-selfhosted-mcp\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  verify-tag:
+    name: Verify reviewed publisher tag
+    if: github.repository == 'knowz-io/knowz-selfhosted' && startsWith(github.ref, 'refs/tags/v') && !inputs.qualification_only
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - name: Check out publisher main and release tags
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Admit reviewed release commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/verify-release-tag.sh
+
+  qualify:
+    name: Qualify candidate without publication
+    if: github.repository == 'knowz-io/knowz-selfhosted' && inputs.qualification_only
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - *checkout
+      - *qemu
+      - *buildx
+      - *preflight

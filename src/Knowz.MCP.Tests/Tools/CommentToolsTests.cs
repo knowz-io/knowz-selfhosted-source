@@ -164,6 +164,31 @@ public class CommentToolsTests
         result.Should().Be("[{\"id\":\"c1\",\"body\":\"Hello\"}]");
     }
 
+    [Theory]
+    [InlineData(-5, 10)]
+    [InlineData(0, 10)]
+    [InlineData(25, 25)]
+    [InlineData(500, 100)]
+    public async Task SearchKnowledge_NonPositiveOrExcessiveLimit_ClampsToSafeBounds(int requestedLimit, int expectedLimit)
+    {
+        await _tools.SearchKnowledge(query: "security", limit: requestedLimit);
+
+        _backend.LastToolName.Should().Be("search_knowledge");
+        _backend.LastArguments["limit"].Should().Be(expectedLimit);
+    }
+
+    [Fact]
+    public async Task ListComments_OptionalPaginationAndReplies_ClampsAndForwardsWhenSpecified()
+    {
+        await _tools.ListComments("abc-123", includeReplies: false, page: -2, pageSize: 500);
+
+        _backend.LastToolName.Should().Be("list_comments");
+        _backend.LastArguments["knowledgeItemId"].Should().Be("abc-123");
+        _backend.LastArguments["includeReplies"].Should().Be(false);
+        _backend.LastArguments["page"].Should().Be(1);
+        _backend.LastArguments["pageSize"].Should().Be(100);
+    }
+
     #endregion
 
     #region Test Helpers

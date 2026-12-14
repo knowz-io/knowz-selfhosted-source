@@ -1,6 +1,7 @@
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization.Metadata;
 using Knowz.Core.Entities;
 using Knowz.Core.Interfaces;
 using Knowz.Core.Portability;
@@ -19,6 +20,21 @@ public sealed partial class SelfHostedGraphStore(
     PortableExportService exporter, IFileStorageProvider storage)
 {
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
+    private static readonly JsonSerializerOptions ImportMetadataJson = new(Json)
+    {
+        TypeInfoResolver = new DefaultJsonTypeInfoResolver
+        {
+            Modifiers =
+            {
+                static type =>
+                {
+                    if (type.Type != typeof(PortableFileRecord) && type.Type != typeof(SealedFileRecord)) return;
+                    var binary = type.Properties.Single(property => property.Name == "binaryContentBase64");
+                    binary.ShouldSerialize = static (_, _) => false;
+                }
+            }
+        }
+    };
     public static Guid DestinationId(Guid tenantId, string lineage, string kind, Guid sourceId)
     {
         var hash = SHA256.HashData(Encoding.UTF8.GetBytes($"knowz-graph-v1|{tenantId:D}|{lineage}|{kind}|{sourceId:D}"));
@@ -45,21 +61,21 @@ public sealed partial class SelfHostedGraphStore(
         // Mapping is part of copy identity: copying one source into a different destination vault does not overwrite the first copy.
         using var recoveryImport = SelfHostedInactiveShelf.Owners(source).Any() ? db.BeginInactiveRecoveryImport() : null;
         var scope = ImportScope(source, targetVaultId, lineage, vaultMappings);
-        var p = Clone<PortableExportPackage>(source);
+        var data = CopyImportData(source);
         foreach (var sealedItem in source.SealedItems ?? [])
         {
-            if (p.Data.KnowledgeItems.Any(k => k.Id == sealedItem.Id)) continue;
+            if (data.KnowledgeItems.Any(k => k.Id == sealedItem.Id)) continue;
             var metadata = Clone<PortableKnowledge>(sealedItem);
             metadata.Title = "Encrypted item"; metadata.Content = ""; metadata.Summary = null;
-            p.Data.KnowledgeItems.Add(metadata);
+            data.KnowledgeItems.Add(metadata);
         }
-        p.Data.KnowledgeItems.AddRange(SelfHostedInactiveShelf.Placeholders(source));
+        data.KnowledgeItems.AddRange(SelfHostedInactiveShelf.Placeholders(source));
         Guid Map(string kind, Guid id) => kind == "context" && contextMappings != null && contextMappings.TryGetValue(id, out var context) ? context
             : preserveEntityIds && SyncEntityKinds.Contains(kind) ? id : DestinationId(tenant.TenantId, scope, kind, id);
         Guid Vault(Guid id) => targetVaultId ?? (vaultMappings != null && vaultMappings.TryGetValue(id, out var mapped) ? mapped : Map("vault", id));
-        RemapData(p.Data, Map, Vault);
+        RemapData(data, Map, Vault);
         if (targetVaultId.HasValue || vaultMappings is { Count: > 0 })
-            p.Data.Vaults.RemoveAll(v => (targetVaultId.HasValue && v.Id == targetVaultId) || vaultMappings!.Values.Contains(v.Id));
+            data.Vaults.RemoveAll(v => (targetVaultId.HasValue && v.Id == targetVaultId) || vaultMappings!.Values.Contains(v.Id));
         var refOwnerIds = (source.PayloadKeyReferences ?? []).Select(r => Map(r.OwnerKind, r.OwnerId)).Distinct().ToArray();
         var existingRefOwners = (await db.ShPayloadKeyReferences.AsNoTracking().Where(r => refOwnerIds.Contains(r.OwnerId)).Select(r => new { r.OwnerKind, r.OwnerId }).ToListAsync(ct))
             .Select(r => $"{r.OwnerKind}:{r.OwnerId:D}").ToHashSet();
@@ -68,19 +84,19 @@ public sealed partial class SelfHostedGraphStore(
         var obsolete = graphStage.Obsolete;
         var stagedFiles = graphStage.Files;
 
-        foreach (var k in p.Data.KnowledgeItems.Where(k => (source.SealedItems ?? []).Any(s => Map("knowledge", s.Id) == k.Id)))
+        foreach (var k in data.KnowledgeItems.Where(k => (source.SealedItems ?? []).Any(s => Map("knowledge", s.Id) == k.Id)))
         { k.Content = ""; k.Summary = null; k.BriefSummary = null; k.IsIndexed = false; k.IndexedAt = null; }
         try
         {
             if (preparedStage == null)
                 await StageFilesAsync(source, targetVaultId, lineage, strategy, ct, vaultMappings, graphStage, preserveEntityIds, contextMappings);
-            foreach (var f in p.Data.FileRecords)
+            foreach (var f in data.FileRecords)
             {
                 if (stagedFiles.TryGetValue(f.Id, out var file)) f.BlobUri = file.Uri;
                 f.BinaryContentBase64 = null; f.BinaryFilePath = null; f.BinaryEntryPath = null;
             }
             await using var transaction = db.Database.CurrentTransaction == null ? await db.Database.BeginTransactionAsync(ct) : null;
-            var plain = new PortableExportPackage { SourceEdition = "selfhosted", SourceTenantId = tenant.TenantId, SchemaVersion = CoreSchema.Version, Data = p.Data };
+            var plain = new PortableExportPackage { SourceEdition = "selfhosted", SourceTenantId = tenant.TenantId, SchemaVersion = CoreSchema.Version, Data = data };
             // Sealed comment and file metadata live exclusively in typed sealed tables.
             plain.Data.Comments.RemoveAll(c => (source.SealedComments ?? []).Any(s => Map("comment", s.Id) == c.Id));
             plain.Data.FileRecords.RemoveAll(f => (source.SealedFiles ?? []).Any(s => Map("file", s.Id) == f.Id));
@@ -109,14 +125,14 @@ public sealed partial class SelfHostedGraphStore(
                 {
                     existing.SourceLifecycle = row.SourceLifecycle; existing.Lifecycle = "decrypt-only";
                     var primary = await db.ShVaultCryptoContextLinks.Where(l => l.PortableCryptoContextId == row.PortableCryptoContextId && l.PrimaryWriteFingerprint == row.Fingerprint && (!l.PrimaryWriteGeneration.HasValue || l.PrimaryWriteGeneration == row.Generation)).ToListAsync(ct);
-                    foreach (var link in primary) { link.IsPrimaryWriteContext = false; link.PrimaryWriteFingerprint = null; link.PrimaryWriteGeneration = null; }
+                    foreach (var link in primary) link.IsPrimaryWriteContext = false; // Retain the previous identity for custody continuity.
                 }
                 await PutAsync(db.ShCryptoKeyIdentities, row.Id, row, false, ct);
             }
             foreach (var link in source.VaultCryptoContextLinks ?? [])
             {
                 var row = new ShVaultCryptoContextLink { Id = Map("context-link:" + link.ContextId, link.VaultId), TenantId = tenant.TenantId,
-                    DestinationVaultId = Vault(link.VaultId), PortableCryptoContextId = Map("context", link.ContextId), IsPrimaryWriteContext = false };
+                    DestinationVaultId = Vault(link.VaultId), PortableCryptoContextId = Map("context", link.ContextId), VerifiedUnselectedImport = true, IsPrimaryWriteContext = false };
                 if (!await db.ShVaultCryptoContextLinks.AnyAsync(x => x.DestinationVaultId == row.DestinationVaultId && x.PortableCryptoContextId == row.PortableCryptoContextId, ct))
                     await PutAsync(db.ShVaultCryptoContextLinks, row.Id, row, false, ct);
             }
@@ -142,7 +158,7 @@ public sealed partial class SelfHostedGraphStore(
             }
             foreach (var file in source.SealedFiles ?? [])
             {
-                var row = Clone<ShSealedFile>(file); row.Id = Map("file", file.Id); row.TenantId = tenant.TenantId;
+                var row = CopySealedFileForImport(file); row.Id = Map("file", file.Id); row.TenantId = tenant.TenantId;
                 row.KnowledgeId = file.KnowledgeId.HasValue ? Map("knowledge", file.KnowledgeId.Value) : null;
                 row.VaultId = file.VaultId.HasValue ? Vault(file.VaultId.Value) : null;
                 row.RootFileRecordId = file.RootFileRecordId.HasValue ? Map("file", file.RootFileRecordId.Value) : null;
@@ -396,6 +412,20 @@ public sealed partial class SelfHostedGraphStore(
         }
     }
     private static T Clone<T>(object value) => PortablePublicProjection.Project<T>(value) is T projected ? projected : JsonSerializer.Deserialize<T>(JsonSerializer.Serialize(value, Json), Json)!;
+
+    // Remapping mutates Data only. File staging and the remaining package readers use the source directly.
+    internal static PortableExportData CopyImportData(PortableExportPackage source) => CopyImportMetadata<PortableExportData>(source.Data);
+
+    internal static ShSealedFile CopySealedFileForImport(SealedFileRecord file)
+    {
+        var row = CopyImportMetadata<ShSealedFile>(file);
+        // Preserve the legacy inline fallback without copying the immutable string. Staged files clear it.
+        row.BinaryContentBase64 = file.BinaryContentBase64;
+        return row;
+    }
+
+    private static T CopyImportMetadata<T>(object source) =>
+        JsonSerializer.Deserialize<T>(JsonSerializer.SerializeToUtf8Bytes(source, ImportMetadataJson), Json)!;
     internal static void RemapData(PortableExportData d, Func<string, Guid, Guid> map, Func<Guid, Guid> vault)
     {
         Guid? Optional(string kind, Guid? id) => id.HasValue ? map(kind, id.Value) : null;

@@ -75,7 +75,7 @@ public sealed class AnydocContentExtractorTests : IDisposable
         var body =
             $"cat > /dev/null\n" +
             $"echo \"ARGV:$*\" >> {log}\n" +
-            $"echo \"KEY:${{FIRECRAWL_API_KEY}}\" >> {log}\n" +
+            $"case \"$FIRECRAWL_API_KEY\" in test-key) echo KEY:fixture;; '') echo KEY:;; *) echo KEY:set;; esac >> {log}\n" +
             (string.IsNullOrEmpty(stdout) ? string.Empty : $"printf '%s' '{stdout}'\n") +
             $"exit {exitCode}\n";
         return (WriteStub(body), log);
@@ -263,7 +263,33 @@ public sealed class AnydocContentExtractorTests : IDisposable
         Assert.DoesNotContain("test-key", argv[1]);
         var keys = lines.Where(l => l.StartsWith("KEY:")).ToList();
         Assert.Equal("KEY:", keys[0]);                                // no key on the first attempt
-        Assert.Equal("KEY:test-key", keys[1]);                        // env-only on the retry
+        Assert.Equal("KEY:fixture", keys[1]);                        // env-only on the retry
+    }
+
+    [PosixShellFact]
+    public async Task ExtractAsync_OnlyHostedRetryCanUseConfiguredService()
+    {
+        var stub = WriteStub("""
+            cat >/dev/null
+            case "$*" in
+              *'--ocr hosted'*)
+                [ "$FIRECRAWL_API_KEY" = 'fixture-key' ] && [ "$FIRECRAWL_API_URL" = 'https://ocr.invalid' ] || exit 1
+                printf 'fixture markdown'
+                ;;
+              *) [ -z "$FIRECRAWL_API_KEY$FIRECRAWL_API_URL" ] || exit 1
+                 exit 3 ;;
+            esac
+            """);
+        var extractor = Build(stub, new Dictionary<string, string?>
+        {
+            ["Anydoc:Ocr"] = "Hosted", ["Anydoc:MinChars"] = "1",
+            ["Firecrawl:ApiKey"] = "fixture-key", ["Firecrawl:ApiUrl"] = "https://ocr.invalid"
+        });
+
+        var result = await extractor.ExtractAsync(MakeRecord("application/pdf"), new MemoryStream([1]));
+
+        Assert.True(result.Success, result.ErrorMessage);
+        Assert.Equal("fixture markdown", result.ExtractedText);
     }
 
     [PosixShellFact]
@@ -280,6 +306,53 @@ public sealed class AnydocContentExtractorTests : IDisposable
     // =============================================
     // ProcessStartInfo seam
     // =============================================
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void BuildStartInfo_UsesOnlyDocumentedChildSettings(bool hosted)
+    {
+        var cli = new AnydocContentExtractor.ResolvedCli("node", ["cli.js"]);
+        var child = AnydocContentExtractor.BuildStartInfo(cli, "pdf", hosted);
+        var allowed = new HashSet<string>(OperatingSystem.IsWindows()
+            ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal)
+        {
+            "PATH", "TMPDIR", "TMP", "TEMP", "SystemRoot", "WINDIR", "LANG", "LC_ALL", "LC_CTYPE"
+        };
+        if (hosted) allowed.UnionWith(["FIRECRAWL_API_KEY", "FIRECRAWL_API_URL"]);
+
+        Assert.True(child.Environment.Keys.All(allowed.Contains), "unexpected child environment setting");
+        child.Environment.TryGetValue("PATH", out var childPath);
+        Assert.Equal(Environment.GetEnvironmentVariable("PATH"), childPath);
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public void RestrictEnvironment_ScopesHostedSettingsAndPreservesPrecedence(bool hosted, bool configured)
+    {
+        var child = new Dictionary<string, string?>
+        {
+            ["PATH"] = "fixture-bin", ["TMPDIR"] = "fixture-tmp", ["FIRECRAWL_API_KEY"] = "environment-key",
+            ["FIRECRAWL_API_URL"] = "https://environment.invalid", ["ConnectionStrings__Master"] = "fixture",
+            ["NODE_OPTIONS"] = "fixture", ["FIRECRAWL_UNRELATED"] = "fixture"
+        };
+        var configuration = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["Firecrawl:ApiKey"] = configured ? "configured-key" : null,
+            ["Firecrawl:ApiUrl"] = configured ? "https://configured.invalid" : ""
+        }).Build();
+
+        AnydocContentExtractor.RestrictEnvironment(child, hosted, configuration);
+
+        Assert.Equal("fixture-bin", child["PATH"]);
+        Assert.Equal("fixture-tmp", child["TMPDIR"]);
+        Assert.Equal(hosted ? 4 : 2, child.Count);
+        Assert.Equal(hosted ? (configured ? "configured-key" : "environment-key") : null, child.GetValueOrDefault("FIRECRAWL_API_KEY"));
+        Assert.Equal(hosted ? (configured ? "https://configured.invalid" : "https://environment.invalid") : null, child.GetValueOrDefault("FIRECRAWL_API_URL"));
+    }
 
     [Fact]
     public void BuildStartInfo_HasHardenedShape()

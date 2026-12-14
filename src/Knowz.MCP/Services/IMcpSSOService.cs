@@ -50,6 +50,7 @@ public class McpSSOCallbackResult
     public string? RequestId { get; set; }
     public string? ApiKey { get; set; }
     public string? Email { get; set; }
+    public bool EmailVerified { get; set; }
     public string? UserId { get; set; }
     /// <summary>Base URL where the flow started (the MCP client's discovered issuer); null for older state.</summary>
     public string? IssuerBaseUrl { get; set; }

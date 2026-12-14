@@ -30,7 +30,10 @@ ENV VITE_APP_VERSION=${VITE_APP_VERSION}
 RUN npm run build
 
 # Stage 2: Serve with nginx
-FROM nginx:alpine@sha256:54f2a904c251d5a34adf545a72d32515a15e08418dae0266e23be2e18c66fefa
+FROM nginx:1.31.11-alpine@sha256:05bbdd396baa23e1a0d84ea5d8794b5fc2ff3f1039570159041fd859d7fec96e
+# Apply Alpine security updates released after the pinned NGINX image.
+RUN apk upgrade --no-cache
+
 
 # Default API upstream (Docker Compose: api:8080, Container Apps: override via env var)
 ENV API_UPSTREAM=api:8080
@@ -99,6 +102,10 @@ EOF
 
 # Copy built assets from builder
 COPY --from=builder /app/dist /usr/share/nginx/html
+
+# Check the installed packages in the served image, including the BusyBox split APKs.
+RUN --network=none apk info --exists 'nginx>=1.31.11-r1' 'zlib>=1.4-r0' \
+    'busybox>=1.37.0-r32' 'busybox-binsh>=1.37.0-r32' 'ssl_client>=1.37.0-r32'
 
 EXPOSE 8080
 

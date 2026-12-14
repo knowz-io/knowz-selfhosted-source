@@ -18,6 +18,11 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v4
 
+      - name: Check publisher workflow safeguards
+        run: |
+          ruby scripts/check-release-workflow.rb
+          bash scripts/test-release-tag.sh
+
       # --- .NET Build & Test ---
       - name: Setup .NET 10
         uses: actions/setup-dotnet@v4
