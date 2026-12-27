@@ -1,46 +1,7 @@
 <Project Sdk="Microsoft.NET.Sdk.Web">
-
-  <PropertyGroup>
-    <TargetFramework>net10.0</TargetFramework>
-    <!-- MCPEXP002: HttpServerTransportOptions.RunSessionHandler (Config/McpTransportSetup.cs) is marked
-         evaluation-only in ModelContextProtocol 2.x; it backs the per-session API-key store,
-         so keep it and suppress the diagnostic until the SDK ships a stable session API.
-         MCPEXP005: ModelContextProtocol.Extensions.Skills (SEP-2640, Config/McpSkillsSetup.cs) is marked
-         experimental in ModelContextProtocol 2.4.0; suppress until the Skills extension APIs stabilize. -->
-    <NoWarn>$(NoWarn);MCPEXP002;MCPEXP005</NoWarn>
-    <Nullable>enable</Nullable>
-    <ImplicitUsings>enable</ImplicitUsings>
-    <!-- Matches the MCP ServerInfo version in Program.cs and the Sentry options.Release tag (assembly version). -->
-    <Version>2.0.0</Version>
-  </PropertyGroup>
-
+  <Import Project="McpDependencies.props" />
   <ItemGroup>
-    <InternalsVisibleTo Include="Knowz.MCP.Tests" />
+    <ProjectReference Include="../Knowz.Core/Knowz.Core.csproj" />
+    <EmbeddedResource Include="Skills/selfhosted/**/*" LogicalName="Knowz.MCP.Skills/selfhosted/%(RecursiveDir)%(Filename)%(Extension)" />
   </ItemGroup>
-
-  <ItemGroup>
-    <!-- GHSA-jhxf-6qff-p2jg: IdentityModel otherwise resolves the affected 10.0.2 assembly. -->
-    <PackageReference Include="Microsoft.Bcl.Cryptography" Version="10.0.16" />
-    <PackageReference Include="Microsoft.ApplicationInsights.AspNetCore" Version="2.23.0" />
-    <PackageReference Include="Microsoft.Extensions.Caching.StackExchangeRedis" Version="10.0.15" />
-    <PackageReference Include="Microsoft.IdentityModel.Protocols.OpenIdConnect" Version="8.23.0" />
-    <PackageReference Include="ModelContextProtocol.AspNetCore" Version="2.4.0" />
-    <PackageReference Include="ModelContextProtocol.Extensions.Skills" Version="2.4.0" />
-    <PackageReference Include="Sentry.AspNetCore" Version="6.13.0" />
-    <PackageReference Include="System.IdentityModel.Tokens.Jwt" Version="8.23.0" />
-  </ItemGroup>
-
-  <ItemGroup>
-    <ProjectReference Include="..\Knowz.Core\Knowz.Core.csproj" />
-  </ItemGroup>
-
-  <ItemGroup>
-    <!-- Embedded SEP-2640 Skills over MCP playbooks (spec MCP_SkillsExtension).
-         Embedded inside Knowz.MCP.dll so hosted, self-hosted, and test hosts never depend on runtime file paths. -->
-    <EmbeddedResource Include="Skills\**\*" LogicalName="Knowz.MCP.Skills/%(RecursiveDir)%(Filename)%(Extension)" />
-    <!-- The one source of MCP tool text (Config/McpToolText.cs). The CLI's local MCP server reads the same file
-         at build time (cli/packages/cli/scripts/sync-mcp-tool-text.mjs). Embedded for the same reason as Skills. -->
-    <EmbeddedResource Include="ToolText\mcp-tool-text.json" LogicalName="Knowz.MCP.ToolText/mcp-tool-text.json" />
-  </ItemGroup>
-
 </Project>

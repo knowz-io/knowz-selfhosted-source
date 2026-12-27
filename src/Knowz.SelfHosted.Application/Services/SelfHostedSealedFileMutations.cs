@@ -49,7 +49,11 @@ public sealed partial class SelfHostedSealedFiles
                 var freshCatalog = await lifecycle.GetCatalogAsync(write.VaultId, ct);
                 if (freshCatalog == null || await ValidateAsync(write, freshCatalog, ct, true) != null) throw new InvalidDataException("File graph changed during editing.");
                 var updated = Copy<ShSealedFile>(write.Record); updated.TenantId = tenant.TenantId; updated.BlobStorageId = persistedStage?.BlobStorageId ?? oldBlob; updated.BinaryContentBase64 = null;
-                updated.CreatedAt = fresh.CreatedAt; updated.UpdatedAt = DateTime.UtcNow;
+                updated.CreatedAt = fresh.CreatedAt;
+                // The revision includes UpdatedAt. Use PostgreSQL precision before saving and
+                // building the response so a fresh context accepts the returned revision.
+                var now = DateTime.UtcNow;
+                updated.UpdatedAt = now.AddTicks(-(now.Ticks % TimeSpan.TicksPerMicrosecond));
                 if (persistedStage != null)
                 {
                     updated.Id = nextId; updated.FileVersion = checked(fresh.FileVersion + 1);

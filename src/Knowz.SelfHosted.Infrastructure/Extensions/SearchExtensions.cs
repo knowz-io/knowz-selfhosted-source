@@ -75,11 +75,11 @@ public static class SearchExtensions
 
         // Tier 3: Local vector search (if OpenAI/embedding config present)
         var openAiEndpoint = configuration["AzureOpenAI:Endpoint"];
-        var openAiDeployment = configuration["AzureOpenAI:DeploymentName"];
+        // Both Compose kits supply a deployment name even when no endpoint is configured.
         var compatibleEndpoint = configuration["OpenAiCompatible:Endpoint"];
         var compatibleEmbedding = configuration["OpenAiCompatible:EmbeddingModel"];
 
-        if (!string.IsNullOrWhiteSpace(openAiEndpoint) || !string.IsNullOrWhiteSpace(openAiDeployment) ||
+        if (!string.IsNullOrWhiteSpace(openAiEndpoint) ||
             (!string.IsNullOrWhiteSpace(compatibleEndpoint) && !string.IsNullOrWhiteSpace(compatibleEmbedding)))
         {
             services.AddScoped<ISearchService, LocalVectorSearchService>();

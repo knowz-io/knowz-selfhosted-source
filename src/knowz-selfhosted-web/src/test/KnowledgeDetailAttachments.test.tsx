@@ -19,6 +19,7 @@ vi.mock('react-router-dom', async () => {
 vi.mock('../lib/api-client', () => ({
   api: {
     getKnowledge: vi.fn(),
+    chat: vi.fn(),
     updateKnowledge: vi.fn(),
     deleteKnowledge: vi.fn(),
     getKnowledgeAttachments: vi.fn(),
@@ -93,6 +94,31 @@ describe('KnowledgeDetailPage - Attachments', () => {
         updatedAt: '2026-01-15T10:00:00Z',
       },
     ])
+  })
+
+  it('opens saved content first and explains unavailable summaries without offering generation', async () => {
+    vi.mocked(api.getEnrichmentStatus).mockResolvedValueOnce({ status: 'pending', aiUnavailable: true })
+    renderWithProviders(<KnowledgeDetailPage />)
+    expect(await screen.findByText('Some content here')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Original' })).toHaveAttribute('aria-pressed', 'true')
+    fireEvent.click(await screen.findByText('AI Summary'))
+    expect(screen.getByRole('button', { name: 'AI Summary' })).toHaveAttribute('aria-pressed', 'true')
+    expect(await screen.findByText(/Summaries need a configured AI provider/)).toBeInTheDocument()
+    expect(screen.queryByTitle('Chat with this knowledge item')).toBeNull()
+    expect(screen.queryByText('Generate Summary')).toBeNull()
+    expect(screen.queryByTestId('enrichment-banner')).toBeNull()
+  })
+
+  it('keeps the draft and shows a notice when chat loses its provider', async () => {
+    vi.mocked(api.chat).mockResolvedValueOnce({ answer: '', sources: [], confidence: 0, aiUnavailable: true })
+    renderWithProviders(<KnowledgeDetailPage />)
+    fireEvent.click(await screen.findByTitle('Chat with this knowledge item'))
+    const box = screen.getByRole('textbox', { name: 'Question about this item' })
+    fireEvent.change(box, { target: { value: 'Why?' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Send message' }))
+    expect(await screen.findByText(/Chat needs a configured AI provider/)).toBeInTheDocument()
+    expect(box).toHaveValue('Why?')
+    expect(screen.queryByText('Why?', { selector: 'span' })).toBeNull()
   })
 
   afterEach(() => {

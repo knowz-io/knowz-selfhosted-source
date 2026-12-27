@@ -461,6 +461,25 @@ public class SelfHostedApiTests : IAsyncLifetime
 
     // --- Search ---
 
+    [Theory]
+    [InlineData("2026-12-01", "2026-12-01", 1)]
+    [InlineData("2026-12-01T13:00:00%2B01:00", "2026-12-01T12:00:00Z", 1)]
+    [InlineData("2026-12-02", "2026-12-03", 0)]
+    [InlineData("invalid", "2026-12-02", -1)]
+    public async Task Search_UsesInclusiveUtcCalendarDates(string start, string end, int count)
+    {
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<SelfHostedDbContext>();
+        db.KnowledgeItems.Add(new() { TenantId = TestTenantId, Title = "Calendartest",
+            CreatedAt = new DateTime(2026,12,1,12,0,0,DateTimeKind.Utc) });
+        await db.SaveChangesAsync();
+        var response = await _client.GetAsync($"/api/v1/search?q=calendartest&startDate={start}&endDate={end}");
+        if (count < 0) { Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode); return; }
+        response.EnsureSuccessStatusCode();
+        var body = await response.Content.ReadFromJsonAsync<JsonElement>();
+        Assert.Equal(count, body.GetProperty("items").GetArrayLength());
+    }
+
     [Fact]
     public async Task Search_ReturnsValidShape()
     {

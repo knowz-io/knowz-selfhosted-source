@@ -116,8 +116,23 @@ public sealed class EncryptedGraphPostgresTests
                 var updated = await files.UpdateAsync(Guid.Parse(archiveActor!.ActorId), write, SelfHostedSealedStore.PayloadRevision(original), null, CancellationToken.None); Assert.True(updated.Ok, updated.Error);
                 restarted.ChangeTracker.Clear();
                 var persisted = JsonSerializer.Deserialize<SealedFileRecord>(JsonSerializer.Serialize(await restarted.ShSealedFiles.AsNoTracking().SingleAsync()))!;
+                Assert.Equal(persisted.UpdatedAt, updated.Write!.Record.UpdatedAt);
                 Assert.Equal(SelfHostedSealedStore.PayloadRevision(persisted), updated.Revision);
-                Assert.True((await files.UpdateAsync(Guid.Parse(archiveActor.ActorId), write, updated.Revision!, null, CancellationToken.None)).Ok);
+                var stale = await files.UpdateAsync(Guid.Parse(archiveActor.ActorId), write, SelfHostedSealedStore.PayloadRevision(original), null, CancellationToken.None);
+                Assert.Equal(409, stale.Status);
+                var repeated = await files.UpdateAsync(Guid.Parse(archiveActor.ActorId), write, updated.Revision!, null, CancellationToken.None);
+                Assert.True(repeated.Ok, repeated.Error);
+
+                restarted.ChangeTracker.Clear();
+                using var binary = new MemoryStream(bytes.ToArray());
+                var binaryUpdate = await files.UpdateAsync(Guid.Parse(archiveActor.ActorId), write, repeated.Revision!, binary, CancellationToken.None);
+                Assert.True(binaryUpdate.Ok, binaryUpdate.Error);
+                restarted.ChangeTracker.Clear();
+                var next = await restarted.ShSealedFiles.AsNoTracking().SingleAsync(f => f.IsCurrentVersion);
+                Assert.Equal(original.Id, next.PreviousFileRecordId);
+                Assert.Equal(next.UpdatedAt, binaryUpdate.Write!.Record.UpdatedAt);
+                var current = JsonSerializer.Deserialize<SealedFileRecord>(JsonSerializer.Serialize(next))!;
+                Assert.Equal(SelfHostedSealedStore.PayloadRevision(current), binaryUpdate.Revision);
 
             }
         }

@@ -902,7 +902,7 @@ export const api = {
 
   // --- Enrichment Status ---
   getEnrichmentStatus: (knowledgeId: string) =>
-    request<{ status: string; updatedAt?: string }>(`/api/v1/knowledge/${knowledgeId}/enrichment-status`),
+    request<{ status: string; aiUnavailable?: boolean; updatedAt?: string }>(`/api/v1/knowledge/${knowledgeId}/enrichment-status`),
 
   // --- Knowledge Versioning ---
   getVersionHistory: (knowledgeId: string) =>

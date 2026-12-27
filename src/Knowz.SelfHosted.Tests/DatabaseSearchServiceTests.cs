@@ -34,6 +34,31 @@ public class DatabaseSearchServiceTests : IDisposable
         _db.Dispose();
     }
 
+    [Fact]
+    public async Task KeywordSearchHonorsDescendantsTagsAndLiteralTermsBeforeLimiting()
+    {
+        var parent = new Vault { TenantId = TenantId, Name = "Parent" };
+        var child = new Vault { TenantId = TenantId, Name = "Child", ParentVaultId = parent.Id };
+        var selected = new Knowledge { TenantId = TenantId, Title = "One_Thing", Content = "Apollo" };
+        var other = new Knowledge { TenantId = TenantId, Title = "One Thing Apollo Apollo" };
+        selected.Tags.Add(new Tag { TenantId = TenantId, Name = "space" });
+        _db.Vaults.AddRange(parent, child);
+        _db.KnowledgeItems.AddRange(selected, other);
+        _db.KnowledgeVaults.AddRange(
+            new KnowledgeVault { TenantId = TenantId, VaultId = child.Id, KnowledgeId = selected.Id },
+            new KnowledgeVault { TenantId = TenantId, VaultId = parent.Id, KnowledgeId = other.Id });
+        _db.VaultAncestors.Add(new VaultAncestor { AncestorVaultId = parent.Id, DescendantVaultId = child.Id, Depth = 1 });
+        await _db.SaveChangesAsync();
+
+        var result = Assert.Single(await _svc.HybridSearchAsync("apollo one_thing", vaultId: parent.Id,
+            tags: ["space"], maxResults: 1));
+        Assert.Equal(selected.Id, result.KnowledgeId);
+        Assert.Empty(await _svc.HybridSearchAsync("Apollo", vaultId: parent.Id, includeDescendants: false, tags: ["space"]));
+        Assert.Empty(await _svc.HybridSearchAsync("Apollo", tags: ["space", "missing"], requireAllTags: true));
+        Assert.Single(await _svc.HybridSearchAsync("One_Thing"));
+        Assert.Empty(await _svc.HybridSearchAsync("Apollo missing"));
+    }
+
     // --- Field-weighted scoring ---
 
     [Fact]

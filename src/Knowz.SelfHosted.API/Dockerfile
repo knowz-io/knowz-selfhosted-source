@@ -25,17 +25,22 @@ RUN mkdir -p local-packages
 
 # Copy project files for NuGet restore caching
 COPY ["src/Knowz.Core/Knowz.Core.csproj", "src/Knowz.Core/"]
+COPY ["src/Knowz.Core/packages.lock.json", "src/Knowz.Core/"]
 COPY ["src/Knowz.SelfHosted.Infrastructure/Knowz.SelfHosted.Infrastructure.csproj", "src/Knowz.SelfHosted.Infrastructure/"]
+COPY ["src/Knowz.SelfHosted.Infrastructure/packages.lock.json", "src/Knowz.SelfHosted.Infrastructure/"]
 COPY ["src/Knowz.SelfHosted.Application/Knowz.SelfHosted.Application.csproj", "src/Knowz.SelfHosted.Application/"]
+COPY ["src/Knowz.SelfHosted.Application/packages.lock.json", "src/Knowz.SelfHosted.Application/"]
 COPY ["src/Knowz.SelfHosted.API/Knowz.SelfHosted.API.csproj", "src/Knowz.SelfHosted.API/"]
+COPY ["src/Knowz.SelfHosted.API/packages.lock.json", "src/Knowz.SelfHosted.API/"]
 
 # Restore NuGet packages
-RUN dotnet restore "src/Knowz.SelfHosted.API/Knowz.SelfHosted.API.csproj"
+RUN dotnet restore "src/Knowz.SelfHosted.API/Knowz.SelfHosted.API.csproj" --locked-mode
 
 # Copy all source code and publish
 COPY . .
 WORKDIR "/source/src/Knowz.SelfHosted.API"
-RUN dotnet publish -c Release -o /app/publish --no-restore /p:UseAppHost=false
+RUN dotnet publish -c Release -o /app/publish --no-restore /p:UseAppHost=false /p:DebugType=none /p:DebugSymbols=false && \
+    find /app/publish -name '*.pdb' -delete
 
 # Final stage: Minimal runtime image
 FROM base AS final

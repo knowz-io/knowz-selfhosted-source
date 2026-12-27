@@ -270,7 +270,7 @@ public static class LegacySseEndpoints
             }
             catch (McpProxyException ex)
             {
-                var formatted = ProxyToolBackend.FormatProxyError(ex, method ?? "request", context.TraceIdentifier);
+                var formatted = McpTransportErrors.FormatProxyError(ex, method ?? "request", context.TraceIdentifier);
                 logger.LogWarning(
                     ex,
                     "Legacy SSE method {Method} failed with HTTP {StatusCode} (CorrelationId={CorrelationId}, ErrorCode={ErrorCode}, RetryAfter={RetryAfterSeconds}): {Error}",
@@ -295,7 +295,7 @@ public static class LegacySseEndpoints
             }
             catch (TimeoutException ex)
             {
-                var formatted = ProxyToolBackend.FormatTimeoutError(method ?? "request", context.TraceIdentifier);
+                var formatted = McpTransportErrors.FormatTimeoutError(method ?? "request", context.TraceIdentifier);
                 logger.LogError(ex, "Legacy SSE method {Method} timed out waiting for Knowz API", method ?? "(unknown)");
 
                 response = new
@@ -312,7 +312,7 @@ public static class LegacySseEndpoints
             }
             catch (HttpRequestException ex)
             {
-                var formatted = ProxyToolBackend.FormatUnreachableError(method ?? "request", context.TraceIdentifier);
+                var formatted = McpTransportErrors.FormatUnreachableError(method ?? "request", context.TraceIdentifier);
                 logger.LogError(ex, "Legacy SSE method {Method} failed because Knowz API was unreachable", method ?? "(unknown)");
 
                 response = new

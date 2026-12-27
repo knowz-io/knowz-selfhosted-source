@@ -17,13 +17,17 @@ RUN mkdir -p local-packages
 
 # Copy csproj files and restore dependencies (layer caching)
 COPY ["src/Knowz.Core/Knowz.Core.csproj", "src/Knowz.Core/"]
+COPY ["src/Knowz.Core/packages.lock.json", "src/Knowz.Core/"]
 COPY ["src/Knowz.MCP/Knowz.MCP.csproj", "src/Knowz.MCP/"]
-RUN dotnet restore "src/Knowz.MCP/Knowz.MCP.csproj"
+COPY ["src/Knowz.MCP/packages.lock.json", "src/Knowz.MCP/"]
+COPY ["src/Knowz.MCP/McpDependencies.props", "src/Knowz.MCP/"]
+RUN dotnet restore "src/Knowz.MCP/Knowz.MCP.csproj" --locked-mode
 
 # Copy all source code and publish
 COPY . .
 WORKDIR /source/src/Knowz.MCP
-RUN dotnet publish -c Release -o /app/publish --no-restore /p:UseAppHost=false
+RUN dotnet publish -c Release -o /app/publish --no-restore /p:UseAppHost=false /p:DebugType=none /p:DebugSymbols=false && \
+    find /app/publish -name '*.pdb' -delete
 
 # Final stage: Minimal runtime image
 FROM base AS final

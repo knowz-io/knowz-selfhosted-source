@@ -8,6 +8,21 @@ namespace Knowz.SelfHosted.Tests;
 
 public class SearchExtensionsTests
 {
+    [Theory]
+    [InlineData("gpt-5.4", "")]
+    [InlineData("gpt-5.2-chat", null)]
+    public void DefaultDeploymentNamesWithoutAnEndpointKeepKeywordSearch(string deployment, string? endpoint)
+    {
+        var config = BuildConfig(new Dictionary<string, string?>
+        {
+            ["AzureOpenAI:Endpoint"] = endpoint,
+            ["AzureOpenAI:DeploymentName"] = deployment,
+            ["AzureOpenAI:EmbeddingDeploymentName"] = "text-embedding-3-small"
+        });
+        var services = new ServiceCollection().AddSelfHostedSearch(config);
+        Assert.Equal(typeof(DatabaseSearchService), services.Single(d => d.ServiceType == typeof(ISearchService)).ImplementationType);
+    }
+
     [Fact]
     public void AddSelfHostedSearch_UsesInstallationVectorIndex_WhenPlatformEnabled()
     {

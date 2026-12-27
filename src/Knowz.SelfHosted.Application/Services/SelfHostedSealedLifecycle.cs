@@ -188,7 +188,9 @@ public partial class SelfHostedSealedStore
     private async Task<string?> ValidateWriteReferencesAsync(ShSealedKnowledge row, SealedItemWrite write, CancellationToken ct)
     {
         var vaults = await _db.KnowledgeVaults.Where(v => v.KnowledgeId == row.KnowledgeId).Select(v => v.VaultId).ToListAsync(ct);
-        var links = await _db.ShVaultCryptoContextLinks.Where(l => vaults.Contains(l.DestinationVaultId)).ToListAsync(ct);
+        // Primary selection uses ExecuteUpdateAsync. A link from import can still
+        // have the old writer in this context even after selection committed.
+        var links = await _db.ShVaultCryptoContextLinks.AsNoTracking().Where(l => vaults.Contains(l.DestinationVaultId)).ToListAsync(ct);
         var contextIds = links.Select(l => l.PortableCryptoContextId).ToList();
         var refs = write.PayloadKeyReferences ?? (await _db.ShPayloadKeyReferences.Where(r => r.OwnerKind == "knowledge" && r.OwnerId == row.KnowledgeId).AsNoTracking().ToListAsync(ct)).Select(Copy<PortablePayloadKeyReference>).ToList();
         var body = refs.SingleOrDefault(r => r.OwnerKind == "knowledge" && r.OwnerId == row.KnowledgeId && r.Role == "body");

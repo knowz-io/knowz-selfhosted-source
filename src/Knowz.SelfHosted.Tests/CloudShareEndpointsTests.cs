@@ -865,7 +865,7 @@ public class CloudShareEndpointsTests : IAsyncLifetime
         var (_, knowledgeId) = await SeedSharedItemAsync("files2026");
         var fileId = Guid.NewGuid();
         byte[] bytes = [0x89, 0x50, 0x4E, 0x47, 1, 2, 3];
-        var relayHasFile = false;
+        var downloadStatus = HttpStatusCode.NotFound;
         var ackAnswer = HttpStatusCode.OK;
         var acks = new List<(string[] All, string[] Files)>();
         _relayHandler.Responder = (req, body) =>
@@ -880,8 +880,13 @@ public class CloudShareEndpointsTests : IAsyncLifetime
             }
             if (path == $"/api/v1/cloud-relay/shares/files2026/contributions/{fileId}/file")
             {
-                if (!relayHasFile) return new HttpResponseMessage(HttpStatusCode.NotFound);
-                var answer = new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(bytes) };
+                var partial = downloadStatus == HttpStatusCode.PartialContent;
+                var answer = new HttpResponseMessage(downloadStatus)
+                {
+                    Content = new ByteArrayContent(partial ? bytes[..3] : bytes)
+                };
+                if (partial)
+                    answer.Content.Headers.ContentRange = new System.Net.Http.Headers.ContentRangeHeaderValue(0, 2, bytes.Length);
                 answer.Headers.Add("X-Knowz-Contribution-File", fileId.ToString("N"));
                 return answer;
             }
@@ -913,8 +918,13 @@ public class CloudShareEndpointsTests : IAsyncLifetime
         Assert.Equal(new PullCloudShareContributionsResponse(0, 0, 1), await PullAsync());
         Assert.Empty(acks);
 
+        // Content-Length describes the range, not the whole visitor file.
+        downloadStatus = HttpStatusCode.PartialContent;
+        Assert.Equal(new PullCloudShareContributionsResponse(0, 0, 1), await PullAsync());
+        Assert.Empty(acks);
+
         // Stored, but the confirmation is lost. The next pull confirms again and stores nothing more.
-        relayHasFile = true;
+        downloadStatus = HttpStatusCode.OK;
         ackAnswer = HttpStatusCode.ServiceUnavailable;
         await PullAsync(HttpStatusCode.BadGateway);
         ackAnswer = HttpStatusCode.OK;

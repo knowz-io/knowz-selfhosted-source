@@ -1,4 +1,5 @@
-using System.Data;
+using System.Data.Common;
+using Knowz.Core.Entities;
 using System.Globalization;
 using System.Text;
 using System.Text.Json;
@@ -8,7 +9,6 @@ using Knowz.SelfHosted.Infrastructure.Data;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
 using Npgsql;
-using NpgsqlTypes;
 
 namespace Knowz.SelfHosted.Infrastructure.Services;
 
@@ -18,10 +18,10 @@ namespace Knowz.SelfHosted.Infrastructure.Services;
 /// and stored locally in the database. Computes cosine similarity between the query
 /// embedding and chunk embeddings, then fuses with keyword scores.
 /// </summary>
-public class LocalVectorSearchService : ISearchService
+public class LocalVectorSearchService : ILocalSearchService
 {
     private readonly SelfHostedDbContext _db;
-    private readonly Guid _tenantId;
+    private readonly ITenantProvider _tenantProvider;
     private readonly ILogger<LocalVectorSearchService> _logger;
 
     internal const double VectorWeight = 0.7;
@@ -33,9 +33,14 @@ public class LocalVectorSearchService : ISearchService
         ILogger<LocalVectorSearchService> logger)
     {
         _db = db;
-        _tenantId = tenantProvider.TenantId;
+        _tenantProvider = tenantProvider;
         _logger = logger;
     }
+
+    private LocalSearchScope Scope { get; init; } = new();
+
+    public ISearchService WithScope(LocalSearchScope scope) =>
+        new LocalVectorSearchService(_db, _tenantProvider, _logger) { Scope = scope };
 
     public async Task<List<SearchResultItem>> HybridSearchAsync(
         string query,
@@ -54,215 +59,101 @@ public class LocalVectorSearchService : ISearchService
 
         try
         {
-            // Build base query for knowledge items (tenant-scoped via global query filter, excluding protected vaults)
-            var baseQuery = await PortableProcessingPolicy.AllowedOrdinaryKnowledgeAsync(_db, cancellationToken);
-
-            // Apply vault filter
-            if (vaultId.HasValue)
-            {
-                var vaultIds = new List<Guid> { vaultId.Value };
-
-                if (includeDescendants)
-                {
-                    var descendantIds = await _db.VaultAncestors
-                        .Where(va => va.AncestorVaultId == vaultId.Value)
-                        .Select(va => va.DescendantVaultId)
-                        .ToListAsync(cancellationToken);
-                    vaultIds.AddRange(descendantIds);
-                }
-
-                var knowledgeIdsInVaults = _db.KnowledgeVaults
-                    .Where(kv => vaultIds.Contains(kv.VaultId))
-                    .Select(kv => kv.KnowledgeId);
-
-                baseQuery = baseQuery.Where(k => knowledgeIdsInVaults.Contains(k.Id));
-            }
-
-            // Apply tag filter
-            var tagList = tags?.ToList();
-            if (tagList is { Count: > 0 })
-            {
-                if (requireAllTags)
-                {
-                    foreach (var tagName in tagList)
-                    {
-                        baseQuery = baseQuery.Where(k =>
-                            k.Tags.Any(t => t.Name == tagName));
-                    }
-                }
-                else
-                {
-                    baseQuery = baseQuery.Where(k =>
-                        k.Tags.Any(t => tagList.Contains(t.Name)));
-                }
-            }
-
-            // Apply date filters
-            if (startDate.HasValue)
-                baseQuery = baseQuery.Where(k => k.CreatedAt >= startDate.Value);
-
-            if (endDate.HasValue)
-                baseQuery = baseQuery.Where(k => k.CreatedAt <= endDate.Value);
-
-            // Get matching knowledge item IDs
-            var knowledgeIds = await baseQuery
-                .Select(k => k.Id)
-                .ToListAsync(cancellationToken);
-
-            if (knowledgeIds.Count == 0)
-                return new List<SearchResultItem>();
-
-            // Load chunks for matching knowledge items (include ContextSummary for keyword scoring)
-            var chunks = await _db.ContentChunks
-                .Where(c => knowledgeIds.Contains(c.KnowledgeId))
-                .Select(c => new
-                {
-                    c.KnowledgeId,
-                    c.Content,
-                    c.EmbeddingVectorJson,
-                    c.Position,
-                    c.ContextSummary
-                })
-                .ToListAsync(cancellationToken);
-
-            // Load knowledge item metadata for results
-            // FEAT_SelfHostedTemporalAwareness: also project UpdatedAt
-            // FEAT_SelfHostedRetrievalPolicy: also project BriefSummary for field-weighted scoring
-            var knowledgeItems = await baseQuery
-                .Select(k => new
-                {
-                    k.Id,
-                    k.Title,
-                    k.Content,
-                    k.Summary,
-                    k.BriefSummary,
-                    k.FilePath,
-                    k.CreatedAt,
-                    k.UpdatedAt
-                })
-                .ToListAsync(cancellationToken);
-
-            var knowledgeMap = knowledgeItems.ToDictionary(k => k.Id);
-
-            // Aggregate best ContextSummary per knowledge item from chunks
-            var contextSummaryMap = chunks
-                .Where(c => c.ContextSummary != null)
-                .GroupBy(c => c.KnowledgeId)
-                .ToDictionary(
-                    g => g.Key,
-                    g => string.Join(" ", g.Select(c => c.ContextSummary)));
-
-            // Score each knowledge item using vector similarity + keyword matching
-            var scoredResults = new Dictionary<Guid, (double VectorScore, double KeywordScore)>();
-
-            foreach (var item in knowledgeItems)
-            {
-                contextSummaryMap.TryGetValue(item.Id, out var contextSummary);
-                var keywordScore = ComputeFieldWeightedScore(item.Title, item.Summary, item.Content, contextSummary, query,
-                    briefSummary: item.BriefSummary);
-                scoredResults[item.Id] = (0.0, keywordScore);
-            }
-
-            // Prefer pgvector ANN when the provider is Postgres and a query vector is present.
-            // Failures / empty ranks fall back to in-process JSON cosine (not keyword-only).
-            var rankedByPgvector = false;
-            if (queryEmbedding != null
-                && string.Equals(_db.Database.ProviderName, "Npgsql.EntityFrameworkCore.PostgreSQL", StringComparison.Ordinal))
+            var baseQuery = await Scope.CandidatesAsync(_db, vaultId, includeDescendants, tags, requireAllTags,
+                startDate, endDate, cancellationToken);
+            if (_db.Database.IsNpgsql())
             {
                 try
                 {
-                    rankedByPgvector = await TryApplyPgvectorRanksAsync(
-                        knowledgeIds, queryEmbedding, scoredResults, cancellationToken);
+                    var ranked = await PostgresLocalSearch.RankAsync(_db, baseQuery, query, queryEmbedding,
+                        hybrid: true, maxResults, Scope, cancellationToken);
+                    if (ranked != null) return ranked;
                 }
-                catch (Exception ex)
+                catch (PostgresException ex) when (ex.SqlState is "42703" or "42704" or "42883" or "22000")
                 {
-                    _logger.LogWarning(ex,
-                        "pgvector rank failed for query '{Query}' (tenant {TenantId}); falling back to JSON cosine",
-                        query, _tenantId);
-                    rankedByPgvector = false;
+                    _logger.LogWarning("Vector index unavailable ({SqlState}), using JSON embeddings", ex.SqlState);
                 }
             }
 
-            // Compute vector scores from chunks (only those with embeddings)
-            if (!rankedByPgvector && queryEmbedding != null && chunks.Count > 0)
-            {
-                foreach (var chunk in chunks.Where(c => c.EmbeddingVectorJson != null))
-                {
-                    float[]? chunkEmbedding;
-                    try
-                    {
-                        chunkEmbedding = JsonSerializer.Deserialize<float[]>(chunk.EmbeddingVectorJson!);
-                    }
-                    catch (JsonException)
-                    {
-                        continue;
-                    }
-
-                    if (chunkEmbedding == null)
-                        continue;
-
-                    var similarity = CosineSimilarity(queryEmbedding, chunkEmbedding);
-
-                    // Keep the best chunk score per knowledge item
-                    if (scoredResults.TryGetValue(chunk.KnowledgeId, out var existing))
-                    {
-                        if (similarity > existing.VectorScore)
-                        {
-                            scoredResults[chunk.KnowledgeId] = (similarity, existing.KeywordScore);
-                        }
-                    }
-                }
-            }
-
-            // Fuse scores and build results
-            var results = scoredResults
-                .Where(kvp => knowledgeMap.ContainsKey(kvp.Key))
-                .Select(kvp =>
-                {
-                    var item = knowledgeMap[kvp.Key];
-                    var (vectorScore, keywordScore) = kvp.Value;
-
-                    // If we have vector scores, use weighted fusion. Otherwise, keyword only.
-                    var hasVector = queryEmbedding != null && vectorScore > 0;
-                    var fusedScore = hasVector
-                        ? (vectorScore * VectorWeight) + (keywordScore * KeywordWeight)
-                        : keywordScore;
-
-                    return new SearchResultItem
-                    {
-                        KnowledgeId = item.Id,
-                        Title = item.Title,
-                        Content = item.Content,
-                        Summary = item.Summary,
-                        FilePath = item.FilePath,
-                        Score = fusedScore,
-                        Highlights = new List<string>(),
-                        Tags = new List<string>(),
-                        CreatedAt = item.CreatedAt,
-                        UpdatedAt = item.UpdatedAt,
-                    };
-                })
-                .Where(r => r.Score > 0)
-                .OrderByDescending(r => r.Score)
-                .Take(maxResults)
-                .ToList();
-
-            _logger.LogInformation(
-                "Local vector search returned {Count} results for query '{Query}' (tenant {TenantId}, {ChunkCount} chunks scored)",
-                results.Count, query, _tenantId, chunks.Count);
-
-            return results;
+            return await RankLegacyAsync(baseQuery, query, queryEmbedding, maxResults, cancellationToken);
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            _logger.LogWarning(ex,
-                "Local vector search failed for query '{Query}' (tenant {TenantId}), falling back to keyword search",
-                query, _tenantId);
-
-            // Fallback to keyword-only search on failure
+            _logger.LogWarning(ex, "Local vector search failed for tenant {TenantId}, falling back to keyword search",
+                _tenantProvider.TenantId);
             return await KeywordOnlySearchAsync(query, vaultId, includeDescendants,
                 tags, requireAllTags, startDate, endDate, maxResults, cancellationToken);
         }
+    }
+
+    // Older installations and the in-memory provider may have only JSON vectors. Keep just one
+    // page of candidate metadata, stream chunk vectors, and retain only the global top results.
+    private async Task<List<SearchResultItem>> RankLegacyAsync(IQueryable<Knowledge> candidates,
+        string query, float[]? vector, int limit, CancellationToken ct)
+    {
+        if (limit <= 0) return [];
+        const int pageSize = 64;
+        Guid? after = null;
+        var best = new List<(Guid KnowledgeId, double Score)>();
+        while (true)
+        {
+            var page = await (after is Guid last ? candidates.Where(k => k.Id.CompareTo(last) > 0) : candidates)
+                .OrderBy(k => k.Id).Take(pageSize)
+                .Select(k => new { k.Id, k.Title, k.Content, k.Summary, k.BriefSummary }).ToListAsync(ct);
+            if (page.Count == 0) break;
+            var ids = page.Select(k => k.Id).ToArray();
+            var scores = new Dictionary<Guid, double>();
+            var contexts = new Dictionary<Guid, StringBuilder>();
+            var chunks = _db.ContentChunks.Where(c => ids.Contains(c.KnowledgeId))
+                .OrderBy(c => c.KnowledgeId).ThenBy(c => c.Position).ThenBy(c => c.Id)
+                .Select(c => new { c.KnowledgeId, c.ContextSummary, c.EmbeddingVectorJson });
+            await foreach (var chunk in chunks.AsAsyncEnumerable().WithCancellation(ct))
+            {
+                if (chunk.ContextSummary is { } context)
+                {
+                    if (!contexts.TryGetValue(chunk.KnowledgeId, out var text))
+                        contexts.Add(chunk.KnowledgeId, text = new StringBuilder());
+                    else text.Append(' ');
+                    text.Append(context);
+                }
+                if (vector == null || chunk.EmbeddingVectorJson == null) continue;
+                try
+                {
+                    if (JsonSerializer.Deserialize<float[]>(chunk.EmbeddingVectorJson) is not { } values) continue;
+                    var similarity = CosineSimilarity(vector, values);
+                    if (similarity > scores.GetValueOrDefault(chunk.KnowledgeId))
+                        scores[chunk.KnowledgeId] = similarity;
+                }
+                catch (JsonException) { /* An unreadable vector can still match by keyword. */ }
+            }
+            var attachments = new Dictionary<Guid, StringBuilder>();
+            var files = LocalSearchScope.TextAttachments(_db)
+                .Where(a => ids.Contains(a.KnowledgeId!.Value))
+                .OrderBy(a => a.FileRecordId)
+                .Select(a => new { Id = a.KnowledgeId!.Value, Text = a.FileRecord.ExtractedText });
+            await foreach (var file in files.AsAsyncEnumerable().WithCancellation(ct))
+            {
+                if (!attachments.TryGetValue(file.Id, out var context))
+                    attachments[file.Id] = context = new StringBuilder();
+                else context.Append(' ');
+                context.Append(file.Text);
+            }
+            foreach (var item in page)
+            {
+                var keyword = ComputeFieldWeightedScore(item.Title, item.Summary, item.Content,
+                    contexts.GetValueOrDefault(item.Id)?.ToString(), query, item.BriefSummary,
+                    attachments.GetValueOrDefault(item.Id)?.ToString());
+                var similarity = scores.GetValueOrDefault(item.Id);
+                var score = similarity > 0 ? similarity * VectorWeight + keyword * KeywordWeight : keyword;
+                if (score <= 0) continue;
+                best.Add((item.Id, score));
+            }
+            best = best.OrderByDescending(r => r.Score).ThenBy(r => r.KnowledgeId).Take(limit).ToList();
+            if (page.Count < pageSize) break;
+            after = page[^1].Id;
+        }
+        return await PostgresLocalSearch.HydrateAsync(_db, candidates,
+            best.ToDictionary(r => r.KnowledgeId, r => r.Score), true, Scope, ct);
     }
 
     public Task IndexDocumentAsync(
@@ -301,63 +192,27 @@ public class LocalVectorSearchService : ISearchService
         return Task.CompletedTask;
     }
 
-    /// <summary>
-    /// Ranks already-filtered knowledge IDs with pgvector cosine distance and writes
-    /// similarity = 1 - distance into <paramref name="scoredResults"/>. Returns false
-    /// when no rows are returned so the caller can fall back to JSON cosine.
-    /// </summary>
-    private async Task<bool> TryApplyPgvectorRanksAsync(
-        IReadOnlyCollection<Guid> knowledgeIds,
-        float[] queryEmbedding,
-        Dictionary<Guid, (double VectorScore, double KeywordScore)> scoredResults,
-        CancellationToken cancellationToken)
+    internal static async Task<(Dictionary<Guid, double> Winners, bool MissingVectors)> RankKnowledgeIdsSqlAsync(
+        SelfHostedDbContext db, DbCommand command, CancellationToken ct)
     {
-        if (knowledgeIds.Count == 0)
-            return false;
-
-        var connection = _db.Database.GetDbConnection();
-        var openedHere = false;
-        if (connection.State != ConnectionState.Open)
-        {
-            await connection.OpenAsync(cancellationToken);
-            openedHere = true;
-        }
-
+        var winners = new Dictionary<Guid, double>();
+        var missingVectors = false;
+        await db.Database.OpenConnectionAsync(ct);
         try
         {
-            await using var command = connection.CreateCommand();
-            command.CommandText = SelfHostedPgvectorDdl.RankKnowledgeIdsSql(queryEmbedding.Length);
-            command.Parameters.Add(new NpgsqlParameter("qvec", FormatPgvectorLiteral(queryEmbedding)));
-            command.Parameters.Add(new NpgsqlParameter("ids", NpgsqlDbType.Array | NpgsqlDbType.Uuid)
+            await using var reader = await command.ExecuteReaderAsync(ct);
+            while (await reader.ReadAsync(ct))
             {
-                Value = knowledgeIds as Guid[] ?? knowledgeIds.ToArray()
-            });
-
-            await using var reader = await command.ExecuteReaderAsync(cancellationToken);
-            var idOrdinal = reader.GetOrdinal("KnowledgeId");
-            var distanceOrdinal = reader.GetOrdinal("Distance");
-            var applied = false;
-
-            while (await reader.ReadAsync(cancellationToken))
-            {
-                if (reader.IsDBNull(idOrdinal) || reader.IsDBNull(distanceOrdinal))
-                    continue;
-
-                var id = reader.GetGuid(idOrdinal);
-                var distance = Convert.ToDouble(reader.GetValue(distanceOrdinal), CultureInfo.InvariantCulture);
-                var similarity = 1.0 - distance;
-                if (scoredResults.TryGetValue(id, out var existing) && similarity > existing.VectorScore)
-                    scoredResults[id] = (similarity, existing.KeywordScore);
-                applied = true;
+                if (!reader.IsDBNull(0)) winners.Add(reader.GetGuid(0), reader.GetDouble(1));
+                missingVectors = reader.GetBoolean(2);
             }
-
-            return applied;
         }
         finally
         {
-            if (openedHere && connection.State == ConnectionState.Open)
-                await connection.CloseAsync();
+            await db.Database.CloseConnectionAsync();
         }
+
+        return (winners, missingVectors);
     }
 
     internal static string FormatPgvectorLiteral(float[] values)
@@ -405,11 +260,11 @@ public class LocalVectorSearchService : ISearchService
     /// Computes a term-frequency field-weighted score.
     /// Splits query into terms, counts occurrences per field, normalizes by field length,
     /// applies field boost weights, and averages across terms.
-    /// Field boosts: title=3.0, content=2.5, briefSummary=2.5, summary=2.0, contextSummary=1.5.
+    /// Field boosts: title=3.0, content=2.5, briefSummary=2.5, summary=2.0, contextSummary=1.5, attachmentText=1.5.
     /// </summary>
     internal static double ComputeFieldWeightedScore(
         string title, string? summary, string content, string? contextSummary, string query,
-        string? briefSummary = null)
+        string? briefSummary = null, string? attachmentText = null)
     {
         if (string.IsNullOrWhiteSpace(query))
             return 0.0;
@@ -429,6 +284,7 @@ public class LocalVectorSearchService : ISearchService
             termScore += ComputeFieldTermScore(briefSummary, term, 2.5);
             termScore += ComputeFieldTermScore(summary, term, 2.0);
             termScore += ComputeFieldTermScore(contextSummary, term, 1.5);
+            termScore += ComputeFieldTermScore(attachmentText, term, 1.5);
             totalScore += termScore;
         }
 
@@ -477,84 +333,9 @@ public class LocalVectorSearchService : ISearchService
         int maxResults,
         CancellationToken cancellationToken)
     {
-        var terms = query.Split(' ', StringSplitOptions.RemoveEmptyEntries);
-        if (terms.Length == 0)
-            return new List<SearchResultItem>();
-
-        var baseQuery = await PortableProcessingPolicy.AllowedOrdinaryKnowledgeAsync(_db, cancellationToken);
-        foreach (var term in terms)
-        {
-            var pattern = $"%{term}%";
-            baseQuery = baseQuery.Where(k =>
-                EF.Functions.Like(k.Title, pattern) ||
-                EF.Functions.Like(k.Content, pattern) ||
-                (k.Summary != null && EF.Functions.Like(k.Summary, pattern)) ||
-                (k.BriefSummary != null && EF.Functions.Like(k.BriefSummary, pattern)));
-        }
-
-        if (vaultId.HasValue)
-        {
-            var vaultIds = new List<Guid> { vaultId.Value };
-
-            if (includeDescendants)
-            {
-                var descendantIds = await _db.VaultAncestors
-                    .Where(va => va.AncestorVaultId == vaultId.Value)
-                    .Select(va => va.DescendantVaultId)
-                    .ToListAsync(cancellationToken);
-                vaultIds.AddRange(descendantIds);
-            }
-
-            var knowledgeIdsInVaults = _db.KnowledgeVaults
-                .Where(kv => vaultIds.Contains(kv.VaultId))
-                .Select(kv => kv.KnowledgeId);
-
-            baseQuery = baseQuery.Where(k => knowledgeIdsInVaults.Contains(k.Id));
-        }
-
-        var tagList = tags?.ToList();
-        if (tagList is { Count: > 0 })
-        {
-            if (requireAllTags)
-            {
-                foreach (var tagName in tagList)
-                    baseQuery = baseQuery.Where(k => k.Tags.Any(t => t.Name == tagName));
-            }
-            else
-            {
-                baseQuery = baseQuery.Where(k => k.Tags.Any(t => tagList.Contains(t.Name)));
-            }
-        }
-
-        if (startDate.HasValue)
-            baseQuery = baseQuery.Where(k => k.CreatedAt >= startDate.Value);
-        if (endDate.HasValue)
-            baseQuery = baseQuery.Where(k => k.CreatedAt <= endDate.Value);
-
-        var items = await baseQuery
-            .Select(k => new { k.Id, k.Title, k.Content, k.Summary, k.BriefSummary, k.FilePath, k.CreatedAt, k.UpdatedAt })
-            .ToListAsync(cancellationToken);
-
-        return items.Select(k =>
-            {
-                var score = ComputeFieldWeightedScore(k.Title, k.Summary, k.Content, null, query,
-                    briefSummary: k.BriefSummary);
-                return new SearchResultItem
-                {
-                    KnowledgeId = k.Id,
-                    Title = k.Title,
-                    Content = k.Content,
-                    Summary = k.Summary,
-                    FilePath = k.FilePath,
-                    Score = score,
-                    Highlights = new List<string>(),
-                    Tags = new List<string>(),
-                    CreatedAt = k.CreatedAt,
-                    UpdatedAt = k.UpdatedAt,
-                };
-            })
-            .OrderByDescending(r => r.Score)
-            .Take(maxResults)
-            .ToList();
+        var fallback = new DatabaseSearchService(_db,
+            Microsoft.Extensions.Logging.Abstractions.NullLogger<DatabaseSearchService>.Instance);
+        return await fallback.WithScope(Scope).HybridSearchAsync(query, null, vaultId, includeDescendants,
+            tags, requireAllTags, startDate, endDate, maxResults, cancellationToken);
     }
 }

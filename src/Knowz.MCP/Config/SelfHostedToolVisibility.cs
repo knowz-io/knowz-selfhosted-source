@@ -8,19 +8,16 @@ namespace Knowz.MCP.Config;
 /// <summary>
 /// The self-hosted MCP tool contract (spec: MCP_SelfHostedToolContract).
 ///
-/// Knowz.MCP is ONE binary shared by hosted MCP (api.knowz.io) and the self-hosted edition; only
-/// <c>MCP:BackendMode</c> differs. Everything in this class is inert unless that key says
-/// "selfhosted". Read by the Program.cs registration filter, by SelfHostedToolBackend's call-time
-/// guard, and by the coverage-guard tests. Nothing else may hard-code these names.
+/// Standalone builds contain only supported tool definitions. The reserved
+/// identifiers below also give old clients a stable error for cached calls.
+/// The private build can select this subset for compatibility tests.
 /// </summary>
 public static class SelfHostedToolVisibility
 {
     public const string SelfHostedMode = "selfhosted";
 
     /// <summary>
-    /// Tools with no working self-hosted implementation. Frozen by
-    /// adding or removing a name is a spec
-    /// change (and must move the README list in the same commit — DEBT-4).
+    /// Compatibility names only. No implementations are registered for them here.
     /// </summary>
     public static readonly IReadOnlySet<string> HiddenTools = new HashSet<string>(StringComparer.Ordinal)
     {

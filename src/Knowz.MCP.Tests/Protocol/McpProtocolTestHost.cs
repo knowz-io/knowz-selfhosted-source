@@ -14,12 +14,16 @@ using Microsoft.Extensions.DependencyInjection.Extensions;
 namespace Knowz.MCP.Tests.Protocol;
 
 /// <summary>
-/// Boots the real Knowz.MCP <c>Program</c> in-process (proxy mode, no Redis) with a recording tool
+/// Boots the real Knowz.MCP <c>Program</c> in-process (no Redis) with a recording tool
 /// backend, so the Streamable HTTP endpoint can be driven exactly as an MCP client would drive it.
 /// </summary>
 public class McpProtocolTestHost : WebApplicationFactory<Program>
 {
+#if HOSTED_MCP
     protected virtual string BackendMode => "proxy";
+#else
+    protected virtual string BackendMode => "selfhosted";
+#endif
 
     public const string ApiKey = "kz_test_protocol_0123456789abcdef";
 
