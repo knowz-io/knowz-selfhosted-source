@@ -156,3 +156,11 @@ curl -s "https://<your-search>.search.windows.net/indexes/knowledge?api-version=
 Expected output: `{"name":"contentVector","dimensions":1536}` (or `3072` if you switched).
 
 The post-deploy smoke script (`selfhosted/scripts/post-deploy-smoke.sh`) exercises this end-to-end via its semantic-search step — a dim mismatch manifests as "seed content not found", failing the smoke loudly.
+
+## Network access when moving to the loopback Compose kit
+
+The updated PostgreSQL Compose files bind web, API and MCP to 127.0.0.1 by default. Check the Compose file installed by your CLI before upgrading. Older kits may publish on every interface. PostgreSQL stays inside the Compose network.
+
+For local use, open the web address printed by setup. For a reverse proxy on the same machine, keep the loopback default. If another machine must reach a service directly, set `KNOWZ_BIND_ADDRESS` in the instance environment to the host's specific LAN IPv4 address before recreating the containers. This publishes all three services on that interface. Restrict inbound access and use TLS. Include the intended hostname plus `localhost;127.0.0.1;[::1];api;mcp` in `ALLOWED_HOSTS`. Check access from the intended client and verify published ports with `docker compose ps`.
+
+For CLI-managed installations, run `knowz up --edition selfhosted --name <name>` after setting, changing or removing the override. Omit `--name <name>` for the default installation. The CLI rewrites the published addresses and keeps loopback available alongside a specific LAN address. Simply restarting the generated Compose file preserves the previous binding. For manual Compose installations, recreate the services with the updated environment. To return to local-only access, remove the override, repeat the appropriate step and confirm only loopback is published. Keep the existing volumes.

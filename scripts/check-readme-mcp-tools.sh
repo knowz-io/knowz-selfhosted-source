@@ -3,7 +3,7 @@
 #
 # Contract (DOC_SelfHostedLimitedEditionContract VERIFY-D3/D4/D6):
 #   advertised = every [McpServerTool] name in src/Knowz.MCP/Tools/KnowzProxyTools.cs
-#                minus the frozen runtime SelfHostedToolVisibility.HiddenTools set.
+#                with no overlap with reserved compatibility names.
 # The prose count in the README must equal the number of advertised rows.
 # Exit 0 on exact match; non-zero with the symmetric difference printed otherwise.
 set -uo pipefail
@@ -12,7 +12,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 TOOLS_SRC="$ROOT/src/Knowz.MCP/Tools/KnowzProxyTools.cs"
 README="$ROOT/README.md"
 VISIBILITY_SRC="$ROOT/src/Knowz.MCP/Config/SelfHostedToolVisibility.cs"
-EXPECTED_DECLARED_COUNT=53
+EXPECTED_DECLARED_COUNT=26
 EXPECTED_HIDDEN_COUNT=27
 
 fail=0
@@ -42,13 +42,13 @@ if [ "$declared_count" -ne "$EXPECTED_DECLARED_COUNT" ]; then
   echo "      hidden set if the new tool cannot run self-hosted, then bump EXPECTED_DECLARED_COUNT." >&2
 fi
 
-# 2. Hidden set must match the reviewed contract count and every name must exist in source.
+# 2. Hidden set must match the reviewed contract count and no name may exist in source.
 if [ "${#HIDDEN[@]}" -ne "$EXPECTED_HIDDEN_COUNT" ]; then
   err "hidden set has ${#HIDDEN[@]} entries, expected $EXPECTED_HIDDEN_COUNT reviewed names."
 fi
 printf '%s\n' "${HIDDEN[@]}" | sort -u > "$tmp/hidden"
 while read -r h; do
-  grep -qx "$h" "$tmp/declared" || err "hidden tool '$h' is not declared in KnowzProxyTools.cs."
+  grep -qx "$h" "$tmp/declared" && err "hidden tool '$h' is declared in KnowzProxyTools.cs."
 done < "$tmp/hidden"
 
 # 3. Expected advertised set = declared - hidden.
@@ -105,6 +105,6 @@ if grep -q 'Collaboration & tasks' "$README"; then
 fi
 
 if [ "$fail" -eq 0 ]; then
-  echo "OK: README advertises exactly $actual_count of $declared_count MCP tools (${#HIDDEN[@]} hidden)."
+  echo "OK: README advertises exactly $actual_count of $declared_count MCP tools (${#HIDDEN[@]} reserved names outside this build)."
 fi
 exit "$fail"

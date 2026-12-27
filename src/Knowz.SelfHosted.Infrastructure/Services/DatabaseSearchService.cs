@@ -8,10 +8,10 @@ namespace Knowz.SelfHosted.Infrastructure.Services;
 
 /// <summary>
 /// Database-driven search fallback when Azure AI Search is not configured.
-/// Uses SQL LIKE queries against title, content, and summary columns.
+/// Ranks ordinary, accessible items in PostgreSQL.
 /// No vector/semantic search — just keyword matching with relevance scoring.
 /// </summary>
-public class DatabaseSearchService : ISearchService
+public class DatabaseSearchService : ILocalSearchService
 {
     private readonly SelfHostedDbContext _db;
     private readonly ILogger<DatabaseSearchService> _logger;
@@ -21,6 +21,11 @@ public class DatabaseSearchService : ISearchService
         _db = db;
         _logger = logger;
     }
+
+    private LocalSearchScope Scope { get; init; } = new();
+
+    public ISearchService WithScope(LocalSearchScope scope) =>
+        new DatabaseSearchService(_db, _logger) { Scope = scope };
 
     public async Task<List<SearchResultItem>> HybridSearchAsync(
         string query,
@@ -37,33 +42,25 @@ public class DatabaseSearchService : ISearchService
         if (string.IsNullOrWhiteSpace(query))
             return [];
 
-        var terms = query.Split(' ', StringSplitOptions.RemoveEmptyEntries);
-
-        // Match any term in any field (OR across terms, OR across fields)
-        var dbQuery = await PortableProcessingPolicy.AllowedOrdinaryKnowledgeAsync(_db, cancellationToken);
-        foreach (var term in terms)
+        var baseQuery = await Scope.CandidatesAsync(_db, vaultId, includeDescendants, tags, requireAllTags,
+            startDate, endDate, cancellationToken);
+        if (_db.Database.IsNpgsql())
+            return await PostgresLocalSearch.RankAsync(_db, baseQuery, query, null,
+                hybrid: false, maxResults, Scope, cancellationToken) ?? [];
+        var attachments = LocalSearchScope.TextAttachments(_db);
+        // Literal, case-insensitive AND across terms, OR across fields.
+        foreach (var term in query.ToLowerInvariant().Split(' ', StringSplitOptions.RemoveEmptyEntries))
         {
-            var pattern = $"%{term}%";
-            dbQuery = dbQuery.Where(k =>
-                EF.Functions.Like(k.Title, pattern)
-                || (k.Content != null && EF.Functions.Like(k.Content, pattern))
-                || (k.Summary != null && EF.Functions.Like(k.Summary, pattern))
-                || (k.BriefSummary != null && EF.Functions.Like(k.BriefSummary, pattern)));
+            baseQuery = baseQuery.Where(k =>
+                k.Title.ToLower().Contains(term) || (k.Content != null && k.Content.ToLower().Contains(term)) ||
+                (k.Summary != null && k.Summary.ToLower().Contains(term)) ||
+                (k.BriefSummary != null && k.BriefSummary.ToLower().Contains(term)) ||
+                attachments.Any(a => a.KnowledgeId == k.Id && a.FileRecord.ExtractedText!.ToLower().Contains(term)) ||
+                _db.ContentChunks.Any(c => c.KnowledgeId == k.Id &&
+                    c.ContextSummary != null && c.ContextSummary.ToLower().Contains(term)));
         }
 
-        if (vaultId.HasValue)
-        {
-            dbQuery = dbQuery.Where(k =>
-                _db.KnowledgeVaults.Any(kv => kv.KnowledgeId == k.Id && kv.VaultId == vaultId.Value));
-        }
-
-        if (startDate.HasValue)
-            dbQuery = dbQuery.Where(k => k.CreatedAt >= startDate.Value);
-
-        if (endDate.HasValue)
-            dbQuery = dbQuery.Where(k => k.CreatedAt <= endDate.Value);
-
-        var items = await dbQuery
+        var items = await baseQuery
             .Select(k => new
             {
                 k.Id,
@@ -105,7 +102,7 @@ public class DatabaseSearchService : ISearchService
                 UpdatedAt = r.UpdatedAt,
             };
         })
-        .OrderByDescending(r => r.Score)
+        .OrderByDescending(r => r.Score).ThenBy(r => r.KnowledgeId)
         .Take(maxResults)
         .ToList();
     }

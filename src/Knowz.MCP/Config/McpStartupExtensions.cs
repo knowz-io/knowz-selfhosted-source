@@ -11,7 +11,7 @@ public static class McpStartupExtensions
 {
     /// <summary>
     /// Registers backend services based on MCP:BackendMode configuration.
-    /// "proxy" (default): forwards tool calls to Knowz Platform API via McpApiProxyService.
+    /// Only the hosted build includes the "proxy" backend.
     /// "selfhosted": maps tool calls to individual self-hosted REST API endpoints.
     /// Call this after AddMcpServer() and before Build().
     /// </summary>
@@ -25,20 +25,18 @@ public static class McpStartupExtensions
 
         services.AddHostedConnectorCallbackPolicy(configuration);
 
-        var backendMode = configuration["MCP:BackendMode"] ?? "proxy";
-
-        if (backendMode.Equals("selfhosted", StringComparison.OrdinalIgnoreCase))
+#if HOSTED_MCP
+        if (!SelfHostedToolVisibility.IsSelfHosted(configuration))
         {
-            // Self-hosted mode: map tools directly to REST API endpoints
-            services.AddScoped<IToolBackend, SelfHostedToolBackend>();
-        }
-        else
-        {
-            // Proxy mode (default): forward all tool calls through McpApiProxyService
             services.AddScoped<IMcpApiProxyService, McpApiProxyService>();
             services.AddScoped<IToolBackend, ProxyToolBackend>();
+            return services;
         }
-
+#else
+        if (!SelfHostedToolVisibility.IsSelfHosted(configuration))
+            throw new InvalidOperationException("This build supports only the selfhosted backend.");
+#endif
+        services.AddScoped<IToolBackend, SelfHostedToolBackend>();
         return services;
     }
 

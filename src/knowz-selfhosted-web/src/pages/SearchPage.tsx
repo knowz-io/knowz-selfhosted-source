@@ -7,7 +7,10 @@ import { Search, SlidersHorizontal, X, MessageCircleQuestion } from 'lucide-reac
 import AskPage from './AskPage'
 import SurfaceCard from '../components/ui/SurfaceCard'
 
-const KNOWLEDGE_TYPES = ['Note', 'Document', 'Email', 'Image', 'Audio', 'Video', 'Code', 'Link', 'MeetingMinutes']
+const KNOWLEDGE_TYPES = [
+  'Note', 'Document', 'File', 'Image', 'Audio', 'Video', 'Code', 'Link', 'Transcript',
+  'QuestionAnswer', 'Journal', 'Prompt', 'CommitHistory', 'Commit',
+]
 
 export default function SearchPage() {
   const [searchParams, setSearchParams] = useSearchParams()
@@ -39,7 +42,7 @@ export default function SearchPage() {
   })
 
   useEffect(() => {
-    if (mode !== 'search') return
+    if (mode !== 'search' || inputValue === queryParam) return
     const timer = setTimeout(() => {
       const params = new URLSearchParams(searchParams)
       if (inputValue) {
@@ -50,7 +53,7 @@ export default function SearchPage() {
       setSearchParams(params, { replace: true })
     }, 300)
     return () => clearTimeout(timer)
-  }, [inputValue, searchParams, setSearchParams, mode])
+  }, [inputValue, queryParam, searchParams, setSearchParams, mode])
 
   const updateFilter = (key: string, value: string) => {
     const params = new URLSearchParams(searchParams)
@@ -270,18 +273,15 @@ export default function SearchPage() {
                   className="block"
                 >
                   <SurfaceCard className="p-5 transition-all duration-200 hover:-translate-y-0.5 hover:bg-card">
-                    <div className="mb-2 flex items-center gap-2">
-                      <h3 className="font-semibold">{result.title}</h3>
+                    <div className="mb-2 flex flex-wrap items-center gap-2">
+                      <h3 className="min-w-0 break-words font-semibold">{result.title}</h3>
                       {result.knowledgeType && (
                         <span className="rounded-full bg-muted px-2 py-0.5 text-xs text-muted-foreground">
                           {result.knowledgeType}
                         </span>
                       )}
-                      <span className="ml-auto text-xs text-muted-foreground">
-                        {Math.round(result.score * 100)}%
-                      </span>
                     </div>
-                    <p className="line-clamp-2 text-sm text-muted-foreground">
+                    <p className="line-clamp-2 break-words text-sm text-muted-foreground">
                       {result.summary || result.content}
                     </p>
                     <div className="mt-3 flex flex-wrap gap-2">

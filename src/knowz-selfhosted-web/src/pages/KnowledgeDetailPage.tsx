@@ -36,7 +36,7 @@ export default function KnowledgeDetailPage() {
   const [reprocessMsg, setReprocessMsg] = useState<{ type: 'success' | 'error'; text: string } | null>(null)
   const [editTab, setEditTab] = useState<'write' | 'preview'>('write')
   const [showAttachPicker, setShowAttachPicker] = useState(false)
-  const [activeTab, setActiveTab] = useState<TabId>('summary')
+  const [activeTab, setActiveTab] = useState<TabId>('original')
   // SH_RightPanelMemory: persist collapsed state across knowledge items.
   const [sidebarOpen, setSidebarOpen] = useState<boolean>(() => {
     if (typeof window === 'undefined') return true
@@ -119,6 +119,7 @@ export default function KnowledgeDetailPage() {
       }
     },
     refetchInterval: (query) => {
+      if (query.state.data?.aiUnavailable) return false
       const status = query.state.data?.status
       return status === 'pending' || status === 'processing' ? 3000 : false
     },
@@ -310,8 +311,8 @@ export default function KnowledgeDetailPage() {
 
   const contentTabs = useMemo(() => {
     const tabs = [
-      { id: 'summary' as TabId, label: 'AI Summary', icon: Sparkles },
       { id: 'original' as TabId, label: 'Original', icon: FileText },
+      { id: 'summary' as TabId, label: 'AI Summary', icon: Sparkles },
       { id: 'attachments' as TabId, label: 'Attachments', icon: Paperclip, count: attachmentCount },
       { id: 'history' as TabId, label: 'History', icon: History },
     ]
@@ -498,7 +499,7 @@ export default function KnowledgeDetailPage() {
             </p>
           )}
 
-          {data.portableRecoveryState ? (data.vaults?.length ? <AccountPortableRecovery vaultId={(data.vaults.find(vault => vault.isPrimary) ?? data.vaults[0]).id} knowledgeId={data.id} /> : <p role="alert">Locked imported content is read-only. An authorized vault context is required to review recovery metadata.</p>) : <EnrichmentBanner status={enrichmentStatus?.status ?? null} />}
+          {data.portableRecoveryState ? (data.vaults?.length ? <AccountPortableRecovery vaultId={(data.vaults.find(vault => vault.isPrimary) ?? data.vaults[0]).id} knowledgeId={data.id} /> : <p role="alert">Locked imported content is read-only. An authorized vault context is required to review recovery metadata.</p>) : <EnrichmentBanner status={enrichmentStatus?.aiUnavailable ? null : enrichmentStatus?.status ?? null} />}
 
           {/* Two-column grid */}
           <div className={`grid gap-6 ${sidebarOpen ? 'grid-cols-1 lg:grid-cols-[1fr_300px]' : 'grid-cols-1'}`}>
@@ -514,6 +515,7 @@ export default function KnowledgeDetailPage() {
                 {activeTab === 'summary' && !data.portableRecoveryState && (
                   <SummaryTabContent
                     summary={data.summary}
+                    aiUnavailable={enrichmentStatus?.aiUnavailable}
                     reprocessMut={reprocessMut}
                     onRefine={() => { setChatOpen(false); setShowRefinementModal(true) }}
                   />
@@ -679,7 +681,7 @@ export default function KnowledgeDetailPage() {
       )}
 
       {/* Floating Chat Button */}
-      {!editing && (
+      {!editing && !enrichmentStatus?.aiUnavailable && (
         <button
           disabled={!!data.portableRecoveryState}
           onClick={() => setChatOpen(!chatOpen)}
@@ -691,7 +693,7 @@ export default function KnowledgeDetailPage() {
       )}
 
       {/* Chat Panel */}
-      {chatOpen && !editing && !data.portableRecoveryState && (
+      {chatOpen && !editing && !enrichmentStatus?.aiUnavailable && !data.portableRecoveryState && (
         <KnowledgeChatPanel
           knowledgeId={id!}
           knowledgeTitle={data.title}
@@ -706,13 +708,22 @@ export default function KnowledgeDetailPage() {
 
 function SummaryTabContent({
   summary,
+  aiUnavailable,
   reprocessMut,
   onRefine,
 }: {
   summary?: string
+  aiUnavailable?: boolean
   reprocessMut: { mutate: () => void; isPending: boolean }
   onRefine?: () => void
 }) {
+  if (aiUnavailable && !summary) {
+    return (
+      <p className="rounded-xl border bg-card p-5 text-sm text-muted-foreground">
+        Summaries need a configured AI provider. You can read and edit the original without one.
+      </p>
+    )
+  }
   if (!summary) {
     return (
       <div className="text-center py-12 space-y-3">
@@ -732,7 +743,7 @@ function SummaryTabContent({
 
   return (
     <div className="bg-card border border-border/60 rounded-xl p-5">
-      {onRefine && (
+      {!aiUnavailable && onRefine && (
         <div className="mb-3">
           <button
             type="button"
@@ -1345,6 +1356,7 @@ function KnowledgeChatPanel({
   onClose: () => void
 }) {
   const [messages, setMessages] = useState<ChatMsg[]>([])
+  const [notice, setNotice] = useState('')
   const [input, setInput] = useState('')
   const [loading, setLoading] = useState(false)
   const [detailLevel, setDetailLevel] = useState<DetailLevel>('concise')
@@ -1352,7 +1364,7 @@ function KnowledgeChatPanel({
   const messagesEndRef = useRef<HTMLDivElement>(null)
 
   const scrollToBottom = useCallback(() => {
-    messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' })
+    messagesEndRef.current?.scrollIntoView?.({ behavior: 'smooth' })
   }, [])
 
   useEffect(() => {
@@ -1364,8 +1376,7 @@ function KnowledgeChatPanel({
     if (!question || loading) return
 
     const userMsg: ChatMsg = { role: 'user', content: question }
-    setMessages((prev) => [...prev, userMsg])
-    setInput('')
+    setNotice('')
     setLoading(true)
 
     try {
@@ -1376,10 +1387,14 @@ function KnowledgeChatPanel({
         knowledgeId,
         conversationHistory: history,
       })
-      setMessages((prev) => [...prev, { role: 'assistant', content: response.answer }])
-    } catch (err) {
-      const errMsg = err instanceof Error ? err.message : 'Failed to get response'
-      setMessages((prev) => [...prev, { role: 'assistant', content: `Error: ${errMsg}` }])
+      if (response.aiUnavailable) {
+        setNotice('Chat needs a configured AI provider. Your question is still here.')
+        return
+      }
+      setMessages((prev) => [...prev, userMsg, { role: 'assistant', content: response.answer }])
+      setInput('')
+    } catch {
+      setNotice('Could not get a reply. Check your connection and try again.')
     } finally {
       setLoading(false)
     }
@@ -1478,6 +1493,7 @@ function KnowledgeChatPanel({
             </div>
           </div>
         )}
+        {notice && <p role="status" className="text-sm text-muted-foreground">{notice}</p>}
         <div ref={messagesEndRef} />
       </div>
 
@@ -1485,6 +1501,8 @@ function KnowledgeChatPanel({
       <div className="border-t border-border px-3 py-2">
         <div className="flex items-end gap-2">
           <textarea
+            aria-label="Question about this item"
+            readOnly={loading}
             value={input}
             onChange={(e) => setInput(e.target.value)}
             onKeyDown={handleKeyDown}

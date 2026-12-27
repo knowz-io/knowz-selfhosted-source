@@ -1,3 +1,5 @@
+using Knowz.SelfHosted.Infrastructure.Services;
+using Microsoft.Extensions.Logging.Abstractions;
 using Knowz.Core.Configuration;
 using Knowz.Core.Entities;
 using Knowz.Core.Enums;
@@ -44,6 +46,23 @@ public class SearchFacadeTests : IDisposable
         _svc = new SearchFacade(_db, _searchService, _openAIService, streamingOpenAIService, logger);
     }
 
+    [Fact]
+    public async Task EqualScoresKeepStableIdsAfterScopedOverfetch()
+    {
+        var now = DateTime.UtcNow;
+        var rows = Enumerable.Range(1, 30).Select(n => new SearchResultItem
+        {
+            KnowledgeId = Guid.Parse($"10000000-0000-4000-8000-{n:000000000000}"),
+            Title = "Orchid", CreatedAt = now, UpdatedAt = now, Score = 1
+        }).ToList();
+        SeedCurrentSearchResults(rows);
+        _searchService.HybridSearchAsync("orchid", Arg.Any<float[]?>(), null, false, null, false, null, null, 30,
+            Arg.Any<CancellationToken>()).Returns(rows);
+        var result = await _svc.SearchKnowledgeAsync("orchid", 10, null, false, [], false,
+            null, null, null, default, []);
+        Assert.Equal(rows.Take(10).Select(r => r.KnowledgeId), result.Items.Select(r => r.KnowledgeId));
+    }
+
     public void Dispose()
     {
         _db.Database.EnsureDeleted();
@@ -59,6 +78,36 @@ public class SearchFacadeTests : IDisposable
                 _db.KnowledgeItems.Add(new Knowledge { Id = result.KnowledgeId, TenantId = TenantId,
                     Title = result.Title ?? "", Content = result.Content ?? "", Summary = result.Summary });
         _db.SaveChanges(); return results;
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task LocalSearchRanksOnlyReadableItemsBeforeTakingTheLimit(bool vector)
+    {
+        var allowed = new Vault { Name = "Allowed", TenantId = TenantId };
+        var other = new Vault { Name = "Other", TenantId = TenantId };
+        _db.Vaults.AddRange(allowed, other);
+        var note = new Knowledge { Title = "Apollo", TenantId = TenantId };
+        _db.KnowledgeItems.Add(note);
+        _db.KnowledgeVaults.Add(new KnowledgeVault { KnowledgeId = note.Id, TenantId = TenantId, VaultId = allowed.Id });
+        for (var i = 0; i < 5; i++)
+        {
+            var hidden = new Knowledge { Title = "Apollo Apollo Apollo", TenantId = TenantId };
+            _db.KnowledgeItems.Add(hidden);
+            _db.KnowledgeVaults.Add(new KnowledgeVault { KnowledgeId = hidden.Id, TenantId = TenantId, VaultId = other.Id });
+        }
+        await _db.SaveChangesAsync();
+        var tenant = Substitute.For<ITenantProvider>();
+        tenant.TenantId.Returns(TenantId);
+        ISearchService local = vector
+            ? new LocalVectorSearchService(_db, tenant, NullLogger<LocalVectorSearchService>.Instance)
+            : new DatabaseSearchService(_db, NullLogger<DatabaseSearchService>.Instance);
+        var facade = new SearchFacade(_db, local, _openAIService, Substitute.For<IStreamingOpenAIService>(),
+            NullLogger<SearchFacade>.Instance);
+        var result = await facade.SearchKnowledgeAsync("Apollo", 1, null, false, [], false, null, null, null,
+            default, [allowed.Id], strictVaultScope: true);
+        Assert.Equal(note.Id, Assert.Single(result.Items).KnowledgeId);
     }
 
     [Fact]

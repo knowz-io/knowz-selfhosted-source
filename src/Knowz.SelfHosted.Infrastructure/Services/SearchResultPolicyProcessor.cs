@@ -92,7 +92,11 @@ public static class SearchResultPolicyProcessor
         ApplyRecencyBoost(results, isTemporalQuery, referenceTime);
 
         // 3. Re-sort by boosted score
-        results.Sort((a, b) => b.Score.CompareTo(a.Score));
+        results.Sort((a, b) =>
+        {
+            var rank = b.Score.CompareTo(a.Score);
+            return rank != 0 ? rank : a.KnowledgeId.CompareTo(b.KnowledgeId);
+        });
 
         // 4. Relevance floor (skip for temporal)
         if (!isTemporalQuery && results.Count > DefaultMinResults)

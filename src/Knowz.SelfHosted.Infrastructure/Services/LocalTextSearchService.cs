@@ -8,13 +8,13 @@ namespace Knowz.SelfHosted.Infrastructure.Services;
 
 /// <summary>
 /// EF Core keyword-based search implementation of ISearchService.
-/// Uses SQL LIKE queries against the Knowledge table for basic text search
+/// Uses literal substring matches for basic text search
 /// when Azure AI Search is not configured.
 /// </summary>
-public class LocalTextSearchService : ISearchService
+public class LocalTextSearchService : ILocalSearchService
 {
     private readonly SelfHostedDbContext _db;
-    private readonly Guid _tenantId;
+    private readonly ITenantProvider _tenantProvider;
     private readonly ILogger<LocalTextSearchService> _logger;
 
     public LocalTextSearchService(
@@ -23,9 +23,14 @@ public class LocalTextSearchService : ISearchService
         ILogger<LocalTextSearchService> logger)
     {
         _db = db;
-        _tenantId = tenantProvider.TenantId;
+        _tenantProvider = tenantProvider;
         _logger = logger;
     }
+
+    private LocalSearchScope Scope { get; init; } = new();
+
+    public ISearchService WithScope(LocalSearchScope scope) =>
+        new LocalTextSearchService(_db, _tenantProvider, _logger) { Scope = scope };
 
     public async Task<List<SearchResultItem>> HybridSearchAsync(
         string query,
@@ -44,73 +49,22 @@ public class LocalTextSearchService : ISearchService
 
         try
         {
-            var terms = query.Split(' ', StringSplitOptions.RemoveEmptyEntries);
-            if (terms.Length == 0)
-                return new List<SearchResultItem>();
-
-            // Base query with per-term keyword filter including BriefSummary and ContextSummary from ContentChunks
-            var baseQuery = await PortableProcessingPolicy.AllowedOrdinaryKnowledgeAsync(_db, cancellationToken);
-            foreach (var term in terms)
+            var baseQuery = await Scope.CandidatesAsync(_db, vaultId, includeDescendants, tags, requireAllTags,
+                startDate, endDate, cancellationToken);
+            if (_db.Database.IsNpgsql())
+                return await PostgresLocalSearch.RankAsync(_db, baseQuery, query, null,
+                    hybrid: false, maxResults, Scope, cancellationToken) ?? [];
+            // Literal, case-insensitive AND across terms, OR across fields.
+            foreach (var term in query.ToLowerInvariant().Split(' ', StringSplitOptions.RemoveEmptyEntries))
             {
-                var pattern = $"%{term}%";
                 baseQuery = baseQuery.Where(k =>
-                    EF.Functions.Like(k.Title, pattern) ||
-                    EF.Functions.Like(k.Content, pattern) ||
-                    (k.Summary != null && EF.Functions.Like(k.Summary, pattern)) ||
-                    (k.BriefSummary != null && EF.Functions.Like(k.BriefSummary, pattern)) ||
+                    k.Title.ToLower().Contains(term) || (k.Content != null && k.Content.ToLower().Contains(term)) ||
+                    (k.Summary != null && k.Summary.ToLower().Contains(term)) ||
+                    (k.BriefSummary != null && k.BriefSummary.ToLower().Contains(term)) ||
                     _db.ContentChunks.Any(c => c.KnowledgeId == k.Id &&
-                        c.ContextSummary != null && EF.Functions.Like(c.ContextSummary, pattern)));
+                        c.ContextSummary != null && c.ContextSummary.ToLower().Contains(term)));
             }
 
-            // Apply vault filter
-            if (vaultId.HasValue)
-            {
-                var vaultIds = new List<Guid> { vaultId.Value };
-
-                if (includeDescendants)
-                {
-                    var descendantIds = await _db.VaultAncestors
-                        .Where(va => va.AncestorVaultId == vaultId.Value)
-                        .Select(va => va.DescendantVaultId)
-                        .ToListAsync(cancellationToken);
-                    vaultIds.AddRange(descendantIds);
-                }
-
-                var knowledgeIdsInVaults = _db.KnowledgeVaults
-                    .Where(kv => vaultIds.Contains(kv.VaultId))
-                    .Select(kv => kv.KnowledgeId);
-
-                baseQuery = baseQuery.Where(k => knowledgeIdsInVaults.Contains(k.Id));
-            }
-
-            // Apply tag filter
-            var tagList = tags?.ToList();
-            if (tagList is { Count: > 0 })
-            {
-                if (requireAllTags)
-                {
-                    foreach (var tagName in tagList)
-                    {
-                        baseQuery = baseQuery.Where(k =>
-                            k.Tags.Any(t => t.Name == tagName));
-                    }
-                }
-                else
-                {
-                    baseQuery = baseQuery.Where(k =>
-                        k.Tags.Any(t => tagList.Contains(t.Name)));
-                }
-            }
-
-            // Apply date filters
-            if (startDate.HasValue)
-                baseQuery = baseQuery.Where(k => k.CreatedAt >= startDate.Value);
-
-            if (endDate.HasValue)
-                baseQuery = baseQuery.Where(k => k.CreatedAt <= endDate.Value);
-
-            // Materialize results for client-side scoring
-            // FEAT_SelfHostedTemporalAwareness: also project UpdatedAt
             var items = await baseQuery
                 .Select(k => new
                 {
@@ -157,21 +111,21 @@ public class LocalTextSearchService : ISearchService
                     UpdatedAt = k.UpdatedAt,
                 };
             })
-            .OrderByDescending(r => r.Score)
+            .OrderByDescending(r => r.Score).ThenBy(r => r.KnowledgeId)
             .Take(maxResults)
             .ToList();
 
             _logger.LogInformation(
                 "Local text search returned {Count} results for query '{Query}' (tenant {TenantId})",
-                results.Count, query, _tenantId);
+                results.Count, query, _tenantProvider.TenantId);
 
             return results;
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
             _logger.LogWarning(ex,
                 "Local text search failed for query '{Query}' (tenant {TenantId})",
-                query, _tenantId);
+                query, _tenantProvider.TenantId);
             return new List<SearchResultItem>();
         }
     }

@@ -196,6 +196,11 @@ public sealed class CloudShareRelayClient : ICloudShareRelayClient
         using var transfer = CancellationTokenSource.CreateLinkedTokenSource(ct);
         transfer.CancelAfter(FileTransferTimeout);
         using var response = await SendAsync(client, () => new HttpRequestMessage(HttpMethod.Get, path), path, transfer.Token);
+        // A range's Content-Length can match its body exactly. Never acknowledge it as a complete file.
+        if (response.StatusCode != HttpStatusCode.OK || response.Content.Headers.Contains("Content-Range")
+            || response.Content.Headers.ContentLength is 0 or > MaxContributionFileBytes)
+            return null;
+
         // Something in between can answer 200 with a page of its own. Only the relay sets this header.
         if (!response.Headers.TryGetValues(ContributionFileHeader, out var marker) || !marker.Contains(id.ToString("N")))
             return null;

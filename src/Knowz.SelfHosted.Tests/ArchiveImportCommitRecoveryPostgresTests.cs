@@ -39,6 +39,11 @@ public sealed class ArchiveImportCommitRecoveryPostgresTests
         Assert.True(f.Fault.Injected); f.Db.ChangeTracker.Clear();
         var journal = await f.Db.ShArchiveImportJournals.AsNoTracking().SingleAsync();
         Assert.Equal(phase == "after" ? "committed" : "cancelled", journal.Status);
+        if (phase == "after")
+        {
+            var saved = JsonSerializer.Deserialize<ArchiveCommitReceipt>(journal.CommitReceiptJson!)!;
+            Assert.Equal(journal.UpdatedAt, saved.CommittedAt.UtcDateTime);
+        }
         await f.Db.Users.Where(u => u.Id == f.UserId).ExecuteUpdateAsync(s => s.SetProperty(u => u.IsActive, false));
         var denied = await Assert.ThrowsAsync<ArchiveOperationException>(() => f.Coordinator.CommitAsync(plan.PlanId, f.Actor, f.Adapter));
         Assert.Equal(403, denied.StatusCode);
@@ -108,6 +113,7 @@ public sealed class ArchiveImportCommitRecoveryPostgresTests
     [InlineData("receipt-trust")]
     [InlineData("receipt-count")]
     [InlineData("receipt-commit")]
+    [InlineData("receipt-time")]
     [InlineData("receipt-client")]
     [InlineData("receipt-omission")]
     public async Task CommittedRecoveryRejectsAlteredEvidenceWithoutPublishingAgain(string mutation)
@@ -130,6 +136,7 @@ public sealed class ArchiveImportCommitRecoveryPostgresTests
             case "receipt-source": receipt.SourceSnapshot = "changed"; break;
             case "receipt-trust": receipt.SourceTrust = "unverified"; break;
             case "receipt-count": receipt.PreservedPayloadCount--; break;
+            case "receipt-time": receipt.CommittedAt = receipt.CommittedAt.AddMicroseconds(1); break;
             case "receipt-commit": receipt.CommitId = Guid.NewGuid(); break;
             case "receipt-client": receipt.ClientVerificationState = "verified"; break;
             case "receipt-omission": receipt.Omissions.Add(new() { OwnerKind = "knowledge", OwnerId = Guid.NewGuid(), Reason = "changed" }); break;

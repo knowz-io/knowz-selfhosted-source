@@ -1,6 +1,6 @@
 # Knowz Self-Hosted
 
-Install commands in this revision target the 0.5.27 release. Check your release channel for availability.
+Install commands in this revision target the 0.5.29 release. Check your release channel for availability.
 
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 
@@ -8,16 +8,16 @@ Knowz Self-Hosted runs the Knowz knowledge model on your own host: your database
 
 ## Install (customers)
 
-These instructions target **Knowz CLI 0.5.27**, which installs Self-Hosted **0.19.1** by default. The CLI version and selfhosted image version are separate. `knowz up` opens local browser setup, pulls published GHCR **release images**, and starts the web UI. No source checkout or build is required.
+These instructions target **Knowz CLI 0.5.29**, which installs Self-Hosted **0.20.1** by default. The CLI version and selfhosted image version are separate. `knowz up` opens local browser setup, pulls published GHCR **release images**, and starts the web UI. No source checkout or build is required.
 
 ```bash
-npx @knowzai/cli@0.5.27 up
+npx @knowzai/cli@0.5.29 up
 ```
 
 Or install once, then run:
 
 ```bash
-npm i -g @knowzai/cli@0.5.27
+npm i -g @knowzai/cli@0.5.29
 knowz up
 ```
 
@@ -41,17 +41,19 @@ Operators and contributors who need to customize or build locally: see [Contribu
 
 ## What this edition is
 
-Knowz Self-Hosted is the limited edition of Knowz: the same knowledge model, the same MCP surface your AI tools already speak, running on your machine with your database and your AI keys. You get vaults, knowledge items with versions and comments, file attachments with text extraction, tags, topics and entities, keyword and vector search on PostgreSQL + pgvector, chat and Q&A over your own content, an inbox for quick capture, Entra ID single sign-on, full import/export, and a Model Context Protocol server exposing the tools listed below. External AI and storage integrations use the services you configure; optional cloud synchronization runs only when you connect a Knowz Cloud account.
+Knowz Self-Hosted is the free, open-source Apache-2.0 edition. Keep your notes, files and search index on your own machine. Create a vault, save a note, attach a file and find it by keyword without a Knowz account or an AI provider. Share vaults with local users and connect an MCP client with the access it needs. An administrator creates additional accounts.
+
+You need access to the packages and images for initial installation. Keep those images, configuration, keys and data volumes for a local restart. A client you connect may send data to its own services. Check its settings before granting access.
 
 ## What it is not
 
-It is not a copy of Knowz Cloud. There is no public sign-up — the installer creates your first administrator and every further account is created by an administrator. There is no knowledge graph, no todo tracking, no shared public sites, no billing, no mobile apps, and no managed AI: bring an OpenAI-compatible endpoint, Azure OpenAI, or run offline with search and capture only. The MCP server advertises only the tools this edition can actually run. If you want the full product, that is [Knowz Cloud](https://knowz.io).
+Self-Hosted focuses on a local library, search and agent access. Knowz Portable is the commercially licensed full platform you operate yourself. [Knowz Cloud](https://knowz.io) is managed for you.
 
 ## Features
 
 - **Knowledge management** — vaults, knowledge items with versions and comments, tags, topics, and AI-extracted entities
 - **Search** — keyword search always; vector similarity search on PostgreSQL + pgvector once an embedding model is configured
-- **Chat and Ask** — conversational and single-question answers over your own content, with source citations
+- **Chat and Ask** — with a configured model, conversational and single-question answers over your own content, with source citations
 - **MCP integration** — a Model Context Protocol server so AI assistants (Claude, Cursor, and friends) can query and write your knowledge
 - **Files** — upload and attach files to knowledge items, with text extraction from PDF, DOCX, and plain text
 - **Inbox** — quick capture that you triage into vaults later
@@ -308,7 +310,11 @@ The API exposes the 21 endpoint groups listed below. Swagger is off in the shipp
 
 The MCP server exposes 26 tools for AI assistants to interact with your knowledge base. This edition advertises only the tools it can actually run — the graph, todo, document-windowing, async-amend, Agent Workspace and Knowledge Compiler page tools of Knowz Cloud are not present. Source of truth: `src/Knowz.MCP/Tools/KnowzProxyTools.cs`; `scripts/check-readme-mcp-tools.sh` keeps this list honest.
 
-### Connecting Claude Desktop / Cursor
+### Connecting a Streamable HTTP client
+
+Use **Settings → MCP Setup** to copy the local MCP configuration. The example below uses the default MCP port. Replace the placeholder with a key from **API Keys** in your private client configuration. The agent inherits the key's permissions, and external assistants may send content to their providers.
+
+If you disabled MCP, enable it in setup and restart the installation first. For a proxy, use the external HTTPS address of the MCP service ending in `/mcp`. Verify the connection by asking the client to list your vaults.
 
 ```json
 {
@@ -329,7 +335,7 @@ The MCP server exposes 26 tools for AI assistants to interact with your knowledg
 
 | Tool | Description |
 |------|-------------|
-| `search_knowledge` | Semantic search across the knowledge base |
+| `search_knowledge` | Search accessible knowledge by keyword, with semantic ranking when embeddings are configured |
 | `advanced_search` | Search with filters (vault, tags, date range, entities) |
 | `list_matching_items` | Filtered list of items matching criteria |
 | `search_by_file_pattern` | Search by file path pattern |
@@ -338,7 +344,7 @@ The MCP server exposes 26 tools for AI assistants to interact with your knowledg
 | `bulk_get_knowledge_items` | Retrieve multiple items by ID |
 | `list_knowledge_items` | List knowledge items with pagination |
 | `count_knowledge` | Count knowledge items with filters |
-| `ask_question` | Ask a question over the knowledge base (RAG) |
+| `ask_question` | Ask a question over the knowledge base with a configured chat model |
 
 **Authoring**
 
@@ -346,7 +352,7 @@ The MCP server exposes 26 tools for AI assistants to interact with your knowledg
 |------|-------------|
 | `create_knowledge` | Create a new knowledge item |
 | `update_knowledge` | Update an existing knowledge item |
-| `amend_knowledge` | Apply a natural-language edit instruction; applies synchronously and returns the updated item |
+| `amend_knowledge` | Apply an instruction synchronously with a configured model and return confirmation. Use `update_knowledge` for direct edits offline |
 | `create_inbox_item` | Add an item to the inbox staging area |
 | `upload_file` | Upload a file to this instance |
 | `attach_files` | Attach uploaded files to knowledge items |
@@ -422,7 +428,19 @@ Knowz Self-Hosted is fully usable with no AI service configured: authentication,
 
 Tier 1 covers anything speaking `/v1/chat/completions` and `/v1/embeddings` — Ollama, LM Studio, vLLM, or a hosted OpenAI-compatible API. Set `EMBEDDING_DIMENSIONS` to match your embedding model (for example `768` for `nomic-embed-text`, `3072` for `text-embedding-3-large`); embeddings are stored in pgvector.
 
-Tier 3 is opt-in and off by default. Nothing leaves this instance until you supply a Knowz Cloud key.
+Tier 3 is opt-in and off by default. Choosing offline stops AI processing. Review other connections separately.
+
+### Where data goes
+
+| Connection | Data sent when enabled | How to stop |
+|---|---|---|
+| Model provider, including a local endpoint | Prompts, selected content, and text for embeddings and enrichment | Choose offline and restart. Check separate OCR settings too. |
+| External OCR or storage | Documents submitted for processing or files written to the storage service | Disable the integration in configuration. Copy existing files back before changing storage. |
+| Sync, contribution, share relay or Git | Selected records, changes and associated files according to the connection | Disable the connection or revoke the share. Check pending transfers before removing it. |
+| Single sign-on | Sign-in requests to your identity provider | Verify a local admin login before disabling SSO. |
+| MCP clients | Data the client reads with its credentials | Revoke the key or grant and disconnect the client. |
+
+Disconnecting cannot recall copies already delivered. Keep recovery material separate from the machine you back up.
 
 See [Configuration Reference](docs/CONFIGURATION.md) for setup instructions.
 
@@ -479,7 +497,7 @@ docker compose up --build
 
 | Document | Description |
 |----------|-------------|
-| [Quickstart Guide](docs/QUICKSTART.md) | Customer install via `npx @knowzai/cli@0.5.27 up` / `knowz up` (release images, no source) |
+| [Quickstart Guide](docs/QUICKSTART.md) | Customer install via `npx @knowzai/cli@0.5.29 up` / `knowz up` (release images, no source) |
 | [Configuration Reference](docs/CONFIGURATION.md) | All environment variables and settings |
 | [Architecture Overview](docs/ARCHITECTURE.md) | System design, service diagram, data flow |
 | [Contributing](CONTRIBUTING.md) | Development setup, PR process, coding standards |

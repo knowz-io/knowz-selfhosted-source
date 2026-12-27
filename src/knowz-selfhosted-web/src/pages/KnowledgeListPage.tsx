@@ -81,7 +81,7 @@ export default function KnowledgeListPage() {
 
   const activeFilterCount = [type, vaultId, createdByUserId, title, tag].filter(Boolean).length
 
-  const { data, isLoading, error } = useQuery({
+  const { data, isLoading, error, isFetching, refetch } = useQuery({
     queryKey: ['knowledge', page, pageSize, type, title, vaultId, createdByUserId, tag, sort, sortDir],
     queryFn: () =>
       api.listKnowledge({
@@ -260,27 +260,7 @@ export default function KnowledgeListPage() {
   }
 
   function renderEmpty() {
-    return (
-      <div className="flex flex-col items-center gap-3 py-16">
-        <PackageOpen size={40} className="text-muted-foreground/40" />
-        <p className="text-muted-foreground text-sm">
-          {activeFilterCount > 0 ? 'No items match the current filters.' : 'No knowledge items yet.'}
-        </p>
-        {activeFilterCount > 0 ? (
-          <button onClick={clearFilters} className="text-sm text-muted-foreground hover:text-foreground underline transition-colors">
-            Clear all filters
-          </button>
-        ) : (
-          <Link
-            to="/knowledge/new"
-            data-testid="knowledge-empty-cta"
-            className="inline-flex items-center gap-1.5 px-4 py-2 bg-primary text-primary-foreground rounded-lg t-label font-medium transition-colors"
-          >
-            <Plus size={14} /> New Knowledge
-          </Link>
-        )}
-      </div>
-    )
+    return <div className="py-16"><EmptyState activeFilterCount={activeFilterCount} clearFilters={clearFilters} /></div>
   }
 
   return (
@@ -369,14 +349,19 @@ export default function KnowledgeListPage() {
       {/* Error */}
       {error && (
         <SurfaceCard className="p-5">
-          <p className="text-red-600 dark:text-red-400">
+          <p role="alert" className="text-red-600 dark:text-red-400">
             {toUserError(error, 'We could not load your knowledge.')}
           </p>
+          <button type="button" disabled={isFetching} onClick={() => void refetch()}
+            className="mt-3 inline-flex items-center gap-2 rounded-lg border border-border px-4 py-2 text-sm font-medium hover:bg-muted">
+            <RefreshCw size={15} aria-hidden="true" className={isFetching ? 'animate-spin' : ''} />
+            {isFetching ? 'Retrying…' : 'Try again'}
+          </button>
         </SurfaceCard>
       )}
 
       {/* Knowledge list — view-mode branched */}
-      {isLoading ? (
+      {error && !data ? null : isLoading ? (
         <SurfaceCard className="overflow-x-auto">
           <table className="w-full text-sm text-left">
             <thead>
@@ -915,25 +900,33 @@ export default function KnowledgeListPage() {
 }
 
 function EmptyState({ activeFilterCount, clearFilters }: { activeFilterCount: number; clearFilters: () => void }) {
+  if (activeFilterCount > 0) {
+    return (
+      <div className="flex flex-col items-center gap-3">
+        <Search size={32} className="text-muted-foreground" aria-hidden="true" />
+        <p className="text-sm text-muted-foreground">No items match the current filters.</p>
+        <button onClick={clearFilters} className="text-sm underline underline-offset-4">Clear all filters</button>
+      </div>
+    )
+  }
+
   return (
-    <div className="flex flex-col items-center gap-3">
-      <PackageOpen size={40} className="text-muted-foreground/40" />
-      <p className="text-muted-foreground text-sm">
-        {activeFilterCount > 0 ? 'No items match the current filters.' : 'No knowledge items yet.'}
+    <section aria-label="Getting started" className="mx-auto flex max-w-md flex-col items-center gap-3 px-4 text-center whitespace-normal">
+      <span className="flex h-14 w-14 items-center justify-center rounded-2xl bg-primary/10 text-primary">
+        <PackageOpen size={28} aria-hidden="true" />
+      </span>
+      <h2 className="text-xl font-semibold tracking-tight text-foreground">Save something worth finding</h2>
+      <p className="max-w-sm text-sm leading-6 text-muted-foreground">
+        Start with a note or attach a file. Organize your work in vaults and find it by keyword, even with AI off.
       </p>
-      {activeFilterCount > 0 ? (
-        <button onClick={clearFilters} className="text-sm text-muted-foreground hover:text-foreground underline transition-colors">
-          Clear all filters
-        </button>
-      ) : (
-        <Link
-          to="/knowledge/new"
-          data-testid="knowledge-empty-cta"
-          className="inline-flex items-center gap-1.5 px-4 py-2 bg-primary text-primary-foreground rounded-lg t-label font-medium transition-colors"
-        >
-          <Plus size={14} /> New Knowledge
-        </Link>
-      )}
-    </div>
+      <Link to="/knowledge/new" data-testid="knowledge-empty-cta"
+        className="mt-1 inline-flex min-h-11 items-center gap-2 rounded-lg bg-primary px-5 text-sm font-medium text-primary-foreground hover:opacity-90 focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2">
+        <Plus size={16} aria-hidden="true" /> New Knowledge
+      </Link>
+      <div className="flex flex-wrap justify-center gap-x-5 text-sm font-medium">
+        <Link to="/vaults" className="py-3 underline underline-offset-4">Browse vaults</Link>
+        <Link to="/mcp-setup" className="py-3 underline underline-offset-4">Connect an agent</Link>
+      </div>
+    </section>
   )
 }

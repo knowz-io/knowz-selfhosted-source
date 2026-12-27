@@ -1,3 +1,4 @@
+using System.Globalization;
 using Knowz.SelfHosted.API.Models;
 using Knowz.SelfHosted.Application.DTOs;
 using Knowz.SelfHosted.Application.Interfaces;
@@ -11,6 +12,20 @@ public static class SearchEndpoints
     {
         PropertyNamingPolicy = System.Text.Json.JsonNamingPolicy.CamelCase
     };
+
+    private static bool TryUtcDate(string? input, bool throughDay, out DateTime? value)
+    {
+        value = null;
+        if (string.IsNullOrWhiteSpace(input)) return true;
+        if (!DateTimeOffset.TryParse(input, CultureInfo.InvariantCulture,
+                DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out var parsed))
+            return false;
+        value = parsed.UtcDateTime;
+        if (throughDay && DateOnly.TryParseExact(input.Trim(), "yyyy-MM-dd", CultureInfo.InvariantCulture,
+                DateTimeStyles.None, out var day))
+            value = day.ToDateTime(TimeOnly.MaxValue, DateTimeKind.Utc);
+        return true;
+    }
 
     public static void MapSearchEndpoints(this WebApplication app)
     {
@@ -48,9 +63,8 @@ public static class SearchEndpoints
                 ? new List<string>()
                 : tags.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).ToList();
 
-            DateTime? start = null, end = null;
-            if (!string.IsNullOrWhiteSpace(startDate) && DateTime.TryParse(startDate, out var sd)) start = sd;
-            if (!string.IsNullOrWhiteSpace(endDate) && DateTime.TryParse(endDate, out var ed)) end = ed;
+            if (!TryUtcDate(startDate, false, out var start) || !TryUtcDate(endDate, true, out var end) || start > end)
+                return Results.BadRequest(new { error = "Use a valid date range. Calendar dates use UTC." });
 
             var result = await svc.SearchKnowledgeAsync(
                 q, limit, vaultId, includeChildren, tagList, requireAllTags, start, end, type, ct, accessibleVaultIds,

@@ -60,7 +60,7 @@ public class SearchFacade
 
         // Request extra results when type-filtering or vault-filtering client-side
         var fetchLimit = (string.IsNullOrWhiteSpace(type) && accessibleVaultIds == null) ? limit : limit * 3;
-        var results = await _searchService.HybridSearchAsync(
+        var results = await ScopedSearch(accessibleVaultIds, strictVaultScope, type).HybridSearchAsync(
             query, embedding, vaultId, includeChildVaults,
             tags.Count > 0 ? tags : null, requireAllTags, startDate, endDate, fetchLimit, ct);
         results = await ExcludeInactiveRecoveryAsync(results, ct);
@@ -132,7 +132,7 @@ public class SearchFacade
 
         var embedding = await _openAIService.GenerateEmbeddingAsync(question, ct);
 
-        var searchResults = await _searchService.HybridSearchAsync(
+        var searchResults = await ScopedSearch(accessibleVaultIds, strictVaultScope).HybridSearchAsync(
             expandedQuery, embedding, vaultId, includeDescendants: includeDescendants,
             maxResults: researchMode ? 15 : 10,
             cancellationToken: ct);
@@ -211,7 +211,7 @@ public class SearchFacade
 
         var embedding = await _openAIService.GenerateEmbeddingAsync(question, ct);
 
-        var searchResults = await _searchService.HybridSearchAsync(
+        var searchResults = await ScopedSearch(accessibleVaultIds, strictVaultScope).HybridSearchAsync(
             expandedQuery, embedding, vaultId, includeDescendants: includeDescendants,
             maxResults: researchMode ? 15 : 10,
             cancellationToken: ct);
@@ -268,7 +268,7 @@ public class SearchFacade
         else
         {
             var embedding = await _openAIService.GenerateEmbeddingAsync(question, ct);
-            searchResults = await _searchService.HybridSearchAsync(
+            searchResults = await ScopedSearch(accessibleVaultIds, strictVaultScope).HybridSearchAsync(
                 expandedQuery, embedding, vaultId, includeDescendants: includeDescendants,
                 maxResults: researchMode ? 15 : 10,
                 cancellationToken: ct);
@@ -283,7 +283,7 @@ public class SearchFacade
             // Bounded exhaustive mode
             if (researchMode || SearchResultPolicyProcessor.DetectExhaustiveIntent(question))
             {
-                var secondPass = await _searchService.HybridSearchAsync(
+                var secondPass = await ScopedSearch(accessibleVaultIds, strictVaultScope).HybridSearchAsync(
                     expandedQuery, embedding, vaultId, includeDescendants: includeDescendants,
                     maxResults: 25, cancellationToken: ct);
         secondPass = await ExcludeInactiveRecoveryAsync(secondPass, ct);
@@ -355,7 +355,7 @@ public class SearchFacade
             // Generate embedding from the current question ONLY (not the composite string)
             var embedding = await _openAIService.GenerateEmbeddingAsync(question, ct);
 
-            searchResults = await _searchService.HybridSearchAsync(
+            searchResults = await ScopedSearch(accessibleVaultIds, strictVaultScope).HybridSearchAsync(
                 expandedQuery, embedding, vaultId, includeDescendants: includeDescendants,
                 maxResults: researchMode ? 15 : 10,
                 cancellationToken: ct);
@@ -371,7 +371,7 @@ public class SearchFacade
             // Bounded exhaustive mode
             if (researchMode || SearchResultPolicyProcessor.DetectExhaustiveIntent(question))
             {
-                var secondPass = await _searchService.HybridSearchAsync(
+                var secondPass = await ScopedSearch(accessibleVaultIds, strictVaultScope).HybridSearchAsync(
                     expandedQuery, embedding, vaultId, includeDescendants: includeDescendants,
                     maxResults: 25, cancellationToken: ct);
         secondPass = await ExcludeInactiveRecoveryAsync(secondPass, ct);
@@ -708,17 +708,14 @@ public class SearchFacade
         return results.Where(r => allowed.Contains(r.KnowledgeId)).ToList();
     }
 
-    private async Task<IQueryable<Knowz.Core.Entities.Knowledge>> CurrentReadableKnowledgeAsync(CancellationToken ct)
-    {
-        var query = await PortableProcessingPolicy.AllowedOrdinaryKnowledgeAsync(_db, ct);
-        if (_db.PortableActorId is not Guid actor) return query; // Existing tenant-service API authority.
-        var tenant = _db.CurrentTenantId;
-        return query.Where(k => _db.Users.Any(u => u.Id == actor && u.IsActive
-                && (_db.UserTenantMemberships.Any(m => m.UserId == actor && m.TenantId == tenant && m.IsActive)
-                    || u.TenantId == tenant && !_db.UserTenantMemberships.Any(m => m.UserId == actor && m.TenantId == tenant)))
-            && (!_db.UserPermissions.Any(p => p.UserId == actor && p.TenantId == tenant && !p.HasAllVaultsAccess)
-                || _db.KnowledgeVaults.Any(v => v.KnowledgeId == k.Id && _db.UserVaultAccess.Any(a => a.UserId == actor && a.TenantId == tenant && a.VaultId == v.VaultId && a.CanRead))));
-    }
+    private Task<IQueryable<Knowz.Core.Entities.Knowledge>> CurrentReadableKnowledgeAsync(CancellationToken ct)
+        => LocalSearchScope.ReadableAsync(_db, ct);
+
+    // Scope the local provider before ranking. Keep the live checks after retrieval for all providers.
+    private ISearchService ScopedSearch(List<Guid>? vaults, bool strict, string? type = null)
+        => _searchService is ILocalSearchService local
+            ? local.WithScope(new LocalSearchScope(vaults?.ToArray(), strict, type))
+            : _searchService;
 
     private async Task<List<SearchResultItem>> FilterByVaultAccessAsync(
         List<SearchResultItem> results,

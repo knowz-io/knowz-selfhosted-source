@@ -14,6 +14,9 @@ using Microsoft.Extensions.Caching.StackExchangeRedis;
 using StackExchange.Redis;
 
 var builder = WebApplication.CreateBuilder(args);
+#if !HOSTED_MCP
+builder.Configuration["MCP:BackendMode"] ??= SelfHostedToolVisibility.SelfHostedMode;
+#endif
 
 builder.WebHost.ConfigureKestrel(options =>
     McpRequestBodyLimits.Configure(options, builder.Configuration));
@@ -134,17 +137,12 @@ builder.Services
             request.JsonRpcRequest.Context?.ProtocolVersion,
             toolsListTtl)));
 
-// One source of tool text (ToolText/mcp-tool-text.json): the code graph tools take their description and
-// parameter text from the embedded file, in the variant MCP:ToolTextVariant names (default: the file's own).
-// Every backend mode; registered before the self-hosted filter, which hides those tools.
+#if HOSTED_MCP
 builder.Services.AddMcpToolText(builder.Configuration);
+#endif
 
-// MCP_SelfHostedToolContract R1/R3: in self-hosted mode the advertised tool list is filtered to
-// what Knowz.SelfHosted.API can actually run, and three descriptions are replaced with SH-true
-// text. Registered AFTER AddMcpServer/WithTools so the SDK's own options setup has already
-// populated ToolCollection, and it mutates that collection because McpServerHandlers.ListToolsHandler
-// AUGMENTS the collection (it cannot remove) - WithListToolsHandler is deliberately NOT used here.
-// Inert in proxy mode: api.knowz.io ships this same binary and must keep all 36 tools.
+// Apply the local descriptions after SDK registration. The private build also
+// uses this extension when explicitly running in compatibility mode.
 builder.Services.AddSelfHostedToolVisibility(builder.Configuration);
 
 // Add CORS

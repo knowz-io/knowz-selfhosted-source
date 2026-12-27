@@ -1,8 +1,8 @@
 # Quickstart Guide
 
-Install commands in this revision target the 0.5.27 release. Check your release channel for availability.
+Install commands in this revision target the 0.5.29 release. Check your release channel for availability.
 
-This guide targets **Knowz CLI 0.5.27**, which installs Self-Hosted **0.19.1** by default. CLI versions and selfhosted image versions are separate. `knowz up` opens local browser setup, pulls published GHCR **release images**, and starts the web UI. A standard installation requires no source checkout or build.
+This guide targets **Knowz CLI 0.5.29**, which installs Self-Hosted **0.20.1** by default. CLI versions and selfhosted image versions are separate. `knowz up` opens local browser setup, pulls published GHCR **release images**, and starts the web UI. A standard installation requires no source checkout or build.
 
 ## Prerequisites
 
@@ -17,13 +17,13 @@ Node-free installers and checksums are available through [Knowz CLI releases](ht
 Run the exact CLI version:
 
 ```bash
-npx @knowzai/cli@0.5.27 up
+npx @knowzai/cli@0.5.29 up
 ```
 
 Or install it once:
 
 ```bash
-npm i -g @knowzai/cli@0.5.27
+npm i -g @knowzai/cli@0.5.29
 knowz up
 ```
 
@@ -173,7 +173,7 @@ Log in at [http://localhost:3000](http://localhost:3000) with `ADMIN_USERNAME` /
 
 ### CLI install
 
-If `npx @knowzai/cli@0.5.27 up` or `knowz up` fails, confirm Docker is running and Node is 22+ for the npm install. Use `knowz runtime doctor --edition selfhosted` and the reported setup error. Remap occupied ports with `--api-port`, `--web-port`, and `--mcp-port`; use `--name` to identify a separate installation. The CLI reports the bound service URLs.
+If `npx @knowzai/cli@0.5.29 up` or `knowz up` fails, confirm Docker is running and Node is 22+ for the npm install. Use `knowz runtime doctor --edition selfhosted` and the reported setup error. Remap occupied ports with `--api-port`, `--web-port`, and `--mcp-port`; use `--name` to identify a separate installation. The CLI reports the bound service URLs.
 
 ### Port Conflicts
 

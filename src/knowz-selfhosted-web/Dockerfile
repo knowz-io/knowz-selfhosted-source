@@ -39,6 +39,7 @@ RUN apk upgrade --no-cache
 ENV API_UPSTREAM=api:8080
 # Protocol for upstream (http for Docker Compose, https for Container Apps with external FQDN)
 ENV API_PROTOCOL=http
+ENV KNOWZ_MCP_PORT=3001 KNOWZ_MCP_ENABLED=true
 
 # Write nginx config template (envsubst processes ${API_UPSTREAM} and ${API_PROTOCOL} on container start)
 COPY <<'EOF' /etc/nginx/templates/default.conf.template
@@ -81,6 +82,13 @@ server {
         proxy_pass ${API_PROTOCOL}://$api_upstream/healthz;
         proxy_set_header Host ${API_UPSTREAM};
         proxy_ssl_server_name on;
+    }
+
+    # Public connection metadata only. Never expose an API key or upstream credentials.
+    location = /mcp-config.json {
+        default_type application/json;
+        add_header Cache-Control "no-store";
+        return 200 '{"enabled":${KNOWZ_MCP_ENABLED},"port":${KNOWZ_MCP_PORT}}';
     }
 
     # SPA routing - serve index.html for all non-file routes

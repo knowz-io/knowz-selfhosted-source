@@ -33,6 +33,9 @@ public sealed class ProtectedFileContinuityPostgresTests
 {
     [PostgresTheory]
     [InlineData("binary", "success")]
+    [InlineData("binary", "upgrade")]
+    [InlineData("binary", "owner-before")]
+    [InlineData("metadata", "owner-before")]
     [InlineData("binary", "retired")]
     [InlineData("metadata", "success")]
     [InlineData("binary", "grant")]
@@ -69,7 +72,11 @@ public sealed class ProtectedFileContinuityPostgresTests
         var storage = new AfterUpload(local, fault);
         try
         {
-            await using var db = new SelfHostedDbContext(options, tenant, actor); await db.Database.MigrateAsync();
+            await using var db = new SelfHostedDbContext(options, tenant, actor);
+            if (mode == "upgrade")
+                await db.Database.MigrateAsync("20261211000002_AddFileStagingOwner");
+            else
+                await db.Database.MigrateAsync();
             db.Tenants.Add(new Tenant { Id = tenant.TenantId, Name = "Protected continuity fixture", Slug = database }); await db.SaveChangesAsync();
             var graph = new SelfHostedGraphStore(db, tenant, new(db, tenant, storage, NullLogger<PortableImportService>.Instance), new(db, tenant, storage, Options.Create(new SelfHostedOptions()), NullLogger<PortableExportService>.Instance), storage);
             var json = new JsonSerializerOptions(JsonSerializerDefaults.Web); json.Converters.Add(new System.Text.Json.Serialization.JsonStringEnumConverter());
@@ -101,16 +108,17 @@ public sealed class ProtectedFileContinuityPostgresTests
             if (kind == "binary") { projection.SizeBytes = replacement.Length; projection.BinarySha256 = ArchivePeerProof.Fingerprint(replacement); }
             var builder = WebApplication.CreateBuilder(); builder.WebHost.UseTestServer(); builder.Services.AddSingleton(db); builder.Services.AddSingleton(lifecycle); builder.Services.AddSingleton(graph); builder.Services.AddSingleton(new SelfHostedSealedFiles(db, tenant, lifecycle, storage)); builder.Services.AddSingleton<IVaultAccessService>(new VaultAccessService(db));
             await using var app = builder.Build(); app.Use(async (http, next) => { http.User = new(new ClaimsIdentity([new(ClaimTypes.NameIdentifier, user.Id.ToString()), new("tenantId", tenant.TenantId.ToString()), new(ClaimTypes.Role, "User")], "synthetic")); await next(); }); app.MapEncryptedVaultEndpoints(); await app.StartAsync(); using var client = app.GetTestClient();
-            fault.Target = mode.Contains("grant") ? grant.Id : mode == "user" ? user.Id : mode is "membership" or "role" ? membership.Id : mode is "owner" or "late-inactive" ? owner.KnowledgeId : mode == "storage-revision" ? file.Id : tenant.TenantId;
-            fault.FileId = file.Id; db.ChangeTracker.Clear(); fault.Armed = mode is not ("success" or "retired");
+            fault.Target = mode.Contains("grant") ? grant.Id : mode == "user" ? user.Id : mode is "membership" or "role" ? membership.Id : mode is "owner" or "owner-before" or "late-inactive" ? owner.KnowledgeId : mode == "storage-revision" ? file.Id : tenant.TenantId;
+            fault.FileId = file.Id; db.ChangeTracker.Clear(); fault.Armed = mode is not ("success" or "retired" or "upgrade");
             using var request = new HttpRequestMessage(HttpMethod.Put, $"/api/v1/encrypted/files/{file.Id}"); request.Headers.TryAddWithoutValidation("If-Match", revision);
             if (kind == "metadata") request.Content = JsonContent.Create(new ProtectedFileWrite { VaultId = vault, Record = projection, PayloadKeyReferences = refs }, options: json);
             else { var form = new MultipartFormDataContent(); form.Add(new StringContent(vault.ToString()), "vaultId"); form.Add(new StringContent(JsonSerializer.Serialize(projection, json)), "record"); form.Add(new StringContent(JsonSerializer.Serialize(refs, json)), "payloadKeyReferences"); form.Add(new ByteArrayContent(replacement), "binary", "ordinary.bin"); request.Content = form; }
             using var response = await client.SendAsync(request);
             // The owning item cannot change during the write, so that write completes.
-            var success = mode is "success" or "retired" or "role" or "owner";
-            if (mode is not ("success" or "retired")) Assert.True(fault.Fired);
+            var success = mode is "upgrade" or "success" or "retired" or "role" or "owner";
+            if (mode is not ("success" or "retired" or "upgrade")) Assert.True(fault.Fired);
             Assert.True(response.StatusCode == (success ? HttpStatusCode.OK : mode is "storage-revision" or "late-inactive" ? HttpStatusCode.Conflict : HttpStatusCode.Forbidden), $"{kind}/{mode}: HTTP {(int)response.StatusCode}: {await response.Content.ReadAsStringAsync()}");
+            if (mode == "upgrade") await UpgradePopulatedLibraryAsync(db, tenant.TenantId, user.Id, vault);
             await using var fresh = new SelfHostedDbContext(new DbContextOptionsBuilder<SelfHostedDbContext>().UseNpgsql(connection.ConnectionString).Options, tenant, actor);
             var rows = await fresh.FileRecords.IgnoreQueryFilters().AsNoTracking().ToListAsync(); Assert.Equal(success && kind == "binary" ? 2 : 1, rows.Count);
             var retained = rows.Single(r => r.Id == file.Id); Assert.Equal(success && kind == "metadata" ? projection.EncryptedFieldsJson : originalFields, retained.EncryptedFieldsJson);
@@ -152,13 +160,72 @@ public sealed class ProtectedFileContinuityPostgresTests
         finally { await using var drop = new NpgsqlCommand($"DROP DATABASE \"{database}\" WITH (FORCE)", admin); await drop.ExecuteNonQueryAsync(); if (Directory.Exists(directory)) Directory.Delete(directory, true); }
     }
 
+    private static async Task UpgradePopulatedLibraryAsync(SelfHostedDbContext db, Guid tenant, Guid actor, Guid protectedVault)
+    {
+        const string previous = "20261211000002_AddFileStagingOwner";
+        Assert.Equal(previous, (await db.Database.GetAppliedMigrationsAsync()).Last());
+        Assert.Equal(2, await db.FileRecords.CountAsync());
+        var ordinary = new Vault { Name = "Ordinary", TenantId = tenant };
+        var note = new Knowledge { Title = "Linden", Content = "Retain this text", TenantId = tenant };
+        var reader = new User { Username = "reader", IsActive = true, TenantId = tenant };
+        db.AddRange(ordinary, note, reader);
+        db.KnowledgeVaults.Add(new() { TenantId = tenant, VaultId = ordinary.Id, KnowledgeId = note.Id, IsPrimary = true });
+        db.UserTenantMemberships.Add(new() { TenantId = tenant, UserId = reader.Id, IsActive = true });
+        db.UserPermissions.Add(new() { TenantId = tenant, UserId = reader.Id, HasAllVaultsAccess = false });
+        db.UserVaultAccess.Add(new() { TenantId = tenant, UserId = reader.Id, VaultId = ordinary.Id, CanRead = true, CanWrite = false });
+        db.EnrichmentOutbox.Add(new() { KnowledgeId = note.Id, TenantId = tenant, RetryCount = 1 });
+        var provider = new EphemeralDataProtectionProvider();
+        var protector = provider.CreateProtector("Knowz.SelfHosted.PlatformSync")
+            .CreateProtector($"Knowz.SelfHosted.PlatformSync.{tenant}");
+        var destination = new PlatformConnection
+        {
+            TenantId = tenant, CreatedByUserId = actor, PlatformApiUrl = "https://sync.example.invalid",
+            ApiKeyProtected = protector.Protect("disposable-fixture"), RemoteTenantId = Guid.NewGuid()
+        };
+        db.PlatformConnections.Add(destination);
+        var cursor = new DateTime(2026,12,1,12,0,0,DateTimeKind.Utc);
+        db.VaultSyncLinks.Add(new() { PlatformConnectionId = destination.Id, LocalVaultId = ordinary.Id,
+            RemoteVaultId = Guid.NewGuid(), RemoteTenantId = destination.RemoteTenantId.Value,
+            SyncEnabled = false, LastPullCursor = cursor });
+        await db.SaveChangesAsync();
+        db.ChangeTracker.Clear();
+
+        await db.Database.MigrateAsync();
+        await db.Database.MigrateAsync(); // replay startup on the already upgraded database
+        db.ChangeTracker.Clear();
+        Assert.Contains("20261214115104_ScopeUserPermissionsByTenantAndUser", await db.Database.GetAppliedMigrationsAsync());
+        Assert.Equal(note.Content, (await db.KnowledgeItems.SingleAsync(k => k.Id == note.Id)).Content);
+        var pending = await db.EnrichmentOutbox.SingleAsync(x => x.KnowledgeId == note.Id);
+        Assert.Equal(1, pending.RetryCount);
+        Assert.Equal(EnrichmentStatus.Pending, pending.Status);
+        var connection = await db.PlatformConnections.SingleAsync(x => x.Id == destination.Id);
+        Assert.Equal(destination.PlatformApiUrl, connection.PlatformApiUrl);
+        Assert.Equal("disposable-fixture", protector.Unprotect(connection.ApiKeyProtected));
+        var link = await db.VaultSyncLinks.SingleAsync(x => x.LocalVaultId == ordinary.Id);
+        Assert.Equal(connection.Id, link.PlatformConnectionId);
+        Assert.Equal(cursor, link.LastPullCursor);
+        Assert.False(link.SyncEnabled);
+        Assert.Equal(2, await db.UserPermissions.CountAsync(p => !p.HasAllVaultsAccess));
+        Assert.True(await db.UserVaultAccess.AnyAsync(g => g.UserId == actor && g.VaultId == protectedVault && g.CanWrite));
+        Assert.False(await db.UserVaultAccess.AnyAsync(g => g.UserId == reader.Id && g.VaultId == protectedVault));
+        Assert.True(await db.UserVaultAccess.AnyAsync(g => g.UserId == reader.Id && g.VaultId == ordinary.Id && g.CanRead && !g.CanWrite));
+    }
+
     private sealed class ProtectedFileFault(string connectionString, string mode) : SaveChangesInterceptor
     {
         public bool Armed { get; set; } public bool Fired { get; private set; } public Guid Target { get; set; } public Guid FileId { get; set; }
         public bool AfterStorage => mode.StartsWith("storage-");
+        public override async ValueTask<InterceptionResult<int>> SavingChangesAsync(
+            DbContextEventData eventData, InterceptionResult<int> result, CancellationToken ct = default)
+        {
+            if (Armed && mode == "owner-before" && eventData.Context!.Database.CurrentTransaction != null)
+                await InjectAsync(ct);
+            return result;
+        }
+
         public override async ValueTask<int> SavedChangesAsync(SaveChangesCompletedEventData eventData, int result, CancellationToken ct = default)
         {
-            if (Armed && !AfterStorage && eventData.Context!.Database.CurrentTransaction != null && eventData.Context.ChangeTracker.Entries<FileRecord>().Any(e => e.Entity.Id == FileId))
+            if (Armed && mode != "owner-before" && !AfterStorage && eventData.Context!.Database.CurrentTransaction != null && eventData.Context.ChangeTracker.Entries<FileRecord>().Any(e => e.Entity.Id == FileId))
             {
                 if (mode == "late-inactive")
                 {
@@ -174,7 +241,7 @@ public sealed class ProtectedFileContinuityPostgresTests
         {
             if (!Armed) return; Armed = false;
             await using var connection = new NpgsqlConnection(connectionString); await connection.OpenAsync(ct);
-            var statement = mode switch { "grant" or "storage-grant" => "UPDATE \"UserVaultAccess\" SET \"CanWrite\" = FALSE WHERE \"Id\" = @id", "user" => "UPDATE \"Users\" SET \"IsActive\" = FALSE WHERE \"Id\" = @id", "owner" => "UPDATE \"KnowledgeItems\" SET \"IsDeleted\" = TRUE WHERE \"Id\" = @id", "membership" => "UPDATE \"UserTenantMemberships\" SET \"IsActive\" = FALSE WHERE \"Id\" = @id", "role" => "UPDATE \"UserTenantMemberships\" SET \"Role\" = 0 WHERE \"Id\" = @id", "storage-revision" => "UPDATE \"FileRecords\" SET \"UpdatedAt\" = NOW() WHERE \"Id\" = @id", _ => "UPDATE \"Tenants\" SET \"IsActive\" = FALSE WHERE \"Id\" = @id" };
+            var statement = mode switch { "grant" or "storage-grant" => "UPDATE \"UserVaultAccess\" SET \"CanWrite\" = FALSE WHERE \"Id\" = @id", "user" => "UPDATE \"Users\" SET \"IsActive\" = FALSE WHERE \"Id\" = @id", "owner" or "owner-before" => "UPDATE \"KnowledgeItems\" SET \"IsDeleted\" = TRUE WHERE \"Id\" = @id", "membership" => "UPDATE \"UserTenantMemberships\" SET \"IsActive\" = FALSE WHERE \"Id\" = @id", "role" => "UPDATE \"UserTenantMemberships\" SET \"Role\" = 0 WHERE \"Id\" = @id", "storage-revision" => "UPDATE \"FileRecords\" SET \"UpdatedAt\" = NOW() WHERE \"Id\" = @id", _ => "UPDATE \"Tenants\" SET \"IsActive\" = FALSE WHERE \"Id\" = @id" };
             await using var command = new NpgsqlCommand(statement, connection); command.Parameters.AddWithValue("id", Target); await CustodyFence.RunAsync(command, waits: mode == "owner", ct); Fired = true;
         }
     }

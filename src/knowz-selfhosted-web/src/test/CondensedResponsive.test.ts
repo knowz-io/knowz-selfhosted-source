@@ -21,7 +21,8 @@ describe('condensed responsive reachability', () => {
     expect(tabs).toMatch(/overflow-x-auto/)
     expect(tabs).toMatch(/flex-nowrap/)
     expect(contentTabs).toMatch(/overflow-x-auto/)
-    expect(contentTabs).toMatch(/min-w-full w-max|w-max min-w-full/)
+    expect(contentTabs).toMatch(/grid-cols-2/)
+    expect(contentTabs).toMatch(/sm:min-w-full sm:w-max/)
   })
 
   it('stacks detail actions and constrains chat/dialog overlays on mobile', () => {

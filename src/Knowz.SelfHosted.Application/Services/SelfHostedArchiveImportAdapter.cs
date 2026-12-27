@@ -183,7 +183,11 @@ public sealed partial class SelfHostedArchiveImportAdapter(SelfHostedDbContext d
             await SelfHostedRecoveredCustodyService.RecordImportAnchorsAsync(db, actor.TenantId, plan.PlanId, archive.Manifest.ArchiveId,
                 archive.ManifestSha256, plan.MappingSha256, publicGraphDigest, archive.SourceTrust, contexts, keys, ct);
             journal.Status = "committed"; journal.MappingSha256 = plan.MappingSha256; journal.CommitId = Guid.NewGuid();
-            journal.PreservedPayloadCount = plan.RequiredPayloadCount - state.Unpreserved; journal.UpdatedAt = DateTime.UtcNow;
+            journal.PreservedPayloadCount = plan.RequiredPayloadCount - state.Unpreserved;
+            // The journal uses PostgreSQL microseconds. Write the same instant into
+            // the JSON receipt so exact recovery checks survive a database round trip.
+            var committedAt = DateTime.UtcNow;
+            journal.UpdatedAt = committedAt.AddTicks(-(committedAt.Ticks % TimeSpan.TicksPerMicrosecond));
             journal.CommitReceiptJson = JsonSerializer.Serialize(new ArchiveCommitReceipt {
                 PlanId = plan.PlanId, ArchiveId = plan.ArchiveId, ManifestSha256 = plan.ManifestSha256, SourceSnapshot = plan.SourceSnapshot,
                 DestinationTenantId = actor.TenantId, MappingSha256 = plan.MappingSha256, SourceTrust = plan.SourceTrust,

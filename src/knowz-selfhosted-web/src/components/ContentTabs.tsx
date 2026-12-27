@@ -18,14 +18,16 @@ interface ContentTabsProps {
 export default function ContentTabs({ activeTab, onTabChange, tabs }: ContentTabsProps) {
   return (
     <div className="overflow-x-auto border-b border-border/60">
-      <nav className="-mb-px flex min-w-full w-max space-x-1" aria-label="Content tabs">
+      <nav className="-mb-px grid grid-cols-2 gap-1 sm:flex sm:min-w-full sm:w-max" aria-label="Content tabs">
         {tabs.map(({ id, label, icon: Icon, count }) => {
           const isActive = activeTab === id
           return (
             <button
               key={id}
+              type="button"
+              aria-pressed={isActive}
               onClick={() => onTabChange(id)}
-              className={`inline-flex items-center gap-1.5 whitespace-nowrap py-2.5 px-3 border-b-2 text-sm font-medium transition-colors ${
+              className={`inline-flex items-center justify-center gap-1.5 whitespace-nowrap py-2.5 px-1 sm:px-3 border-b-2 text-sm font-medium transition-colors ${
                 isActive
                   ? 'border-primary text-primary font-semibold'
                   : 'border-transparent text-muted-foreground hover:text-foreground hover:border-border'

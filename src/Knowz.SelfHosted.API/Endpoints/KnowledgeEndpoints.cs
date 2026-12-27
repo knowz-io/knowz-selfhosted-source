@@ -637,6 +637,7 @@ public static class KnowledgeEndpoints
             return Results.Ok(new
             {
                 status,
+                aiUnavailable = context.RequestServices.GetService<IOpenAIService>() is null or NoOpOpenAIService,
                 isIndexed = knowledge.IsIndexed,
                 updatedAt = knowledge.UpdatedAt != default ? knowledge.UpdatedAt.ToString("o") : knowledge.IndexedAt?.ToString("o")
             });

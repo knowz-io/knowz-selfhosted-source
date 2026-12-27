@@ -3,26 +3,8 @@ using Knowz.MCP.Middleware;
 
 namespace Knowz.MCP.Services.Proxy;
 
-/// <summary>
-/// Proxy mode tool backend: forwards tool calls to the Knowz Platform API.
-/// Wraps the existing McpApiProxyService.
-/// </summary>
-public class ProxyToolBackend : IToolBackend
+internal static class McpTransportErrors
 {
-    private readonly IMcpApiProxyService _proxyService;
-    private readonly IHttpContextAccessor _httpContextAccessor;
-    private readonly ILogger<ProxyToolBackend> _logger;
-
-    public ProxyToolBackend(
-        IMcpApiProxyService proxyService,
-        IHttpContextAccessor httpContextAccessor,
-        ILogger<ProxyToolBackend> logger)
-    {
-        _proxyService = proxyService;
-        _httpContextAccessor = httpContextAccessor;
-        _logger = logger;
-    }
-
     private readonly record struct ParsedErrorDetails(
         string? Error,
         string? Code,
@@ -260,110 +242,5 @@ public class ProxyToolBackend : IToolBackend
             string.IsNullOrWhiteSpace(code) ? null : code,
             retryAfterSeconds,
             string.IsNullOrWhiteSpace(traceId) ? null : traceId);
-    }
-
-    public async Task<string> ExecuteToolAsync(
-        string toolName,
-        Dictionary<string, object> arguments,
-        CancellationToken cancellationToken = default)
-    {
-        var context = _httpContextAccessor.HttpContext
-            ?? throw new InvalidOperationException("No HttpContext available");
-
-        var apiKey = context.Items["ApiKey"] as string
-            ?? throw new InvalidOperationException("No API key available for proxy mode");
-
-        _logger.LogInformation("ProxyToolBackend: Forwarding tool {ToolName} to Knowz API", toolName);
-
-        try
-        {
-            var payload = new Dictionary<string, object>
-            {
-                ["name"] = toolName,
-                ["arguments"] = arguments
-            };
-
-            var sandboxVaultId = context.GetSandboxVaultId();
-            if (!string.IsNullOrWhiteSpace(sandboxVaultId))
-            {
-                payload["sandboxVaultId"] = sandboxVaultId.Trim();
-            }
-
-            var result = await _proxyService.ProxyRequestAsync<Dictionary<string, object>, object>(
-                $"tools/call",
-                payload,
-                apiKey,
-                cancellationToken);
-
-            if (TryExtractToolText(result, out var toolText))
-            {
-                return toolText;
-            }
-
-            return result != null
-                ? JsonSerializer.Serialize(result)
-                : "{}";
-        }
-        catch (McpProxyException ex)
-        {
-            var formatted = FormatProxyError(ex, toolName, context.TraceIdentifier);
-
-            _logger.LogWarning(
-                ex,
-                "ProxyToolBackend: Tool {ToolName} failed with HTTP {StatusCode} (CorrelationId={CorrelationId}, ErrorCode={ErrorCode}, RetryAfter={RetryAfterSeconds}): {Error}",
-                toolName,
-                formatted.StatusCode,
-                formatted.CorrelationId ?? "(none)",
-                formatted.ErrorCode ?? "(none)",
-                formatted.RetryAfterSeconds,
-                formatted.Message);
-
-            return JsonSerializer.Serialize(formatted.ToToolPayload());
-        }
-        catch (TimeoutException ex)
-        {
-            var formatted = FormatTimeoutError(toolName, context.TraceIdentifier);
-            _logger.LogError(ex, "ProxyToolBackend: Tool {ToolName} timed out waiting for Knowz API", toolName);
-            return JsonSerializer.Serialize(formatted.ToToolPayload());
-        }
-        catch (HttpRequestException ex)
-        {
-            var formatted = FormatUnreachableError(toolName, context.TraceIdentifier);
-            _logger.LogError(ex, "ProxyToolBackend: Tool {ToolName} failed because Knowz API was unreachable", toolName);
-            return JsonSerializer.Serialize(formatted.ToToolPayload());
-        }
-    }
-
-    private static bool TryExtractToolText(object? result, out string toolText)
-    {
-        toolText = string.Empty;
-        if (result is not JsonElement element || element.ValueKind != JsonValueKind.Object)
-        {
-            return false;
-        }
-
-        if (!element.TryGetProperty("content", out var content) ||
-            content.ValueKind != JsonValueKind.Array ||
-            content.GetArrayLength() == 0)
-        {
-            return false;
-        }
-
-        var first = content[0];
-        if (first.ValueKind != JsonValueKind.Object ||
-            !first.TryGetProperty("text", out var textElement) ||
-            textElement.ValueKind != JsonValueKind.String)
-        {
-            return false;
-        }
-
-        var text = textElement.GetString();
-        if (string.IsNullOrWhiteSpace(text))
-        {
-            return false;
-        }
-
-        toolText = text;
-        return true;
     }
 }
