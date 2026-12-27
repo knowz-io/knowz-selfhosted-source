@@ -10,8 +10,6 @@ namespace Knowz.SelfHosted.Tests.GitCommitHistoryTests;
 /// layer, so the scanner runs inline from <c>GitCommitHistoryService</c> and
 /// <c>CommitElaborationPromptBuilder</c> — behaviour is identical.
 ///
-/// WorkGroupID: kc-feat-git-commit-knowledge-sync-20260410
-/// NodeID: SelfHostedCommitHistoryParity (NODE-4)
 /// </summary>
 public class CommitSecretScannerTests
 {

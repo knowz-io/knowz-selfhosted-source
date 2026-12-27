@@ -1,7 +1,7 @@
-# Stage 1: Build
+# Stage 1: Build. The output is plain HTML, JS and CSS, so it is built once for every processor type.
 # Base images pinned by digest (multi-arch manifest-list digests, supply-chain integrity).
 # Refresh: docker buildx imagetools inspect <image>:<tag>  (update tag + digest together).
-FROM node:22-alpine@sha256:16e22a550f3863206a3f701448c45f7912c6896a62de43add43bb9c86130c3e2 AS builder
+FROM --platform=$BUILDPLATFORM node:22-alpine@sha256:16e22a550f3863206a3f701448c45f7912c6896a62de43add43bb9c86130c3e2 AS builder
 
 WORKDIR /app
 

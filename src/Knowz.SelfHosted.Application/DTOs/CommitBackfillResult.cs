@@ -13,8 +13,6 @@ namespace Knowz.SelfHosted.Application.DTOs;
 /// relinked from this endpoint — the repository must be re-synced to repopulate the key.
 /// </para>
 ///
-/// WorkGroupID: kc-feat-commit-history-polish-20260411-051000
-/// NodeID: NODE-3 CommitBackfillEndpoint
 /// </summary>
 public sealed record CommitBackfillResult(
     int Processed,

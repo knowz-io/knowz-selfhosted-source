@@ -1,7 +1,7 @@
 #!/usr/bin/env bats
 # =============================================================================
 # Bats tests for post-deploy-smoke.sh
-# Spec: knowzcode/specs/SH_ENTERPRISE_SMOKE_TEST.md
+# Spec: docs/specs/SH_ENTERPRISE_SMOKE_TEST.md
 #
 # Mocks `curl`, `jq`, and `az` via a stub PATH directory. Each test seeds
 # fixture response bodies and asserts the script exits with the expected

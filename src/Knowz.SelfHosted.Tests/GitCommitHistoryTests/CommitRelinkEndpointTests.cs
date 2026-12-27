@@ -10,6 +10,7 @@ using Knowz.Core.Enums;
 using Knowz.Core.Interfaces;
 using Knowz.SelfHosted.Application.Interfaces;
 using Knowz.SelfHosted.Infrastructure.Data;
+using Knowz.SelfHosted.Infrastructure.Data.Entities;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
@@ -26,8 +27,6 @@ namespace Knowz.SelfHosted.Tests.GitCommitHistoryTests;
 /// <c>FEAT_CommitBackfillEndpoint.md</c>. Uses the same in-memory DB harness as
 /// <see cref="CommitHistoryEndpointTests"/> — JWT auth with controlled role claim.
 ///
-/// WorkGroupID: kc-feat-commit-history-polish-20260411-051000
-/// NodeID: NODE-3 CommitBackfillEndpoint
 /// </summary>
 public class CommitRelinkEndpointTests : IAsyncLifetime
 {
@@ -118,8 +117,21 @@ public class CommitRelinkEndpointTests : IAsyncLifetime
         public SelfHostedDbContext CreateDbContext() => new(_options, _tenantProvider);
     }
 
-    private static string BuildJwt(Guid userId, Guid tenantId, string role)
+    private string BuildJwt(Guid userId, Guid tenantId, string role)
     {
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<SelfHostedDbContext>();
+            if (!db.Tenants.Any(t => t.Id == tenantId))
+                db.Tenants.Add(new Tenant { Id = tenantId, Name = "Commit Relink Test", Slug = "commit-relink-test", IsActive = true });
+            var parsedRole = Enum.TryParse<UserRole>(role, ignoreCase: true, out var r) ? r : UserRole.User;
+            if (!db.Users.Any(u => u.Id == userId))
+                db.Users.Add(new User { Id = userId, TenantId = tenantId, Username = $"cr-{userId:N}", PasswordHash = "unused", Role = parsedRole, IsActive = true });
+            if (!db.UserTenantMemberships.Any(m => m.UserId == userId && m.TenantId == tenantId))
+                db.UserTenantMemberships.Add(new UserTenantMembership { UserId = userId, TenantId = tenantId, Role = parsedRole, IsActive = true });
+            db.SaveChanges();
+        }
+
         var key = new SymmetricSecurityKey(Encoding.UTF8.GetBytes(JwtSecret));
         var credentials = new SigningCredentials(key, SecurityAlgorithms.HmacSha256);
 

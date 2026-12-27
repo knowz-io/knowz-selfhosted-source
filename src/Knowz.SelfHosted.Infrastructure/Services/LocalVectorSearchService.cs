@@ -54,8 +54,8 @@ public class LocalVectorSearchService : ISearchService
 
         try
         {
-            // Build base query for knowledge items (tenant-scoped via global query filter)
-            var baseQuery = PortableProcessingPolicy.AllowedKnowledge(_db);
+            // Build base query for knowledge items (tenant-scoped via global query filter, excluding protected vaults)
+            var baseQuery = await PortableProcessingPolicy.AllowedOrdinaryKnowledgeAsync(_db, cancellationToken);
 
             // Apply vault filter
             if (vaultId.HasValue)
@@ -426,7 +426,6 @@ public class LocalVectorSearchService : ISearchService
             termScore += ComputeFieldTermScore(title, term, 3.0);
             termScore += ComputeFieldTermScore(content, term, 2.5);
             // BriefSummary: high-signal condensed summary for search quality
-            // WorkGroupID: kc-feat-selfhosted-retrieval-policy-20260413-030000
             termScore += ComputeFieldTermScore(briefSummary, term, 2.5);
             termScore += ComputeFieldTermScore(summary, term, 2.0);
             termScore += ComputeFieldTermScore(contextSummary, term, 1.5);
@@ -482,7 +481,7 @@ public class LocalVectorSearchService : ISearchService
         if (terms.Length == 0)
             return new List<SearchResultItem>();
 
-        var baseQuery = PortableProcessingPolicy.AllowedKnowledge(_db);
+        var baseQuery = await PortableProcessingPolicy.AllowedOrdinaryKnowledgeAsync(_db, cancellationToken);
         foreach (var term in terms)
         {
             var pattern = $"%{term}%";

@@ -14,10 +14,12 @@ public class RedisMcpSessionStore : IMcpSessionStore
     private readonly ILogger<RedisMcpSessionStore> _logger;
     private readonly TimeSpan _sessionTimeout;
     private readonly ConcurrentDictionary<string, SessionData> _fallbackStore = new();
+    private readonly ConcurrentDictionary<string, SessionData> _fallbackOpaqueTokens = new();
     private bool _redisAvailable = true;
     private readonly bool _failClosed;
 
     private const string KeyPrefix = "session:";
+    internal const string OpaqueTokenKeyPrefix = "oauth-token:";
 
     public RedisMcpSessionStore(IDistributedCache cache, ILogger<RedisMcpSessionStore> logger, IConfiguration configuration)
     {
@@ -33,12 +35,22 @@ public class RedisMcpSessionStore : IMcpSessionStore
 
     public TimeSpan SessionTimeout => _sessionTimeout;
 
-    public void StoreApiKey(string sessionId, string apiKey)
+    public void StoreApiKey(string sessionId, string apiKey) =>
+        StoreSession(sessionId, apiKey, sandboxVaultId: null);
+
+    public void StoreSession(string sessionId, string apiKey, string? sandboxVaultId)
     {
         if (string.IsNullOrWhiteSpace(sessionId) || string.IsNullOrWhiteSpace(apiKey))
             return;
 
-        var data = new SessionData { ApiKey = apiKey, LastActivity = DateTime.UtcNow };
+        var data = new SessionData
+        {
+            ApiKey = apiKey,
+            OwnerHash = SseStreamOwner.For(apiKey),
+            SandboxVaultId = NormalizeSandbox(sandboxVaultId),
+            Kind = McpSessionEntryKind.McpTransportSession,
+            LastActivity = DateTime.UtcNow
+        };
 
         try
         {
@@ -66,7 +78,10 @@ public class RedisMcpSessionStore : IMcpSessionStore
         }
     }
 
-    public string? GetApiKey(string sessionId)
+    public string? GetApiKey(string sessionId) =>
+        GetSession(sessionId)?.ApiKey;
+
+    public McpSessionEntry? GetSession(string sessionId)
     {
         if (string.IsNullOrWhiteSpace(sessionId))
             return null;
@@ -79,24 +94,155 @@ public class RedisMcpSessionStore : IMcpSessionStore
             {
                 var data = JsonSerializer.Deserialize<SessionData>(json);
                 _redisAvailable = true;
-                return data?.ApiKey;
+                return ToSessionEntry(data);
             }
         }
         catch (Exception ex)
         {
             _redisAvailable = false;
             SessionStoreFailure.ThrowIfFailClosed(_failClosed, ex, "session.get", _logger);
-            _logger.LogWarning(ex, "Redis unavailable during GetApiKey for MCP session, checking fallback");
+            _logger.LogWarning(ex, "Redis unavailable during GetSession for MCP session, checking fallback");
         }
 
         if (_fallbackStore.TryGetValue(sessionId, out var fallbackData))
         {
             fallbackData.LastActivity = DateTime.UtcNow;
-            return fallbackData.ApiKey;
+            return ToSessionEntry(fallbackData);
         }
 
         return null;
     }
+
+    public void StoreOpaqueAccessToken(string accessToken, string apiKey)
+    {
+        if (string.IsNullOrWhiteSpace(accessToken) || string.IsNullOrWhiteSpace(apiKey))
+            return;
+
+        var data = new SessionData
+        {
+            ApiKey = apiKey,
+            OwnerHash = SseStreamOwner.For(apiKey),
+            SandboxVaultId = null,
+            Kind = McpSessionEntryKind.OAuthOpaqueToken,
+            LastActivity = DateTime.UtcNow
+        };
+
+        try
+        {
+            var json = JsonSerializer.Serialize(data);
+            var options = new DistributedCacheEntryOptions
+            {
+                SlidingExpiration = _sessionTimeout
+            };
+
+            _cache.SetString(OpaqueTokenKeyPrefix + accessToken, json, options);
+            _redisAvailable = true;
+
+            _logger.LogDebug("Stored opaque OAuth access token in Redis");
+        }
+        catch (Exception ex)
+        {
+            _redisAvailable = false;
+            SessionStoreFailure.ThrowIfFailClosed(_failClosed, ex, "oauth_token.store", _logger);
+            _logger.LogWarning(ex, "Redis unavailable, falling back to in-memory for opaque OAuth access token");
+
+            _fallbackOpaqueTokens.AddOrUpdate(
+                accessToken,
+                _ => data,
+                (_, _) => data);
+        }
+    }
+
+    public string? GetOpaqueAccessTokenApiKey(string accessToken) =>
+        GetOpaqueAccessToken(accessToken)?.ApiKey;
+
+    public McpSessionEntry? GetOpaqueAccessToken(string accessToken)
+    {
+        if (string.IsNullOrWhiteSpace(accessToken))
+            return null;
+
+        try
+        {
+            var json = _cache.GetString(OpaqueTokenKeyPrefix + accessToken);
+            if (json != null)
+            {
+                var data = JsonSerializer.Deserialize<SessionData>(json);
+                _redisAvailable = true;
+                return ToOpaqueTokenEntry(data);
+            }
+        }
+        catch (Exception ex)
+        {
+            _redisAvailable = false;
+            SessionStoreFailure.ThrowIfFailClosed(_failClosed, ex, "oauth_token.get", _logger);
+            _logger.LogWarning(ex, "Redis unavailable during GetOpaqueAccessToken, checking fallback");
+        }
+
+        if (_fallbackOpaqueTokens.TryGetValue(accessToken, out var fallbackData))
+        {
+            fallbackData.LastActivity = DateTime.UtcNow;
+            return ToOpaqueTokenEntry(fallbackData);
+        }
+
+        return null;
+    }
+
+    public void RemoveOpaqueAccessToken(string accessToken)
+    {
+        if (string.IsNullOrWhiteSpace(accessToken))
+            return;
+
+        try
+        {
+            _cache.Remove(OpaqueTokenKeyPrefix + accessToken);
+            _logger.LogDebug("Removed opaque OAuth access token from Redis");
+        }
+        catch (Exception ex)
+        {
+            SessionStoreFailure.ThrowIfFailClosed(_failClosed, ex, "oauth_token.remove", _logger);
+            _logger.LogWarning(ex, "Redis unavailable during RemoveOpaqueAccessToken");
+        }
+
+        _fallbackOpaqueTokens.TryRemove(accessToken, out _);
+    }
+
+    private static McpSessionEntry? ToSessionEntry(SessionData? data)
+    {
+        if (data is null
+            || string.IsNullOrWhiteSpace(data.ApiKey)
+            || data.Kind != McpSessionEntryKind.McpTransportSession)
+            return null;
+
+        var ownerHash = string.IsNullOrWhiteSpace(data.OwnerHash)
+            ? SseStreamOwner.For(data.ApiKey)
+            : data.OwnerHash;
+        return new McpSessionEntry(
+            data.ApiKey,
+            ownerHash,
+            NormalizeSandbox(data.SandboxVaultId),
+            McpSessionEntryKind.McpTransportSession);
+    }
+
+    private static McpSessionEntry? ToOpaqueTokenEntry(SessionData? data)
+    {
+        if (data is null
+            || string.IsNullOrWhiteSpace(data.ApiKey)
+            || data.Kind != McpSessionEntryKind.OAuthOpaqueToken
+            || !string.IsNullOrWhiteSpace(data.SandboxVaultId))
+            return null;
+
+        var ownerHash = string.IsNullOrWhiteSpace(data.OwnerHash)
+            ? SseStreamOwner.For(data.ApiKey)
+            : data.OwnerHash;
+        return new McpSessionEntry(
+            data.ApiKey,
+            ownerHash,
+            SandboxVaultId: null,
+            Kind: McpSessionEntryKind.OAuthOpaqueToken);
+    }
+
+    private static string? NormalizeSandbox(string? sandboxVaultId) =>
+        string.IsNullOrWhiteSpace(sandboxVaultId) ? null : sandboxVaultId.Trim();
 
     public void RemoveSession(string sessionId)
     {
@@ -127,9 +273,22 @@ public class RedisMcpSessionStore : IMcpSessionStore
             _fallbackStore.TryRemove(sessionId, out _);
         }
 
-        if (expiredSessions.Count > 0)
+        var expiredTokens = _fallbackOpaqueTokens
+            .Where(kvp => kvp.Value.LastActivity < cutoff)
+            .Select(kvp => kvp.Key)
+            .ToList();
+
+        foreach (var accessToken in expiredTokens)
         {
-            _logger.LogInformation("Cleaned up {Count} expired in-memory fallback sessions", expiredSessions.Count);
+            _fallbackOpaqueTokens.TryRemove(accessToken, out _);
+        }
+
+        if (expiredSessions.Count > 0 || expiredTokens.Count > 0)
+        {
+            _logger.LogInformation(
+                "Cleaned up {SessionCount} expired in-memory fallback sessions and {TokenCount} expired opaque OAuth tokens",
+                expiredSessions.Count,
+                expiredTokens.Count);
         }
     }
 
@@ -140,6 +299,9 @@ public class RedisMcpSessionStore : IMcpSessionStore
     private class SessionData
     {
         public string? ApiKey { get; set; }
+        public string? OwnerHash { get; set; }
+        public string? SandboxVaultId { get; set; }
+        public McpSessionEntryKind Kind { get; set; } = McpSessionEntryKind.McpTransportSession;
         public DateTime LastActivity { get; set; }
     }
 

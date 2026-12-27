@@ -172,7 +172,6 @@ function CommentItem({
   setEditBody: (body: string) => void
   deleteConfirmId: string | null
   setDeleteConfirmId: (id: string | null) => void
-  // WorkGroupID: kc-fix-attach-delete-transcript-20260411-080000 — FEAT_CommentDeleteAttachmentChoice
   deleteFilesConfirm: boolean
   setDeleteFilesConfirm: (value: boolean) => void
   onReplySubmit: () => void
@@ -254,7 +253,7 @@ function CommentItem({
         {isDeleting && (
           <div className="mt-2 p-2 bg-red-50 dark:bg-red-900/20 border border-red-200 dark:border-red-800 rounded-lg text-sm">
             <p className="text-red-700 dark:text-red-300">Are you sure you want to delete this contribution?</p>
-            {/* WorkGroupID: kc-fix-attach-delete-transcript-20260411-080000 —
+            {/*
                 FEAT_CommentDeleteAttachmentChoice. Checkbox only visible when the comment has
                 >=1 attached file. Files used by other knowledge items/comments are preserved
                 automatically by the backend cross-reference check (R4). */}
@@ -409,7 +408,6 @@ export default function CommentSection({ knowledgeId }: CommentSectionProps) {
   const [editingId, setEditingId] = useState<string | null>(null)
   const [editBody, setEditBody] = useState('')
   const [deleteConfirmId, setDeleteConfirmId] = useState<string | null>(null)
-  // WorkGroupID: kc-fix-attach-delete-transcript-20260411-080000 — FEAT_CommentDeleteAttachmentChoice.
   // Checkbox state for "permanently delete files" in the delete confirmation banner.
   // Defaults to false (preserve). Resets to false every time a new delete confirm is opened.
   const [deleteFilesConfirm, setDeleteFilesConfirm] = useState(false)
@@ -456,7 +454,6 @@ export default function CommentSection({ knowledgeId }: CommentSectionProps) {
   })
 
   const deleteMut = useMutation({
-    // WorkGroupID: kc-fix-attach-delete-transcript-20260411-080000 — mutationFn now takes the
     // deleteFiles flag so the checkbox state propagates to the API.
     mutationFn: ({ commentId, deleteFiles }: { commentId: string; deleteFiles: boolean }) =>
       api.deleteComment(commentId, deleteFiles),
@@ -625,7 +622,6 @@ export default function CommentSection({ knowledgeId }: CommentSectionProps) {
               setEditBody={setEditBody}
               deleteConfirmId={deleteConfirmId}
               setDeleteConfirmId={(id) => {
-                // WorkGroupID: kc-fix-attach-delete-transcript-20260411-080000 —
                 // Reset checkbox each time the delete banner is closed/opened so a
                 // previous "checked" state can never leak into the next delete.
                 setDeleteConfirmId(id)

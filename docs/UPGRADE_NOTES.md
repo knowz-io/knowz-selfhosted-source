@@ -4,6 +4,31 @@ Release-specific operational guidance for self-hosted customers upgrading betwee
 
 ---
 
+## Upgrading to 0.20.1
+
+Take an encrypted backup, then upgrade. One small database migration applies on startup (an index on user permissions). It changes no data. Version 0.20.0 was never published.
+
+```bash
+knowz backup --edition selfhosted --encrypt --out knowz-before-0.20.1.tar.gz.enc
+knowz runtime upgrade --edition selfhosted --version 0.20.1
+```
+
+**Shares through Knowz Cloud**
+
+- "Voice and video replies" is a new choice when you share an item. It is off by default.
+- Syncing a share now stores a visitor's file as an attachment on the item, with the visitor's name, caption and approval state. The relay deletes its copy only after your installation has confirmed that it stored the file.
+- Revoking a share takes the page offline at once and first collects what visitors left. If a file cannot be stored, you are told and decide yourself.
+
+**Stricter access checks**
+
+- Every request checks that the user, the tenant and the membership are still active, and that the role is still valid. After an administrator changes someone's role, that person may have to sign in again.
+- Tenant administrators can no longer change other administrators, their own vault permissions, or users who also belong to another tenant. A super administrator can.
+- Administrators who are limited to certain vaults cannot manage users, vault permissions or tenant-wide prompts.
+- An MCP connection that is pinned to one vault (`?vaultId=...`) stays within that vault and cannot reach administration.
+- Items in a vault that holds encrypted content are left out of automatic processing.
+
+---
+
 ## Upgrading to 0.18.0
 
 Take an encrypted backup, then upgrade. Database migrations apply on startup.
@@ -63,7 +88,7 @@ Applies when you move **from 0.16.0** to any later release (0.16.1 through the c
 | `Azure.Storage.Blobs` | Pin to a single version across API + Infrastructure. Bump as a single commit (currently **12.27.0**). |
 | `ModelContextProtocol.AspNetCore` | Preview track. Pinned to an exact preview build (currently **0.4.1-preview.1**, no floating range). Roll to GA when available. |
 
-Last alignment: 2026-05-16, WorkGroup `kc-feat-selfhosted-platform-sync-20260516-162852` (`SelfHostedHealthHygiene` NodeID).
+Last alignment: 2026-05-16 (`SelfHostedHealthHygiene`).
 
 ---
 

@@ -14,7 +14,7 @@ using NSubstitute;
 namespace Knowz.SelfHosted.Tests.GitCommitHistoryTests;
 
 /// <summary>
-/// Tests for the per-item commit-history query (NodeID B —
+/// Tests for the per-item commit-history query (NodeID B
 /// SelfHostedKnowledgeCommitHistoryQuery). Covers VERIFY-B.1 through VERIFY-B.4
 /// from API_SelfHostedVaultKnowledgeCommits.md.
 ///
@@ -25,7 +25,6 @@ namespace Knowz.SelfHosted.Tests.GitCommitHistoryTests;
 /// endpoint uses to gate access. The endpoint itself is a thin pass-through
 /// verified by inspection.
 ///
-/// WorkGroupID: kc-feat-commit-knowledge-link-20260410-230500
 /// </summary>
 public class CommitHistoryQueryTests : IDisposable
 {

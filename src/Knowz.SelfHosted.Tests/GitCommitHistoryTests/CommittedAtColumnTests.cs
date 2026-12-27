@@ -20,7 +20,7 @@ namespace Knowz.SelfHosted.Tests.GitCommitHistoryTests;
 /// drives the commit-history sort, and participates in the R-5 precedence
 /// rule (column &gt; JSON &gt; CreatedAt) inside <c>MapCommitHistoryEntry</c>.
 ///
-/// VERIFY criteria covered (from knowzcode/specs/FEAT_CommittedAtColumn.md):
+/// VERIFY criteria covered (from docs/specs/FEAT_CommittedAtColumn.md):
 ///   VERIFY-2.1 Column exists on <see cref="SelfHostedDbContext"/> model.
 ///   VERIFY-2.3 Selfhosted ingestion populates the column AND keeps the
 ///              existing <c>PlatformData.committedAt</c> JSON key.
@@ -28,8 +28,6 @@ namespace Knowz.SelfHosted.Tests.GitCommitHistoryTests;
 ///   VERIFY-2.5 NULL CommittedAt falls back to CreatedAt for sort.
 ///   VERIFY-2.6 MapCommitHistoryEntry precedence: column &gt; JSON &gt; CreatedAt.
 ///
-/// WorkGroupID: kc-feat-commit-history-polish-20260411-051000
-/// NodeID: NODE-2 CommittedAtColumn
 /// </summary>
 public class CommittedAtColumnTests : IDisposable
 {

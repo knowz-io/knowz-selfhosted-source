@@ -203,7 +203,6 @@ describe('API Client - File Methods', () => {
     expect(options.method).toBe('DELETE')
   })
 
-  // WorkGroupID: kc-feat-file-delete-orphan-policy-20260616-140729 — FEAT_SelfHostedFileCleanupPolicy (N6).
   it('Should_OmitDeleteFilesParam_WhenUndefined', async () => {
     mockFetch.mockResolvedValueOnce({ ok: true, json: () => Promise.resolve({}) })
 

@@ -208,7 +208,6 @@ export default function KnowledgeDetailPage() {
     },
   })
 
-  // WorkGroupID: kc-feat-file-delete-orphan-policy-20260616-140729 — FEAT_SelfHostedFileCleanupPolicy (N6).
   // Config-backed cleanup policy. Cached for the component lifetime (a single GET). Tells us whether
   // to prompt the user on detach (PromptUser) or proceed silently (AutoCleanup / PreserveAlways).
   const { data: cleanupPolicy } = useQuery({

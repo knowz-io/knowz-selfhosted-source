@@ -9,7 +9,6 @@
  * - Triggering browser downloads of .knowzkey files
  * - Parsing v2 (encrypted), v1 (plaintext) JSON envelopes, AND legacy raw Base64
  *
- * NodeID: KeyFileExport / FEAT_PassphraseWrappedKeyFile (N4)
  */
 
 import type { KnowzKeyFileV2 } from './key-file-crypto'

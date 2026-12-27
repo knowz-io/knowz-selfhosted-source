@@ -19,8 +19,6 @@ namespace Knowz.SelfHosted.Application.Services.GitCommitHistory;
 /// Patterns MUST be kept in sync with platform <c>PromptSanitizer</c>. Drift between the
 /// two copies is tracked in the Group B debt list.
 ///
-/// WorkGroupID: kc-feat-git-commit-knowledge-sync-20260410
-/// NodeID: SelfHostedCommitHistoryParity (NODE-4)
 /// </summary>
 internal static class CommitPromptSanitizer
 {

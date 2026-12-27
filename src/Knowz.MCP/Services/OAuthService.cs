@@ -114,7 +114,7 @@ public class OAuthService : IOAuthService
     public string IssueOpaqueAccessToken(string apiKey, OidcUserClaims? claims = null)
     {
         var token = GenerateSecureCode();
-        _sessionStore.StoreApiKey(token, apiKey);
+        _sessionStore.StoreOpaqueAccessToken(token, apiKey);
         if (claims != null)
             StoreUserInfo(token, claims);
         return token;
@@ -125,7 +125,7 @@ public class OAuthService : IOAuthService
         // The session store is the source of truth for token validity — claims for a
         // revoked or expired token must not outlive it.
         if (string.IsNullOrWhiteSpace(accessToken) ||
-            string.IsNullOrWhiteSpace(_sessionStore.GetApiKey(accessToken)))
+            string.IsNullOrWhiteSpace(_sessionStore.GetOpaqueAccessTokenApiKey(accessToken)))
             return null;
 
         var key = UserInfoKey(accessToken);
@@ -155,7 +155,7 @@ public class OAuthService : IOAuthService
     public void StoreUserInfo(string accessToken, OidcUserClaims claims)
     {
         if (string.IsNullOrWhiteSpace(accessToken) ||
-            string.IsNullOrWhiteSpace(_sessionStore.GetApiKey(accessToken)))
+            string.IsNullOrWhiteSpace(_sessionStore.GetOpaqueAccessTokenApiKey(accessToken)))
             return;
 
         var key = UserInfoKey(accessToken);
@@ -629,6 +629,7 @@ public class TokenResult
     public required int ExpiresIn { get; init; }
     public required string Scope { get; init; }
     public string? RefreshToken { get; init; }
+    public int? RefreshExpiresIn { get; init; }
 }
 
 /// <summary>

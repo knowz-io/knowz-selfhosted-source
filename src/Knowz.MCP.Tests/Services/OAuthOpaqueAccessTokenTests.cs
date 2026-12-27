@@ -42,7 +42,7 @@ public class OAuthOpaqueAccessTokenTests
         result.Should().NotBeNull();
         result!.AccessToken.Should().NotBe(ApiKey);
         result.AccessToken.Should().NotStartWith("kz_").And.NotStartWith("ukz_").And.NotStartWith("ksh_");
-        _sessionStore.GetApiKey(result.AccessToken).Should().Be(ApiKey,
+        _sessionStore.GetOpaqueAccessTokenApiKey(result.AccessToken).Should().Be(ApiKey,
             "the opaque token must map back to the API key for downstream MCP auth");
     }
 
@@ -88,7 +88,7 @@ public class OAuthOpaqueAccessTokenTests
     public async Task RevokedOpaqueToken_NoLongerAuthenticates()
     {
         var tokenResult = RunAuthorizationCodeGrant("test-verifier")!;
-        _sessionStore.RemoveSession(tokenResult.AccessToken);
+        _sessionStore.RemoveOpaqueAccessToken(tokenResult.AccessToken);
 
         var context = CreateMcpRequestContext(tokenResult.AccessToken);
         var nextCalled = false;
@@ -114,7 +114,7 @@ public class OAuthOpaqueAccessTokenTests
         refreshed.Should().NotBeNull();
         refreshed!.AccessToken.Should().NotBe(ApiKey);
         refreshed.AccessToken.Should().NotBe(first.AccessToken, "refresh must mint a new opaque token");
-        _sessionStore.GetApiKey(refreshed.AccessToken).Should().Be(ApiKey);
+        _sessionStore.GetOpaqueAccessTokenApiKey(refreshed.AccessToken).Should().Be(ApiKey);
     }
 
     // IssueOpaqueAccessToken (client_credentials path) uses the same scheme
@@ -124,7 +124,7 @@ public class OAuthOpaqueAccessTokenTests
         var token = _service.IssueOpaqueAccessToken(ApiKey);
 
         token.Should().NotBe(ApiKey);
-        _sessionStore.GetApiKey(token).Should().Be(ApiKey);
+        _sessionStore.GetOpaqueAccessTokenApiKey(token).Should().Be(ApiKey);
     }
 
     // expires_in reflects the session store's real timeout, not an advisory constant

@@ -16,7 +16,6 @@ public record CommentResponse(
 /// <summary>
 /// Result of deleting a comment. Reports how many attached files were preserved
 /// (kept in storage) vs permanently deleted.
-/// WorkGroupID: kc-fix-attach-delete-transcript-20260411-080000 — FEAT_CommentDeleteAttachmentChoice
 /// </summary>
 public record CommentDeleteResult
 {

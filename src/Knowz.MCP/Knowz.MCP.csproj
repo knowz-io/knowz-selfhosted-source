@@ -38,6 +38,9 @@
     <!-- Embedded SEP-2640 Skills over MCP playbooks (spec MCP_SkillsExtension).
          Embedded inside Knowz.MCP.dll so hosted, self-hosted, and test hosts never depend on runtime file paths. -->
     <EmbeddedResource Include="Skills\**\*" LogicalName="Knowz.MCP.Skills/%(RecursiveDir)%(Filename)%(Extension)" />
+    <!-- The one source of MCP tool text (Config/McpToolText.cs). The CLI's local MCP server reads the same file
+         at build time (cli/packages/cli/scripts/sync-mcp-tool-text.mjs). Embedded for the same reason as Skills. -->
+    <EmbeddedResource Include="ToolText\mcp-tool-text.json" LogicalName="Knowz.MCP.ToolText/mcp-tool-text.json" />
   </ItemGroup>
 
 </Project>

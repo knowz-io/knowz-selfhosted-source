@@ -301,16 +301,17 @@ public partial class SelfHostedDbContext : DbContext
                 .OnDelete(DeleteBehavior.Cascade);
         });
 
-        // --- UserPermissions entity configuration (NO query filter — admin-level) ---
+        // --- UserPermissions entity configuration (NO query filter — scoped by TenantId + UserId in service) ---
         modelBuilder.Entity<UserPermissions>(entity =>
         {
             entity.HasKey(up => up.Id);
-            entity.HasIndex(up => up.UserId).IsUnique(); // One permissions record per user
+            entity.HasIndex(up => new { up.TenantId, up.UserId }).IsUnique(); // One permissions record per (tenant, user)
+            entity.HasIndex(up => up.UserId);
             entity.HasIndex(up => up.TenantId);
 
             entity.HasOne(up => up.User)
-                .WithOne()
-                .HasForeignKey<UserPermissions>(up => up.UserId)
+                .WithMany()
+                .HasForeignKey(up => up.UserId)
                 .OnDelete(DeleteBehavior.Cascade);
         });
 

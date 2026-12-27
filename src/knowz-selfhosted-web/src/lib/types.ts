@@ -170,6 +170,8 @@ export interface UserDto {
   isActive: boolean
   mustChangePassword?: boolean
   apiKey: string | null
+  hasApiKey?: boolean
+  apiKeyMask?: string | null
   createdAt: string
   lastLoginAt: string | null
   /**
@@ -525,7 +527,6 @@ export interface UpdateCommentData {
   sentiment?: string
 }
 
-// WorkGroupID: kc-fix-attach-delete-transcript-20260411-080000 — FEAT_CommentDeleteAttachmentChoice.
 // Result envelope returned from DELETE /api/v1/comments/{id}?deleteFiles=...
 // Mirrors the shape of the platform's CommentDeleteResult DTO.
 export interface CommentDeleteResult {
@@ -535,7 +536,6 @@ export interface CommentDeleteResult {
   deletedFileNames: string[]
 }
 
-// WorkGroupID: kc-feat-file-delete-orphan-policy-20260616-140729 — FEAT_SelfHostedFileCleanupPolicy (N6).
 // Result envelope returned from DELETE /api/v1/knowledge/{id}/attachments/{fileId}?deleteFiles=...
 export interface DetachResult {
   detached: boolean
@@ -942,6 +942,8 @@ export interface CreateCloudShareRequest {
 export interface PullCloudShareContributionsResponse {
   importedCount: number
   skippedCount: number
+  /** Visitor files that could not be stored here yet. They stay on Knowz Cloud. */
+  filesLeftOnRelay?: number
 }
 
 // --- SSE Streaming Types ---

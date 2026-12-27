@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "treeSha256": "719d405f53c45e2858c0c87dc5fed07d1f5689d7dd82f7fd7b9b3a3bcfd11f57",
+  "treeSha256": "c6b4dd9e99f61ebd1cb931caebb24d98d57e540ea80bd7998a80b2bb0c2e6cb8",
   "files": [
     {
       "path": ".dockerignore",
@@ -22,8 +22,8 @@
     },
     {
       "path": ".github/workflows/release.yml",
-      "bytes": 8609,
-      "sha256": "54a01d61e423e924654eaab8fa0d43ff6baa93493cd74034a31063f8f365a1d1",
+      "bytes": 9142,
+      "sha256": "1e3bbfb474e1520a7b1b96d5d8a542f265fcb196f7a78c7fb1b4de1a743d1bc1",
       "mode": 420
     },
     {
@@ -52,8 +52,8 @@
     },
     {
       "path": "README.md",
-      "bytes": 27672,
-      "sha256": "3f5ba9be702d500133ee9ecaedfdc84ed48dde720f7c7a3f7fed33028f3890f9",
+      "bytes": 27661,
+      "sha256": "67e5b7b726e0ca5cbb4eabce994ea3f67de76cb6125accd3654d3b836581183e",
       "mode": 420
     },
     {
@@ -76,8 +76,8 @@
     },
     {
       "path": "docs/CONFIGURATION.md",
-      "bytes": 20466,
-      "sha256": "2350b6099673c9bc2a4c06fbd7b6c5de0a5f9c09075c981a4da353489e225760",
+      "bytes": 20461,
+      "sha256": "683ab742a2416233f68b6a156b85d9de2035d9017f5eaafb484585b1a8e89fb7",
       "mode": 420
     },
     {
@@ -88,8 +88,8 @@
     },
     {
       "path": "docs/QUICKSTART.md",
-      "bytes": 12167,
-      "sha256": "773a2486bd7615af067081e44258f9bde164008a5523882138d72582780b3d38",
+      "bytes": 12156,
+      "sha256": "0d079fa668aedeca8dbf9893fffbf0a0f9c9c5ebedb4039246ad5f8f605f6997",
       "mode": 420
     },
     {
@@ -100,8 +100,8 @@
     },
     {
       "path": "docs/UPGRADE_NOTES.md",
-      "bytes": 8473,
-      "sha256": "0eba11a45724ecfdc3ad582e144939e44cb2f6f52149e07cc1caaf6ef16aa6b3",
+      "bytes": 9986,
+      "sha256": "11ae791ecd6bd1dc0c90128e0fa458d1de93695499a3fe9b28fda35f2e7ac38a",
       "mode": 420
     },
     {
@@ -166,8 +166,8 @@
     },
     {
       "path": "scripts/post-deploy-smoke.sh",
-      "bytes": 11855,
-      "sha256": "6820a47a16e40a56b29457506915e47ca7c4cf10b1ec0e2146f298fd6884f3e2",
+      "bytes": 11823,
+      "sha256": "cc2622d101d86aa614b0a6b639f7983afbc9f421d3446c146b05aed4bb223f9d",
       "mode": 420
     },
     {
@@ -184,8 +184,8 @@
     },
     {
       "path": "scripts/test-post-deploy-smoke.bats",
-      "bytes": 10116,
-      "sha256": "4216a049afd36343a374874a9f9550c21ab409d0c2df6d6302698d6095063b7c",
+      "bytes": 10111,
+      "sha256": "08302d14ebcd941fbca0a1fb47a9c4ceb28f831a94f74233a65f43717c8991e9",
       "mode": 420
     },
     {
@@ -208,8 +208,8 @@
     },
     {
       "path": "src/Knowz.Core/Configuration/AnydocOptions.cs",
-      "bytes": 2008,
-      "sha256": "3c1c0b7f8cc07e01f81fe36d58b61e301a7381b74bfa38d3647b7075e321e08c",
+      "bytes": 1902,
+      "sha256": "e7bbf01ede1798a1bf037b5b85c71fa3036553efeeb7c1cf913596cf620af0e8",
       "mode": 420
     },
     {
@@ -226,8 +226,8 @@
     },
     {
       "path": "src/Knowz.Core/Configuration/SyncOptions.cs",
-      "bytes": 1763,
-      "sha256": "0ceb13efe51ef35bfcecf482ab13168c8134f1d3c5e6fce03dece682c64a0ea0",
+      "bytes": 1758,
+      "sha256": "3a8cbd56c0c3eba80f7caa128c83a5aa893ca18d7475f746e1fc6319292b6517",
       "mode": 420
     },
     {
@@ -268,8 +268,8 @@
     },
     {
       "path": "src/Knowz.Core/Entities/GitRepository.cs",
-      "bytes": 2740,
-      "sha256": "e52c6cdb785ad0ae9b22527fb8e443bf768e89ae704f0a631f68053dc2110dcc",
+      "bytes": 2677,
+      "sha256": "3f6ff98fa3fc6fcf56c6701150d38e72abe84c86af5082b34c2d96596ece693f",
       "mode": 420
     },
     {
@@ -280,8 +280,8 @@
     },
     {
       "path": "src/Knowz.Core/Entities/Knowledge.cs",
-      "bytes": 2955,
-      "sha256": "8b4bd65e556100a1903202d8756454086015857fe0e864ea8666c9e993a546f8",
+      "bytes": 2847,
+      "sha256": "7143af18d74dad983eea7eab57fcadcf466af9111cb01d67709202a12c20621e",
       "mode": 420
     },
     {
@@ -556,8 +556,8 @@
     },
     {
       "path": "src/Knowz.Core/Models/SearchResultItem.cs",
-      "bytes": 1680,
-      "sha256": "76bdcf4dfd0915881aa78e9ca0fffdfae30a8854bf70a715a8ba7b36127277a8",
+      "bytes": 1610,
+      "sha256": "2cc67cf44c7a5b6cd135dee4c10ac253f79622b264b5e1e2fb5804e1d5ea7bd5",
       "mode": 420
     },
     {
@@ -628,8 +628,8 @@
     },
     {
       "path": "src/Knowz.Core/Portability/PortableEntities.cs",
-      "bytes": 15520,
-      "sha256": "fa3746018ded21eb8490f72e7153696fc9736e4da3c9a0241aaa6fc19199d8e2",
+      "bytes": 15515,
+      "sha256": "e5a27d48ed6bb281d01506d1cc4d652f99706281d24ddbc14940188a4833e53a",
       "mode": 420
     },
     {
@@ -711,6 +711,12 @@
       "mode": 420
     },
     {
+      "path": "src/Knowz.MCP.Tests/Config/McpToolTextTests.cs",
+      "bytes": 11993,
+      "sha256": "6187182c577fb171461a47b8f94cc59a389c792cee6ef1b973991d60ce26f7bc",
+      "mode": 420
+    },
+    {
       "path": "src/Knowz.MCP.Tests/Config/SelfHostedRouteManifest.cs",
       "bytes": 2973,
       "sha256": "14d6626e099e15925d5ac48f0848e087d2b291fe1bbb41255e1b11a731c6c87b",
@@ -753,6 +759,12 @@
       "mode": 420
     },
     {
+      "path": "src/Knowz.MCP.Tests/Middleware/Round4McpSessionTransportIsolationTests.cs",
+      "bytes": 13771,
+      "sha256": "e2eaef0c3b28f5f2533f8413e28bf270494bdddaf17f06455f59c4c0b8c45fd2",
+      "mode": 420
+    },
+    {
       "path": "src/Knowz.MCP.Tests/Protocol/McpOfficialClientInteropTests.cs",
       "bytes": 3724,
       "sha256": "baf91aee10246daee34981eb251682e916892431636993b7ed5ebda10552b7d0",
@@ -772,8 +784,8 @@
     },
     {
       "path": "src/Knowz.MCP.Tests/Protocol/McpProtocolTestHost.cs",
-      "bytes": 7284,
-      "sha256": "1caedf7f0ccde29784f7049fa2cf2160bc18bd10cec8c7e507777fc301f5035f",
+      "bytes": 7786,
+      "sha256": "21743268cdf9ebb53be47f24ef891ad15c0ddb810cb097e481e6ed2dfc9938dd",
       "mode": 420
     },
     {
@@ -784,26 +796,26 @@
     },
     {
       "path": "src/Knowz.MCP.Tests/Services/OAuthOpaqueAccessTokenTests.cs",
-      "bytes": 8100,
-      "sha256": "16cee7537c1de4f58fbad256bbcb1c31290cf6206adde05b7be7607ea55b0e38",
+      "bytes": 8161,
+      "sha256": "161b647ed48b94e7011b88dd3795e04bc1fe7239a34b6e0419c07f677ec460c3",
       "mode": 420
     },
     {
       "path": "src/Knowz.MCP.Tests/Services/OAuthRefreshTokenTests.cs",
-      "bytes": 11261,
-      "sha256": "30abe0d3de3a235d7dc70dc47e72f40f652f0805678caa4e11a956ddc1c2dcdd",
+      "bytes": 11329,
+      "sha256": "cb830fc0f238ad0ab0dff8357e17537b9b85963db6661cae5e739e59d1f2a3f3",
       "mode": 420
     },
     {
       "path": "src/Knowz.MCP.Tests/Services/OAuthStateRedisTests.cs",
-      "bytes": 15229,
-      "sha256": "9befb5b7be1564784d93e64626aed6e90d9ec3269f18afba2037fe2edb510616",
+      "bytes": 15246,
+      "sha256": "8f732f7fc43ffe43c40acebf1525973ea714267ccf7d4fd687c95a0646ab3f43",
       "mode": 420
     },
     {
       "path": "src/Knowz.MCP.Tests/Services/OAuthTokenExpiryTests.cs",
-      "bytes": 3629,
-      "sha256": "688a15f8beee1c7bdf6a012fbd81580eecdd0f7b54c3789177867d72711276dc",
+      "bytes": 3646,
+      "sha256": "b69b4c95173c3274bc39f964d3f89e5cfe7766b29b25460c133b233cad717093",
       "mode": 420
     },
     {
@@ -885,21 +897,27 @@
       "mode": 420
     },
     {
+      "path": "src/Knowz.MCP/Config/McpToolText.cs",
+      "bytes": 7208,
+      "sha256": "70e7073099dbe1865d8acb6ab23371a59b4c18bbadacc9fbeb54c8ea39644668",
+      "mode": 420
+    },
+    {
       "path": "src/Knowz.MCP/Config/McpTransportSetup.cs",
-      "bytes": 5855,
-      "sha256": "1cf7eb8afbdc298c915fa5ecafdb3bf9b035404be4f4c4b9c20029c4c285523f",
+      "bytes": 6139,
+      "sha256": "4fc70837cfcd85df964ac87dc6cd45ad63a5d911ea97458115ab5c8dec1c5e50",
       "mode": 420
     },
     {
       "path": "src/Knowz.MCP/Config/SelfHostedToolVisibility.cs",
-      "bytes": 11688,
-      "sha256": "b401e9f3d8f9d185d828e9dc6e58a4f04be5f34099fc4e63b6ad1ef59add5bc8",
+      "bytes": 11637,
+      "sha256": "7d8fb055e9a3c6f544f51dce5d3e74b5f0225bc8b0556944273b0fa74de3dc1d",
       "mode": 420
     },
     {
       "path": "src/Knowz.MCP/Dockerfile",
-      "bytes": 2122,
-      "sha256": "d9a144388ecfdcd5d0a533c2dcb0cf2c52a37cbed7a8a4f7cda584b0ddf8c5b4",
+      "bytes": 2350,
+      "sha256": "d89753c7b595ec2070d75428796cd5e24bddc825260a070ca84228b0de973d18",
       "mode": 420
     },
     {
@@ -910,14 +928,14 @@
     },
     {
       "path": "src/Knowz.MCP/Endpoints/LegacySseEndpoints.cs",
-      "bytes": 13212,
-      "sha256": "8920986db4959e8cd58b0a2393c59c0cb70cf2c1bf4481aadfab7dcfd2eee4ab",
+      "bytes": 18245,
+      "sha256": "a1f61ba21ba9dc14378ba45433ace9f417ac20257798b905e54ee1e62b49512c",
       "mode": 420
     },
     {
       "path": "src/Knowz.MCP/Endpoints/OAuthEndpoints.cs",
-      "bytes": 39570,
-      "sha256": "2852c9d33000154ad31203ee6a29219206226ffae90c8d5ccaf71c6cd1281992",
+      "bytes": 49501,
+      "sha256": "fde345cdf4feeb504f5e9162bd2bd43e564ff29a8917808aba18a16a70a93c68",
       "mode": 420
     },
     {
@@ -952,14 +970,14 @@
     },
     {
       "path": "src/Knowz.MCP/Knowz.MCP.csproj",
-      "bytes": 2266,
-      "sha256": "74d73e52c76d1b014d99072bba2158dc0be0ba6307a26bbb1d62bb68157b935e",
+      "bytes": 2612,
+      "sha256": "205544d0f291863910f75a90be4efe9bd7b810d225b433e6cefc8e65f6d2349b",
       "mode": 420
     },
     {
       "path": "src/Knowz.MCP/Middleware/McpAuthMiddleware.cs",
-      "bytes": 16553,
-      "sha256": "d222e49d78b7984c6581dc791312700bfeb2e6cd475ab83c4dec6ba1ee2f8efb",
+      "bytes": 29335,
+      "sha256": "e699cf606b5008f64d84989f501cc4763f4309448833d98e46ad0f260116b486",
       "mode": 420
     },
     {
@@ -976,8 +994,8 @@
     },
     {
       "path": "src/Knowz.MCP/Program.cs",
-      "bytes": 12656,
-      "sha256": "c5c55e807fae4a5cd6fd330866a83c42aeb5d9acfe9e6c77f441e7762bc27037",
+      "bytes": 13024,
+      "sha256": "71feb9647d6c638f4d38265f1898423c59aa7a8bfbdfbf71e5574a1532135492",
       "mode": 420
     },
     {
@@ -994,8 +1012,8 @@
     },
     {
       "path": "src/Knowz.MCP/Services/IMcpSSOService.cs",
-      "bytes": 2382,
-      "sha256": "091540449f136ffb1e1a2118dcbda8b5f3d07a64bcdaef2c19e4188fd3744c5d",
+      "bytes": 2429,
+      "sha256": "544e535e6503f3739080df9e70e8b617ee69f9174aa6af704ea2cf5513631799",
       "mode": 420
     },
     {
@@ -1011,15 +1029,21 @@
       "mode": 420
     },
     {
+      "path": "src/Knowz.MCP/Services/McpDelegatedOAuthClient.cs",
+      "bytes": 7775,
+      "sha256": "5bbe64ae62f99ac416d2fbe4551e3c1950ec3531b3d4cf514003b1d284508dc4",
+      "mode": 420
+    },
+    {
       "path": "src/Knowz.MCP/Services/McpSSOService.cs",
-      "bytes": 38523,
-      "sha256": "84ab1fee10ef9f2ee77ea179046160fd7b2a11a10062ef4f3a372070f9c41658",
+      "bytes": 48483,
+      "sha256": "571274416845b945235810db448228f863b94d90772b46bbfa4fe7ed4bab6240",
       "mode": 420
     },
     {
       "path": "src/Knowz.MCP/Services/OAuthService.cs",
-      "bytes": 25227,
-      "sha256": "7d619c24fa48f618c7f3f07b60b179b31cbd665a0ea2092955eafaa47371deed",
+      "bytes": 25320,
+      "sha256": "e4dee824b3150b6034c9dbbd8b9e5aadee6a063f592fc56316925c264beac0f0",
       "mode": 420
     },
     {
@@ -1030,8 +1054,8 @@
     },
     {
       "path": "src/Knowz.MCP/Services/Proxy/McpApiProxyService.cs",
-      "bytes": 5578,
-      "sha256": "96e266df539019658ede98c453681c7b9695fbbc744b1429fc623f07d1c377ee",
+      "bytes": 9318,
+      "sha256": "f81ea5a5c895927f4f12b47ce473e231a32b218b61b8b43653ab235f7e9e941f",
       "mode": 420
     },
     {
@@ -1042,8 +1066,8 @@
     },
     {
       "path": "src/Knowz.MCP/Services/Proxy/SelfHostedToolBackend.cs",
-      "bytes": 45774,
-      "sha256": "ea11e7a0dfa38c45947a17388f6a63e7e82a849a780b1a65d9f8b00afdc12e26",
+      "bytes": 67935,
+      "sha256": "bec4e65ce25d64c90bf0a20dea44492fffc3203368d4006fafbb377e6b3cadfa",
       "mode": 420
     },
     {
@@ -1054,8 +1078,8 @@
     },
     {
       "path": "src/Knowz.MCP/Services/Session/McpSessionBinding.cs",
-      "bytes": 1240,
-      "sha256": "4059af39e8c7903e7b42c908457c0fc4a0a295f737911549b8635a7f7a7a8c5d",
+      "bytes": 3019,
+      "sha256": "dd0ca0c2201d3806f1a6686837fe0d1f88436956605f5b7a533f421bbeac82aa",
       "mode": 420
     },
     {
@@ -1066,14 +1090,14 @@
     },
     {
       "path": "src/Knowz.MCP/Services/Session/McpSessionStore.cs",
-      "bytes": 2821,
-      "sha256": "8f725f6c6eacc302a04556009fe6bc6a5bce6c071fc2ae00ba9824ba3ca56a00",
+      "bytes": 9678,
+      "sha256": "5871db6ac7ea1b49c4788a574e023a3602b9c5ac268a64720f8a20c591d8cac4",
       "mode": 420
     },
     {
       "path": "src/Knowz.MCP/Services/Session/RedisMcpSessionStore.cs",
-      "bytes": 4816,
-      "sha256": "52a150f76136d9be89772a3ef837e86ef572999720f878e6f4943341d230a5af",
+      "bytes": 10567,
+      "sha256": "6a4b86e617e504e405aa06a01e9349faed922e612ce2cdef7dd53891fc21e1a0",
       "mode": 420
     },
     {
@@ -1096,8 +1120,8 @@
     },
     {
       "path": "src/Knowz.MCP/Services/Session/SseMessageRelay.cs",
-      "bytes": 6317,
-      "sha256": "9f0b6e96f74e708500997868842307caee4273b14214db318f68150edbbf297e",
+      "bytes": 11327,
+      "sha256": "6946f3f527e987ac0e402e00332d27f86c3dca302775114dd03c6892622e7911",
       "mode": 420
     },
     {
@@ -1126,14 +1150,14 @@
     },
     {
       "path": "src/Knowz.MCP/Skills/hosted/knowz-vault-research/SKILL.md",
-      "bytes": 4079,
-      "sha256": "6a4cd1e8733c4fd4dfecfc24208bce303e5ea2744df8159f49b90d093b607a76",
+      "bytes": 5101,
+      "sha256": "00c2f0481f0076cfcf0a2e8abc89fb1d5696c9c5242562d187ac2c2d2e63fd1e",
       "mode": 420
     },
     {
       "path": "src/Knowz.MCP/Skills/hosted/knowz-vault-research/references/tool-selection.md",
-      "bytes": 2339,
-      "sha256": "3fe29ee2432051e2cb10f960f4424011f1c4f6cb9c806fbf72b3e7102d03e269",
+      "bytes": 2401,
+      "sha256": "0ba71b7acc39a7578f3d2e03d83705caf85ef3598bc9c7c62c13b9fce10116d5",
       "mode": 420
     },
     {
@@ -1162,20 +1186,26 @@
     },
     {
       "path": "src/Knowz.MCP/Skills/selfhosted/knowz-vault-research/SKILL.md",
-      "bytes": 3137,
-      "sha256": "e4d151c2e37db909b9b52d21d4a019a9be2a2d60d769f86dba744986d3e768fe",
+      "bytes": 4371,
+      "sha256": "93f47d75c5df16b115d4bf00568ebdfdfe9fe8b1640b48b2ce13a6fa6653835f",
       "mode": 420
     },
     {
       "path": "src/Knowz.MCP/Skills/selfhosted/knowz-vault-research/references/tool-selection.md",
-      "bytes": 1508,
-      "sha256": "a475c79133d37c5404f53702f7bacfa0634ad7ea8089fe8a35d58a2a176be48f",
+      "bytes": 1570,
+      "sha256": "33f50088a884aff1f1be8ced44d34b0f188b9d00cfee8f37273e70e6683a90ad",
+      "mode": 420
+    },
+    {
+      "path": "src/Knowz.MCP/ToolText/mcp-tool-text.json",
+      "bytes": 37689,
+      "sha256": "060b17782d66c130a0f36ec6a1695f4f9a78c1d0801dfb624b36c74fe92d919b",
       "mode": 420
     },
     {
       "path": "src/Knowz.MCP/Tools/KnowzProxyTools.cs",
-      "bytes": 109594,
-      "sha256": "a63a75a61a332ab0367f281a366b1d558bc5e085c7853ace69ba29f8c6067298",
+      "bytes": 110037,
+      "sha256": "4fbacac94fe48f1fb07b4179db87660382ed266bfd11bd8dbfed53e10d8596c4",
       "mode": 420
     },
     {
@@ -1198,20 +1228,20 @@
     },
     {
       "path": "src/Knowz.SelfHosted.API/Dockerfile",
-      "bytes": 4218,
-      "sha256": "4ea78c4bce235fa3e5b5c184898e5645ee89d87a89b5cec544bc529a266c04e3",
+      "bytes": 4294,
+      "sha256": "3f807fe71012b82750ea7c32980efb270a5bb3a52cce115ae7f2407725d53aa8",
       "mode": 420
     },
     {
       "path": "src/Knowz.SelfHosted.API/Endpoints/AccountEndpoints.cs",
-      "bytes": 5788,
-      "sha256": "945f3333df6f450764558a1b1410cd96a1c0a8f6ed7e55b8e86e414d6db5691b",
+      "bytes": 7085,
+      "sha256": "3b592d9d647bbc1da1efa1e1a513afa819abdc3aff617bcfd366221b6b4957e0",
       "mode": 420
     },
     {
       "path": "src/Knowz.SelfHosted.API/Endpoints/AdminEndpoints.cs",
-      "bytes": 17954,
-      "sha256": "8dcdbe85732f453a16c5f744fa7e80246337a739b24990a3d5bf2e03a6ac74d6",
+      "bytes": 27570,
+      "sha256": "7c20f618b87d2ecd3381f67d354ccf7b492f41f74e3c4b032170c9018c205681",
       "mode": 420
     },
     {
@@ -1222,8 +1252,8 @@
     },
     {
       "path": "src/Knowz.SelfHosted.API/Endpoints/ApiKeyEndpoints.cs",
-      "bytes": 2799,
-      "sha256": "c7b2f4c15aa26c39bb18fb945d8b1865d326f4e5b1e0a932255bbd9771a6a7e0",
+      "bytes": 2770,
+      "sha256": "0179061d69860af9af6d148f856a91b0a54e4e0d77b503abc15ce7f3beacbddb",
       "mode": 420
     },
     {
@@ -1234,20 +1264,20 @@
     },
     {
       "path": "src/Knowz.SelfHosted.API/Endpoints/ArchivePortabilityEndpoints.cs",
-      "bytes": 15256,
-      "sha256": "807cf82900e4e75d7d684f877fee69cf84415f1613879c791417b4937694b79e",
+      "bytes": 16837,
+      "sha256": "25acdc1ad167bac68feccb5eed4936cb0d8ce0c2cf7a67b8673916d90898916e",
       "mode": 420
     },
     {
       "path": "src/Knowz.SelfHosted.API/Endpoints/AttachmentAIAdminEndpoints.cs",
-      "bytes": 11376,
-      "sha256": "17a0460eadd502737d141fb2b97f24d5ad68502dba0bad34c9e10b9dc7244095",
+      "bytes": 24858,
+      "sha256": "42e7fc1ee8f06bf6d657a00f6a553184ba86de61a2c15f551f8ca81049e5f299",
       "mode": 420
     },
     {
       "path": "src/Knowz.SelfHosted.API/Endpoints/AuditEndpoints.cs",
-      "bytes": 1579,
-      "sha256": "f9bd7aff6bb9981dcc6ad6d919c09a47f850e3da1400feb28e2e859a061e102c",
+      "bytes": 2850,
+      "sha256": "ceca6f9d190c01fcf348d350ba392a6797cb5b0984444ad81ff0340483b2cef6",
       "mode": 420
     },
     {
@@ -1264,20 +1294,20 @@
     },
     {
       "path": "src/Knowz.SelfHosted.API/Endpoints/ChatEndpoints.cs",
-      "bytes": 7287,
-      "sha256": "f9dacc6b8bfa9045125e0855dfda3d5cf574be7cc8658ef680d7d98d100eb47b",
+      "bytes": 11120,
+      "sha256": "cef2d2ad002af6164d92cf0bbf3b65d47dd3a1b96a1912b81ddf0f9a67afdd6d",
       "mode": 420
     },
     {
       "path": "src/Knowz.SelfHosted.API/Endpoints/CloudShareEndpoints.cs",
-      "bytes": 26946,
-      "sha256": "2a6d05833932a6ceadb408eefd738a921518d3a28c6fa604d27962b0dc46e5c9",
+      "bytes": 37126,
+      "sha256": "4ca0f2b8562afecbfaed5c036e59dd4f3f320b617c351f555e244d26f6e9192a",
       "mode": 420
     },
     {
       "path": "src/Knowz.SelfHosted.API/Endpoints/CommentEndpoints.cs",
-      "bytes": 7296,
-      "sha256": "b0995445cce5e0e5215652b14c6ca2e950ef15c027ad6ecfd8af15f772455464",
+      "bytes": 8487,
+      "sha256": "1af6847fd8da66eddb3e39bb0fa330af9d2547750a039d740dddf83453207caf",
       "mode": 420
     },
     {
@@ -1288,8 +1318,8 @@
     },
     {
       "path": "src/Knowz.SelfHosted.API/Endpoints/EncryptedAttachmentEndpoints.cs",
-      "bytes": 7355,
-      "sha256": "69e04d31784a4be5d1eb7cb99d5775f1483efe2b2261c06afae49519e79abb70",
+      "bytes": 9967,
+      "sha256": "af3cf44857b7bc016414ea9995aa6328d9fd9eb1d9c25b4cf64cff3014cfe7fd",
       "mode": 420
     },
     {
@@ -1300,14 +1330,14 @@
     },
     {
       "path": "src/Knowz.SelfHosted.API/Endpoints/EncryptedFileEndpoints.cs",
-      "bytes": 15613,
-      "sha256": "c784cddd2d943ef91fbd0a63e9ad0c43b5dedb8bb61b22957eb65fda09bcff4c",
+      "bytes": 17868,
+      "sha256": "ea0a175c286ce80cd7faf3f37a58544dc916595043b3474e22daa644681e0eec",
       "mode": 420
     },
     {
       "path": "src/Knowz.SelfHosted.API/Endpoints/EncryptedGraphEndpoints.cs",
-      "bytes": 23259,
-      "sha256": "b17ee96b62aa707668a514335bd3e617d3e2e4521e50632fb4f4fbaf25013508",
+      "bytes": 24137,
+      "sha256": "d27277ebed16ffff19db631988d818b9b34bb4c609a64baae4c753850d8b43c0",
       "mode": 420
     },
     {
@@ -1318,14 +1348,14 @@
     },
     {
       "path": "src/Knowz.SelfHosted.API/Endpoints/EncryptedVaultEndpoints.cs",
-      "bytes": 18187,
-      "sha256": "0d9aad9587381da6fa62d5f533461b569d5008600ad1cbbf2d7c95663d6f91b6",
+      "bytes": 18168,
+      "sha256": "b079c5b4f2b20790a25154c99f0c0dd9ede7357b45754ab2f6ecc4cebf6e1af4",
       "mode": 420
     },
     {
       "path": "src/Knowz.SelfHosted.API/Endpoints/EntityEndpoints.cs",
-      "bytes": 3783,
-      "sha256": "3657bd19fe7ff23982141a17c29cdb655646a60247f582b732b92f4dd2daa73d",
+      "bytes": 6825,
+      "sha256": "947df9b659f8e9936cef1abea79b79524c60e9a15d20015eca3f918a7dfe5765",
       "mode": 420
     },
     {
@@ -1336,8 +1366,8 @@
     },
     {
       "path": "src/Knowz.SelfHosted.API/Endpoints/GitSyncEndpoints.cs",
-      "bytes": 7843,
-      "sha256": "6ffd7438becea70a5c4d673094c37331aca684263d3707a72eea4d7c8b063c26",
+      "bytes": 12243,
+      "sha256": "4e0585ea1bf89102cfb40b6a75584efbd92d11cc013095fcb271369b31f2788a",
       "mode": 420
     },
     {
@@ -1348,20 +1378,20 @@
     },
     {
       "path": "src/Knowz.SelfHosted.API/Endpoints/InboxEndpoints.cs",
-      "bytes": 5723,
-      "sha256": "1a502ea585dcdb263ddbe91ea49150db07a24f098f06182c606c2c5a21c58c03",
+      "bytes": 12345,
+      "sha256": "e6a602ed8bcd70288e5f59de0d77bde883674de1bbbf2da2560b82600fbb6587",
       "mode": 420
     },
     {
       "path": "src/Knowz.SelfHosted.API/Endpoints/InternalMcpEndpoints.cs",
-      "bytes": 11777,
-      "sha256": "06b9ed182f12823bce5f72c04a9cfc9efdcb84b24a8786454eceb13288d02959",
+      "bytes": 15581,
+      "sha256": "9968d3d844ea4d4040f3353dbb0f7c227ce552905bb675444a11104797dcc56d",
       "mode": 420
     },
     {
       "path": "src/Knowz.SelfHosted.API/Endpoints/KnowledgeEndpoints.cs",
-      "bytes": 35340,
-      "sha256": "902f0363c59ed9e6ea2249258cd3728c593ec8f35c38a64ef0d26c6ce2a83686",
+      "bytes": 55110,
+      "sha256": "ebf1a627969622356f89a9104491fcd53812e950558fdaf133a844a60f4d5681",
       "mode": 420
     },
     {
@@ -1372,8 +1402,8 @@
     },
     {
       "path": "src/Knowz.SelfHosted.API/Endpoints/OrdinaryFileScope.cs",
-      "bytes": 13703,
-      "sha256": "819e1041c03da7e554988438b36ad7cfb2e9c7faab8787c431a01141003f834b",
+      "bytes": 17408,
+      "sha256": "9a817854e9a40c5c193e8025e9843ed754d2e9378b705a69d2fd24b0d88f746f",
       "mode": 420
     },
     {
@@ -1384,8 +1414,8 @@
     },
     {
       "path": "src/Knowz.SelfHosted.API/Endpoints/PromptEndpoints.cs",
-      "bytes": 9006,
-      "sha256": "e897e2b9eb7e0a4a6183497637762a838ceaddc325b1232b707c547fec465a87",
+      "bytes": 13128,
+      "sha256": "a039d7249f873b51ee7e48c2e96648e49fe49809b0670d6498eafe4398ab2ad1",
       "mode": 420
     },
     {
@@ -1408,50 +1438,50 @@
     },
     {
       "path": "src/Knowz.SelfHosted.API/Endpoints/SearchEndpoints.cs",
-      "bytes": 5865,
-      "sha256": "da4402807a4c577a889a5ae2be461d93326b02bd3217dcef2314da6f28cf80d6",
+      "bytes": 8244,
+      "sha256": "5ab45ae7d8432cc9181c829aebf4acd4df76f99fc314a3e551c1850a1ec4666a",
       "mode": 420
     },
     {
       "path": "src/Knowz.SelfHosted.API/Endpoints/SyncEndpoints.cs",
-      "bytes": 32106,
-      "sha256": "8a31982b2962796310a9a6eb1788d8a03f96fcf458f135d34592a6dca1f67959",
+      "bytes": 36114,
+      "sha256": "db83ca143473ef887f6cf0fd10c269932747b73cfcfce3a76ccffb17abf76384",
       "mode": 420
     },
     {
       "path": "src/Knowz.SelfHosted.API/Endpoints/SyncReceiveEndpoints.cs",
-      "bytes": 15487,
-      "sha256": "7a01ca2515edcd7bf12481c07943a00b65b1668101b62d62bebc5903565b43a2",
+      "bytes": 18418,
+      "sha256": "6bc2b44df86c7d0b7456cb285936deb289236739097dcbd5a36f99dda44108a9",
       "mode": 420
     },
     {
       "path": "src/Knowz.SelfHosted.API/Endpoints/TagEndpoints.cs",
-      "bytes": 2576,
-      "sha256": "ce235c578f6883cc04e46a571a99b4ee7404e3fecaf01f7ad267db28c34ceac3",
+      "bytes": 6712,
+      "sha256": "5b6a0263ff352f484d9256cb6603981a6cc355b902237174bd42eb22f0bf7fa4",
       "mode": 420
     },
     {
       "path": "src/Knowz.SelfHosted.API/Endpoints/TopicEndpoints.cs",
-      "bytes": 1042,
-      "sha256": "1dc8dadd3dde05bd087d668f1112702c52d9116d6fd46c69c59c1f4d1e51d840",
+      "bytes": 3640,
+      "sha256": "287b943ffbb487e72180808ff7a51be01892070cc13ace5f8acf27092a0faec9",
       "mode": 420
     },
     {
       "path": "src/Knowz.SelfHosted.API/Endpoints/VaultAccessEndpoints.cs",
-      "bytes": 8639,
-      "sha256": "f4d39787623848cd7f9abe2b72d55e6d9f4cc24b95e55b6e807607ec5dff388e",
+      "bytes": 10778,
+      "sha256": "10e992a2d3fa94f4e477eb57b7e7f719600eb06321b516271760a3c467fd1728",
       "mode": 420
     },
     {
       "path": "src/Knowz.SelfHosted.API/Endpoints/VaultEndpoints.cs",
-      "bytes": 8083,
-      "sha256": "ce27417313ab5ae41bc0ed26724bcdeb875b7a3c0c87d909f4138a3922f51044",
+      "bytes": 11536,
+      "sha256": "4818391324a67a273701d1165b176a408c60cd8846225a0bc2d65ec12370d72e",
       "mode": 420
     },
     {
       "path": "src/Knowz.SelfHosted.API/Endpoints/VersionEndpoints.cs",
-      "bytes": 6073,
-      "sha256": "2f0d8e3281bcb8a4e35211264cd37286540b8df26db315c0f171abb32f33c02f",
+      "bytes": 7227,
+      "sha256": "3be58b58dfbc04de98af350d4a5b219b993f94490c3d551750f4d9f0b5e07c4b",
       "mode": 420
     },
     {
@@ -1462,8 +1492,8 @@
     },
     {
       "path": "src/Knowz.SelfHosted.API/Helpers/SyncCallerVaultAccess.cs",
-      "bytes": 3506,
-      "sha256": "1e291f669f4a42942ff0ed8c2474239a2eb593c2a4b68159aace942c73ec1c4d",
+      "bytes": 4664,
+      "sha256": "dcc382f8aed1a18e1b885c05179e2aa9e42a45209f0135f5ded8df38f4062867",
       "mode": 420
     },
     {
@@ -1486,20 +1516,26 @@
     },
     {
       "path": "src/Knowz.SelfHosted.API/Middleware/AuthenticationMiddleware.cs",
-      "bytes": 13362,
-      "sha256": "043fc25dbeda57b9863e243d784038ba77d9afed5dde75c9222e27f9ebd427ac",
+      "bytes": 21089,
+      "sha256": "8c96834258567b2e91fe9a4366abc5a7d3cff2b026a1d112c9bc571e4f91d6b8",
+      "mode": 420
+    },
+    {
+      "path": "src/Knowz.SelfHosted.API/Middleware/McpSandboxMiddleware.cs",
+      "bytes": 4708,
+      "sha256": "c30d91e554356f138c1173955bb5e7585d7a36bb80fb51b48a5d97384aa63ba8",
       "mode": 420
     },
     {
       "path": "src/Knowz.SelfHosted.API/Models/Requests.cs",
-      "bytes": 2220,
-      "sha256": "b70bcc95a53648c2df3ae4c6a10b61ffeeca785e497f9f65288f2ca157d4efad",
+      "bytes": 2294,
+      "sha256": "cbfe715cfaee862b19f161c0c2b73e700ef1f0c7500305f187b44710e719a830",
       "mode": 420
     },
     {
       "path": "src/Knowz.SelfHosted.API/Program.cs",
-      "bytes": 25587,
-      "sha256": "a245570dcc7338631e1565f3aaa8ab0029ab4495898173aec2cf4a3e3d956018",
+      "bytes": 25699,
+      "sha256": "320c1d59ab8e6b288a6742801cc0236bc372b95e37eb424cfbaf2beccfdc7e1c",
       "mode": 420
     },
     {
@@ -1522,8 +1558,8 @@
     },
     {
       "path": "src/Knowz.SelfHosted.API/Services/HttpTenantProvider.cs",
-      "bytes": 2062,
-      "sha256": "ac6ed1b4071f7ba825db37e6ae5d5de2ea87df9355f19f6f52f828703869ae2a",
+      "bytes": 2453,
+      "sha256": "d0c7ab400896e6d3dca30abb43c77dcf4d2a42edaaefbb403eeed402fcf179c5",
       "mode": 420
     },
     {
@@ -1588,26 +1624,26 @@
     },
     {
       "path": "src/Knowz.SelfHosted.Application/DTOs/CloudShareDtos.cs",
-      "bytes": 3221,
-      "sha256": "7372efe72259ea5dd5d78048ec932ae5860d357d6d90391d76cd2f8aae80c81a",
+      "bytes": 3529,
+      "sha256": "c2f6185b537b90ff03e79977c14785e66c8dc0cee563e48ab8086b720209953a",
       "mode": 420
     },
     {
       "path": "src/Knowz.SelfHosted.Application/DTOs/CommentDtos.cs",
-      "bytes": 850,
-      "sha256": "4a18e0ce81b680eb9eaf7647805ff96d4be8a7ca881eaf6b6b82481fcf5adedc",
+      "bytes": 746,
+      "sha256": "94610736bb6c9c5f5e2651849c95b11909d3f252a3bd693804d9147c3c44b3c8",
       "mode": 420
     },
     {
       "path": "src/Knowz.SelfHosted.Application/DTOs/CommitBackfillResult.cs",
-      "bytes": 1015,
-      "sha256": "c0ab5b53aa0070d141a008b4a394b0ac37d92bdacbf2527a058eff6164120011",
+      "bytes": 910,
+      "sha256": "926f9603172af3695e51cca261c992e575cbf7f693106c40abf0d78b290a02fa",
       "mode": 420
     },
     {
       "path": "src/Knowz.SelfHosted.Application/DTOs/CommitHistoryEntry.cs",
-      "bytes": 815,
-      "sha256": "49f40d1ac25a83ff25e8fb8fabf7eb9e553609bc9ba0be201655b47ba4be70f7",
+      "bytes": 702,
+      "sha256": "116b6c5a394b4438df156e27d3cb5823ea8ff39147d0f89c157eecbf2203b3f2",
       "mode": 420
     },
     {
@@ -1618,8 +1654,8 @@
     },
     {
       "path": "src/Knowz.SelfHosted.Application/DTOs/FileDtos.cs",
-      "bytes": 2249,
-      "sha256": "c00eb5a42310289d23c3e23f81d8d68596f7da589f697868b1a2a2332d654495",
+      "bytes": 2139,
+      "sha256": "8cef4ba995c56f40061026727cc8eff9aca40628854d28aca4d52e49256eaa25",
       "mode": 420
     },
     {
@@ -1672,8 +1708,8 @@
     },
     {
       "path": "src/Knowz.SelfHosted.Application/DTOs/SyncDtos.cs",
-      "bytes": 7163,
-      "sha256": "d62d26211135c36ad0e40fef973bad8692cf26dcf0ad906bf533fdf9209eaaa8",
+      "bytes": 7134,
+      "sha256": "3c768a7aaff8aaa48b5bbec6c27c600e496027b4c3be65a5dc0be316f91457ad",
       "mode": 420
     },
     {
@@ -1702,8 +1738,8 @@
     },
     {
       "path": "src/Knowz.SelfHosted.Application/Extensions/ApplicationServiceExtensions.cs",
-      "bytes": 10753,
-      "sha256": "7f4d9b39f996f9677db3f58493753bb9bd1c4f51023af4d0bd931af37b65ab2c",
+      "bytes": 10417,
+      "sha256": "8eea8cacea5a49a1131d3779d88ab8efc4fcb227b3fe5fa274bf16fce5ce8fc4",
       "mode": 420
     },
     {
@@ -1714,8 +1750,8 @@
     },
     {
       "path": "src/Knowz.SelfHosted.Application/Extensions/UserMappingExtensions.cs",
-      "bytes": 831,
-      "sha256": "10a2ddcadab74ec1dbf470bb76ad5e82da138ba36cd0388a5c3f739b9bb66501",
+      "bytes": 1177,
+      "sha256": "14ff7a8b66c8731df40df7d3a30000eea983bfead5a27f67763d9ac074230c5f",
       "mode": 420
     },
     {
@@ -1726,20 +1762,26 @@
     },
     {
       "path": "src/Knowz.SelfHosted.Application/Interfaces/ICloudShareRelayClient.cs",
-      "bytes": 1844,
-      "sha256": "b47ae9eae91da6b01e8a55525c66d3934b7d9310ac5a626a866283036b382549",
+      "bytes": 2616,
+      "sha256": "341e938b2da2ad4b5e4473f1508327feede18532f4cab611db4907ceb6ab0bde",
       "mode": 420
     },
     {
       "path": "src/Knowz.SelfHosted.Application/Interfaces/ICommentService.cs",
-      "bytes": 1213,
-      "sha256": "84ea15b7436a93fc30101099da778320114eb1c873fb13b4ed7367a68821e82c",
+      "bytes": 1523,
+      "sha256": "3795c61204131f1c524ee09c5801b3cb7c533c92b65af36f9c0711a203e3bcea",
       "mode": 420
     },
     {
       "path": "src/Knowz.SelfHosted.Application/Interfaces/IFileSyncService.cs",
       "bytes": 377,
       "sha256": "c3baa35bbf70d7a316074158be8ffe7374546e5391dc45869cd9332308e8c90a",
+      "mode": 420
+    },
+    {
+      "path": "src/Knowz.SelfHosted.Application/Interfaces/IMcpSandboxContext.cs",
+      "bytes": 639,
+      "sha256": "8318b58139eb5c6945d476f87c977b6f61483641e3478052b8e2e31ef391469b",
       "mode": 420
     },
     {
@@ -1888,8 +1930,8 @@
     },
     {
       "path": "src/Knowz.SelfHosted.Application/Models/UserDto.cs",
-      "bytes": 1014,
-      "sha256": "4fa40a691601a444a9ae80f144ee47cdfd17ffa40f5b96af41713c50989ba1b0",
+      "bytes": 1589,
+      "sha256": "cc966dccddd1bb98ac2a8340c3fca8e7a146dff527b95d72087628d1b24bf3bb",
       "mode": 420
     },
     {
@@ -1900,8 +1942,8 @@
     },
     {
       "path": "src/Knowz.SelfHosted.Application/Services/AuthService.cs",
-      "bytes": 20966,
-      "sha256": "08ef10cb6f7850f49e1042c8adc7f1f9143322b2ed2fd47523568655d9af61e2",
+      "bytes": 21355,
+      "sha256": "172c4d5a970870e8879fb631d631676d01449ffd6c115c23d5db2bbe5c20850e",
       "mode": 420
     },
     {
@@ -1912,8 +1954,8 @@
     },
     {
       "path": "src/Knowz.SelfHosted.Application/Services/CloudShareRelayClient.cs",
-      "bytes": 15490,
-      "sha256": "89b3dd3371f71840d264fc0e1bc0b502eed66949bcec892009fb2117e4e37672",
+      "bytes": 18573,
+      "sha256": "9a9386aedacac54464b30c19e957bf8a710cd0885d8668b4b110c8a020be9f23",
       "mode": 420
     },
     {
@@ -1924,8 +1966,8 @@
     },
     {
       "path": "src/Knowz.SelfHosted.Application/Services/CommentService.cs",
-      "bytes": 19651,
-      "sha256": "dc1ce5783eb82e52e800c2655a0beabd7bc4a2ff309f85beac4227191f5a517e",
+      "bytes": 23818,
+      "sha256": "de6f92eebd61bc35cffe829ab8c6580b6f27962b1628113a69ccc252e0f27d2b",
       "mode": 420
     },
     {
@@ -1936,26 +1978,26 @@
     },
     {
       "path": "src/Knowz.SelfHosted.Application/Services/ConfigurationProbe.cs",
-      "bytes": 7395,
-      "sha256": "913422adfd4feab5565aa758e1552f4c0be99e7aa7d95d8b1e9230ada05d5368",
+      "bytes": 7336,
+      "sha256": "6d7c00d72bf683037c7d85d737038bdd5042a15d93f923fea0c44e4b08853d4b",
       "mode": 420
     },
     {
       "path": "src/Knowz.SelfHosted.Application/Services/EntityService.cs",
-      "bytes": 8394,
-      "sha256": "ee3d3ea6a7b9a98580624a2233547c06396a4437093d639cba80e50037ebdf08",
+      "bytes": 17827,
+      "sha256": "9852b2d01a62b2b0e01684047b3e5edb91b042a73b55482677d4090266ba093b",
       "mode": 420
     },
     {
       "path": "src/Knowz.SelfHosted.Application/Services/FileCleanupPolicyResolver.cs",
-      "bytes": 2496,
-      "sha256": "551b5ee9a1c5fffb934631d8c9f9a22939e66e8f60edfcd64d17ce88998994bd",
+      "bytes": 2386,
+      "sha256": "87e14526e308852e7d775bf16023e84afc7fce86d135bd3bc0b1980e2b05f8d9",
       "mode": 420
     },
     {
       "path": "src/Knowz.SelfHosted.Application/Services/FileStorageService.cs",
-      "bytes": 34651,
-      "sha256": "ed5c7c12f91df53d25778cbfd9b35263e582c2c1b7c9b96aa5c325efd80448b3",
+      "bytes": 35403,
+      "sha256": "93300bc0d094359e0a3c612c87b37c8dbb4e175c1aefada78cddb7a7ebc585a0",
       "mode": 420
     },
     {
@@ -1966,80 +2008,80 @@
     },
     {
       "path": "src/Knowz.SelfHosted.Application/Services/GitCommitHistory/CommitDescriptors.cs",
-      "bytes": 2012,
-      "sha256": "406d37778c7c08ea752dabe67b8cedc38582f3a18259ab53dd9ba673b5e04262",
+      "bytes": 1901,
+      "sha256": "c018e36e04d3f63a7157a53307eb7929329c3c0e2aa799f280fc3f023dd64cd8",
       "mode": 420
     },
     {
       "path": "src/Knowz.SelfHosted.Application/Services/GitCommitHistory/CommitElaborationPromptBuilder.cs",
-      "bytes": 8268,
-      "sha256": "281f8feeba9cc62864606005c5099a7042a2eb6223de792d630281b5981cdd0f",
+      "bytes": 8157,
+      "sha256": "a8279c8500336b32e7155d0434052ae3135a7dc0902483e6be5343ff3120cb54",
       "mode": 420
     },
     {
       "path": "src/Knowz.SelfHosted.Application/Services/GitCommitHistory/CommitPromptSanitizer.cs",
-      "bytes": 3330,
-      "sha256": "f416d1b3e5364e73bcd175cab9bfba8a1ae1c1087e846e6dac31690cd6fe34bb",
+      "bytes": 3219,
+      "sha256": "d18575611cc211b5ad5da727d29fc152185a2c43f212614c73dad9b0a971228b",
       "mode": 420
     },
     {
       "path": "src/Knowz.SelfHosted.Application/Services/GitCommitHistory/CommitRelinkService.cs",
-      "bytes": 9351,
-      "sha256": "46204c03d6ae4a7d1e09b3162897f814604e3a7fc2796e96a7e1b63936db20f5",
+      "bytes": 12074,
+      "sha256": "755e5fbb8d46f08950030fc8ae5632b34e960c993bfaee823048fbab7738b259",
       "mode": 420
     },
     {
       "path": "src/Knowz.SelfHosted.Application/Services/GitCommitHistory/CommitSecretScanner.cs",
-      "bytes": 5986,
-      "sha256": "67f33a7df349b9272d0be70765dbe21b1245f74004c490bb1932b80674345ec2",
+      "bytes": 5875,
+      "sha256": "2bda4540f4c4a70f6a0249a63b08a5d3a9fc493379f5cf36cdf596aa787e1b8b",
       "mode": 420
     },
     {
       "path": "src/Knowz.SelfHosted.Application/Services/GitCommitHistory/GitCommitChangeType.cs",
-      "bytes": 462,
-      "sha256": "93bc09327c6d2828a2f563dc5c16ad1f40396b96dcc7ad6d63785bc0ad3cc72e",
+      "bytes": 351,
+      "sha256": "856688d5339da57c661de1ae5229c8a99699af861baae4920e55f286676808cb",
       "mode": 420
     },
     {
       "path": "src/Knowz.SelfHosted.Application/Services/GitCommitHistory/GitCommitHistoryService.cs",
-      "bytes": 27736,
-      "sha256": "ab78b8ba0ef1077fc484793710034d351f6bc1310bca676a205d2a142ca09265",
+      "bytes": 34301,
+      "sha256": "8ca28ba9a90d0bad5cff1974b2949abd7569e9d76d53f7e7cd48d5448e3d3e26",
       "mode": 420
     },
     {
       "path": "src/Knowz.SelfHosted.Application/Services/GitCommitHistory/ICommitElaborationPromptBuilder.cs",
-      "bytes": 1419,
-      "sha256": "1c2b589d77d6b241e549c44e20f8786ad25c065050980061b665160e32d365a1",
+      "bytes": 1308,
+      "sha256": "4c431d07e65b38eb69e105932545582d135a0aa92d7a40372f9afe405fdf5ed4",
       "mode": 420
     },
     {
       "path": "src/Knowz.SelfHosted.Application/Services/GitCommitHistory/ICommitSecretScanner.cs",
-      "bytes": 1635,
-      "sha256": "927f9ab436d08e1f39a9782428cf516122fbc92fadadb2a7b8c649021d7e144e",
+      "bytes": 1524,
+      "sha256": "7c2e4292cdea6de7a9a9611473e7b42b9522d79e7ab578771d98b0ca86f8be8b",
       "mode": 420
     },
     {
       "path": "src/Knowz.SelfHosted.Application/Services/GitCommitHistory/IGitCommitHistoryService.cs",
-      "bytes": 1111,
-      "sha256": "406b7b334350ebe484c2dc8432aed0a7770cb5d6b85247391b5cdc93b07d216d",
+      "bytes": 1000,
+      "sha256": "f76bc1c4ff59398a06f8f2c990fbe0973189b042427a3d9b3b486619de443d78",
       "mode": 420
     },
     {
       "path": "src/Knowz.SelfHosted.Application/Services/GitSyncService.cs",
-      "bytes": 26926,
-      "sha256": "8de2dfc37e1d9d770cc82ec6f832b09f7d9013eace3df869dd226c7c06c19077",
+      "bytes": 50110,
+      "sha256": "5c2cedd60bd991d4aa72cb2474b518a7037aeb0be2485da9212faf9f1849340c",
       "mode": 420
     },
     {
       "path": "src/Knowz.SelfHosted.Application/Services/InboxService.cs",
-      "bytes": 7271,
-      "sha256": "35434d83dab9702e5f8796832d2782767001ef5cc6fb3e4b08f03cd4409e13f4",
+      "bytes": 11665,
+      "sha256": "52e51bacffcda9addb82cbfa1f52e4f8739f7bcd1a01911a69aa13857459bd03",
       "mode": 420
     },
     {
       "path": "src/Knowz.SelfHosted.Application/Services/KnowledgeService.cs",
-      "bytes": 41748,
-      "sha256": "20fa90917d48ede8272472cbfd81da806f6ca177291da0914f4dce6bd14d169e",
+      "bytes": 50566,
+      "sha256": "26aa6991f71e895b320fa9d25c92474594c3796816f127f17c34e7d81fd974ae",
       "mode": 420
     },
     {
@@ -2068,8 +2110,8 @@
     },
     {
       "path": "src/Knowz.SelfHosted.Application/Services/PlatformSyncClient.cs",
-      "bytes": 23602,
-      "sha256": "dee874bfea04b0d1571174d384dd3206b33643f5e25fd5961d52a58270da6e20",
+      "bytes": 23571,
+      "sha256": "948dc6c8a6ed11c805cbb42223c1c85c9d9c5519577bd13fd6424d955939b7ad",
       "mode": 420
     },
     {
@@ -2080,8 +2122,8 @@
     },
     {
       "path": "src/Knowz.SelfHosted.Application/Services/PlatformSyncRateLimiter.cs",
-      "bytes": 4699,
-      "sha256": "0f97d76962bb1b45ab28b1d11595f57e34227c2d78b6c8c0815c9c0829fa6697",
+      "bytes": 4694,
+      "sha256": "d235b536351502b7e30d4202ce22c913e86f7ad3613b9d399ea779a2694d28f0",
       "mode": 420
     },
     {
@@ -2140,8 +2182,8 @@
     },
     {
       "path": "src/Knowz.SelfHosted.Application/Services/SearchFacade.cs",
-      "bytes": 31491,
-      "sha256": "d6fb126095f5b841b2583341f7e17c96bf59f001aad2834ac0a4f5b730460804",
+      "bytes": 33181,
+      "sha256": "a9dc4371c352d84e8b1cc83dc037040c31507561567f72cfdbe6c2efb3bf4713",
       "mode": 420
     },
     {
@@ -2164,8 +2206,8 @@
     },
     {
       "path": "src/Knowz.SelfHosted.Application/Services/SelfHostedArchiveImportAdapter.cs",
-      "bytes": 30293,
-      "sha256": "65a0fdb31d66dd3c0ee254c8b5e6b4ebd42c7517dcd614685b2082e7729eb9bb",
+      "bytes": 31998,
+      "sha256": "4eb8bd8f507426af10793eac3eb4c3e013e9165281d1e307ec346ade40223de7",
       "mode": 420
     },
     {
@@ -2218,8 +2260,8 @@
     },
     {
       "path": "src/Knowz.SelfHosted.Application/Services/SelfHostedInlineSyncPolicy.cs",
-      "bytes": 2481,
-      "sha256": "d077eae55648e5b2e284a6a58c0d084f5ffdfb611de05a898ec53b39b30b845d",
+      "bytes": 3003,
+      "sha256": "ec0aece2e4d4c08c7148047e500e4f0391a9b7a3032476e70a422044b6a7e3b9",
       "mode": 420
     },
     {
@@ -2242,8 +2284,8 @@
     },
     {
       "path": "src/Knowz.SelfHosted.Application/Services/SelfHostedSSOService.cs",
-      "bytes": 23127,
-      "sha256": "f4f36130c70973c3bba317aa427bbabd74809fedc20cb0e598fc99cef08ee6a2",
+      "bytes": 33486,
+      "sha256": "4bb7baeefe6eeec4efc50921ded9940bbedd99879c457536622606f37f96b271",
       "mode": 420
     },
     {
@@ -2308,8 +2350,8 @@
     },
     {
       "path": "src/Knowz.SelfHosted.Application/Services/Shared/KnowledgeRelationshipHelpers.cs",
-      "bytes": 3767,
-      "sha256": "b1aa0ae0b151b387c064ae7bc98dabb53ca67ce3217f50163780d47aa08f58b3",
+      "bytes": 3659,
+      "sha256": "31495f9f0d15daa7f247b31b8b2f80aa910208c6b967bd5a584737f380ddd616",
       "mode": 420
     },
     {
@@ -2331,15 +2373,21 @@
       "mode": 420
     },
     {
+      "path": "src/Knowz.SelfHosted.Application/Services/TenantMembershipResolver.cs",
+      "bytes": 7044,
+      "sha256": "2d16197f37b76b8812cc4f4a99a61b5e218662c3c6b8c32024c96e6c352eb055",
+      "mode": 420
+    },
+    {
       "path": "src/Knowz.SelfHosted.Application/Services/TopicService.cs",
-      "bytes": 2155,
-      "sha256": "7fa7a2078e4f7a6fc5a8309e1fdaa7d101cb54f552bee1620bbe85deb394c612",
+      "bytes": 8025,
+      "sha256": "59052cb2234c2008f07bce316cd61434989e58a3347bf45695173b97f0a2b339",
       "mode": 420
     },
     {
       "path": "src/Knowz.SelfHosted.Application/Services/UserManagementService.cs",
-      "bytes": 10761,
-      "sha256": "01b7653e5f669df0c3dc2f114f72bcf15656ee0d4085a06e98deb119e047fdf5",
+      "bytes": 13940,
+      "sha256": "340ae36209fd3669e9fd43e77ee14575c45731d43a7dbc40f154d5198e6c8c26",
       "mode": 420
     },
     {
@@ -2350,20 +2398,20 @@
     },
     {
       "path": "src/Knowz.SelfHosted.Application/Services/VaultAccessService.cs",
-      "bytes": 10375,
-      "sha256": "4771100ff07e107c7deb5760c35dc91fb8330c471a1f251a00fb06402216827d",
+      "bytes": 14537,
+      "sha256": "3390d71e9b57c701e2e7a32ccac99d27b840e5e34034d5deda5d96366dd883bf",
       "mode": 420
     },
     {
       "path": "src/Knowz.SelfHosted.Application/Services/VaultScopedExportService.cs",
-      "bytes": 24584,
-      "sha256": "0491bad8ed3d6db57e339f32b2c03cbb1e47e40056e258eda75da88f19b95a3f",
+      "bytes": 33283,
+      "sha256": "da9ae80d0ae68969427de49060d47c7e60203b5bd5bcd9097398a4124eb18299",
       "mode": 420
     },
     {
       "path": "src/Knowz.SelfHosted.Application/Services/VaultService.cs",
-      "bytes": 6619,
-      "sha256": "72b3057a1fa3c3799e6eb811c83a4b9eeaa377d37eaaae19211970dd71a0adaf",
+      "bytes": 10214,
+      "sha256": "49b85dfc82dbdd3c23682ecb3bb3950e0ffbeaa32dac549407cc5e767e329945",
       "mode": 420
     },
     {
@@ -2380,8 +2428,8 @@
     },
     {
       "path": "src/Knowz.SelfHosted.Application/Services/VaultSyncOrchestrator.cs",
-      "bytes": 75418,
-      "sha256": "d2013c664c00092263b6e74530a5ed628d0a4d6d50605d795f1c136a6b9342d4",
+      "bytes": 91352,
+      "sha256": "b61ab8f335edfd08e83b0208fb50f35350c5ff4dc4a4b44fc91aa29275c4a5cb",
       "mode": 420
     },
     {
@@ -2769,9 +2817,21 @@
       "mode": 420
     },
     {
+      "path": "src/Knowz.SelfHosted.Infrastructure/Data/Migrations/20261214115104_ScopeUserPermissionsByTenantAndUser.Designer.cs",
+      "bytes": 115266,
+      "sha256": "76417cb54de83a3d259f6714d01c925519678c4a567c5ec832f3c200ad7455b2",
+      "mode": 420
+    },
+    {
+      "path": "src/Knowz.SelfHosted.Infrastructure/Data/Migrations/20261214115104_ScopeUserPermissionsByTenantAndUser.cs",
+      "bytes": 1495,
+      "sha256": "13ea7764f0237b293d1836f5aa8365f4ad6fa251c77fa91f160de0f4eee3e586",
+      "mode": 420
+    },
+    {
       "path": "src/Knowz.SelfHosted.Infrastructure/Data/Migrations/SelfHostedDbContextModelSnapshot.cs",
-      "bytes": 115137,
-      "sha256": "40bf5c882e88e2885a3571ff84563cbdd02b3414c8261629376b8286b0dd125b",
+      "bytes": 115128,
+      "sha256": "51a4914e2e0fa6ffb260e327bfb4b783ef26130ac3b0238218e9f899a56b307f",
       "mode": 420
     },
     {
@@ -2800,8 +2860,8 @@
     },
     {
       "path": "src/Knowz.SelfHosted.Infrastructure/Data/SelfHostedDbContext.cs",
-      "bytes": 40048,
-      "sha256": "45022efa2bd7657c79c9f6ce969b563375a89048dd40fcee100b7cf137fb0abb",
+      "bytes": 40136,
+      "sha256": "f2951a056fd2a23983ea40c71a733d458e0948d072955f2043df568f0df3b966",
       "mode": 420
     },
     {
@@ -2872,8 +2932,8 @@
     },
     {
       "path": "src/Knowz.SelfHosted.Infrastructure/Interfaces/ICommitElaborationLlmClient.cs",
-      "bytes": 2166,
-      "sha256": "c2535741ced4874e025a995ca76a808652509f23f9bb780f3153a9d09bba5ca2",
+      "bytes": 2055,
+      "sha256": "42d37d25e5c1875cab6f41d9c8405b01e7002ee831359136c600f5f19ea07666",
       "mode": 420
     },
     {
@@ -2890,8 +2950,8 @@
     },
     {
       "path": "src/Knowz.SelfHosted.Infrastructure/Interfaces/IFileContentExtractor.cs",
-      "bytes": 1338,
-      "sha256": "11868f397cb719bccfed9fce111821f3cfa751b601558a487c182c0a112aefa4",
+      "bytes": 1243,
+      "sha256": "c4510c2af01c4c02a404799fd39394a26ebf2488ab9dc3cee871bc1d0a092b7f",
       "mode": 420
     },
     {
@@ -2932,8 +2992,8 @@
     },
     {
       "path": "src/Knowz.SelfHosted.Infrastructure/Services/AnydocContentExtractor.cs",
-      "bytes": 17580,
-      "sha256": "e8a6cad6e0976c2de3cc1e93487ea7a0c2ce6924f06cc03e297df82a53b63ef8",
+      "bytes": 17479,
+      "sha256": "59155e37abfb3e681ca1745db664381e737341adf7298ef7b847c4974ca0f02a",
       "mode": 420
     },
     {
@@ -3028,8 +3088,8 @@
     },
     {
       "path": "src/Knowz.SelfHosted.Infrastructure/Services/DatabaseSearchService.cs",
-      "bytes": 5118,
-      "sha256": "384837c60ab2f7afc4c12a382d9e77de6417249638b1cd044265c7154178738a",
+      "bytes": 5156,
+      "sha256": "df4a0fe4c80a84f65fbbc8ccb2387b3959ef5cb8958287f65e5d9c7c10a159ac",
       "mode": 420
     },
     {
@@ -3094,14 +3154,14 @@
     },
     {
       "path": "src/Knowz.SelfHosted.Infrastructure/Services/GitCommitHistory/NoOpCommitElaborationLlmClient.cs",
-      "bytes": 1304,
-      "sha256": "edcf8524b1ddef7f7780163cc198cbcf6e6a45ebf0f5a67db91a7ee89fa89329",
+      "bytes": 1193,
+      "sha256": "02a6605d4d592a327ac1c13d7d51f6bde252027c2ba2d0bc7e12ef9bdee8dc66",
       "mode": 420
     },
     {
       "path": "src/Knowz.SelfHosted.Infrastructure/Services/GitCommitHistory/PlatformCommitElaborationLlmClient.cs",
-      "bytes": 4715,
-      "sha256": "cd5b276e80b9c0d35849ca75ab12320337af9ffe3f832a5c71cf5bbec26039ec",
+      "bytes": 4604,
+      "sha256": "7b0595298920638ebaf5ff6f4f71eb0b1624eff56e9476dd22d22edda60a77b1",
       "mode": 420
     },
     {
@@ -3142,14 +3202,14 @@
     },
     {
       "path": "src/Knowz.SelfHosted.Infrastructure/Services/LocalTextSearchService.cs",
-      "bytes": 7924,
-      "sha256": "961c84e113b68291c797add86722c67956130e37f37a56e9e3975bdd7780dc2f",
+      "bytes": 7962,
+      "sha256": "147c58ec6174552490ac24309cfd9a0180fc42654ed0b4a0316b8f7e2ed34e1e",
       "mode": 420
     },
     {
       "path": "src/Knowz.SelfHosted.Infrastructure/Services/LocalVectorSearchService.cs",
-      "bytes": 21213,
-      "sha256": "2d2ded683c6c724423c7d24fcf78581c71c7407928741eb6b51b5ad142551dea",
+      "bytes": 21237,
+      "sha256": "12839578645b47e942f255b12991edc5af6d2810cb37033faaa7f80b484163bd",
       "mode": 420
     },
     {
@@ -3220,8 +3280,8 @@
     },
     {
       "path": "src/Knowz.SelfHosted.Infrastructure/Services/PlatformConnectionMigrationService.cs",
-      "bytes": 7118,
-      "sha256": "39a3154c7018fa725ef43b1b0c5ba2bfbb14158382ba6fc07d5b13c01eb01fee",
+      "bytes": 7353,
+      "sha256": "b1b543a99182089cc866977a2ea97b226000fe46a733627f3addbcca309603a2",
       "mode": 420
     },
     {
@@ -3232,8 +3292,8 @@
     },
     {
       "path": "src/Knowz.SelfHosted.Infrastructure/Services/PortableProcessingPolicy.cs",
-      "bytes": 2805,
-      "sha256": "fe9aa6610395c482b8037a208d4bd3cb0eaf86a4e55987a5c029e6e6062ab25e",
+      "bytes": 6734,
+      "sha256": "e8f5ad0b844f4bca9d5121f1e8dba7264004d5acbedb09d5b2b5e3a6dc13aae8",
       "mode": 420
     },
     {
@@ -3256,8 +3316,8 @@
     },
     {
       "path": "src/Knowz.SelfHosted.Infrastructure/Services/SearchResultPolicyProcessor.cs",
-      "bytes": 8452,
-      "sha256": "727f1a97a423a10e41b8cede80097f59cb030e4f99181982c4112473bad2e9c0",
+      "bytes": 8383,
+      "sha256": "5b1d629179580f17963a6918e861ec0a40eb39c291c056a2e6de39f3efc5480e",
       "mode": 420
     },
     {
@@ -3448,8 +3508,8 @@
     },
     {
       "path": "src/Knowz.SelfHosted.Tests/AnydocContentExtractorTests.cs",
-      "bytes": 19928,
-      "sha256": "56287992648cf91b800926b14c2bec8abba2f94c015c9c9fe3a1f610de33e47c",
+      "bytes": 19827,
+      "sha256": "f038a156ddb6b92abf2c7786f5ec4db519da7c22f4700b026769fc2e737422b0",
       "mode": 420
     },
     {
@@ -3466,14 +3526,14 @@
     },
     {
       "path": "src/Knowz.SelfHosted.Tests/AnydocWiringTests.cs",
-      "bytes": 7186,
-      "sha256": "c27d187b1fbc80c2fe185e55f730c0bf5e32105d6e5f5953ecb7ae1474e018fd",
+      "bytes": 7072,
+      "sha256": "4a3783430a37ad97d6fc6a40966fd344dc30a40cee048bf123d3f299d2f1661e",
       "mode": 420
     },
     {
       "path": "src/Knowz.SelfHosted.Tests/ArchiveCapabilityMatrixTests.cs",
-      "bytes": 3008,
-      "sha256": "5e927b4602a07b8a420165b7dc8375f1655e55dd588275409678e73a91bdd514",
+      "bytes": 3118,
+      "sha256": "76bee8d1ca1da244d7309fcdcc46c7177983fa17099a796509a69e3a4d35f402",
       "mode": 420
     },
     {
@@ -3573,21 +3633,27 @@
       "mode": 420
     },
     {
+      "path": "src/Knowz.SelfHosted.Tests/CloudContributionFilePostgresTests.cs",
+      "bytes": 4203,
+      "sha256": "ca7b0700190e55b6c179f05b399f4f0a073d9656d1125a5b22f45a8bafbbf39c",
+      "mode": 420
+    },
+    {
       "path": "src/Knowz.SelfHosted.Tests/CloudShareEndpointsTests.cs",
-      "bytes": 45871,
-      "sha256": "115a9752f9aa325a1e3a9eb98e858a8e1687eab1e675bfc08a8c82f160764fb6",
+      "bytes": 56770,
+      "sha256": "591d6636ad036017dcf20a3c5bc5d47e01801ce62d6b0ce2cd6e0631da9f2b02",
       "mode": 420
     },
     {
       "path": "src/Knowz.SelfHosted.Tests/CommentEndpointsTests.cs",
-      "bytes": 11747,
-      "sha256": "26009aab3659867a955d41b8ad5ae52626c5085c9f4726040aee8d67c39547ac",
+      "bytes": 11643,
+      "sha256": "53d5aca74ef0ed604886eb334ff42da7728e3a7055d995841a4889e79fa37997",
       "mode": 420
     },
     {
       "path": "src/Knowz.SelfHosted.Tests/CommentServiceTests.cs",
-      "bytes": 31851,
-      "sha256": "b1e0ce9fc83549b686aae9d2b1fd958ae37bdf67379273d4a3cb390fbb0de53d",
+      "bytes": 31744,
+      "sha256": "199175dc1dbe05bc6b4c14334b4529b79fef2c70b28065091576fb35a19b278c",
       "mode": 420
     },
     {
@@ -3694,8 +3760,8 @@
     },
     {
       "path": "src/Knowz.SelfHosted.Tests/EncryptedDeleteRevocationPostgresTests.cs",
-      "bytes": 11393,
-      "sha256": "5d5dfbcfb36a9fb90ee053d8500fc64b2b63e0b09ebc9e2ef55544b8dc077d18",
+      "bytes": 13238,
+      "sha256": "d76ca063fa7d97cdf33a70e582165d8af78f9595cdc220c9b5bdc44f69f22713",
       "mode": 420
     },
     {
@@ -3784,8 +3850,8 @@
     },
     {
       "path": "src/Knowz.SelfHosted.Tests/FileDetachCleanupPolicyTests.cs",
-      "bytes": 15001,
-      "sha256": "89ebf1677af106f772d1dfd3b5330b935acdc45f38a21475ea64942f80d1901f",
+      "bytes": 14891,
+      "sha256": "29b37e8b6325024c6c0381ab253a897400092f2e06cab5a15ab7b2888ac5d290",
       "mode": 420
     },
     {
@@ -3808,14 +3874,14 @@
     },
     {
       "path": "src/Knowz.SelfHosted.Tests/FileSyncServiceTests.cs",
-      "bytes": 25135,
-      "sha256": "e355407e5633cd0014b53ac848debe8e178941339bbef222e6e92af7585a61d7",
+      "bytes": 25037,
+      "sha256": "54ed28b4e55e346b8372510b513bc0da5f84501c71f71fc7600ad83061c4d786",
       "mode": 420
     },
     {
       "path": "src/Knowz.SelfHosted.Tests/FirstLoginPasswordMiddlewareTests.cs",
-      "bytes": 3001,
-      "sha256": "768d265bee1240f8c43f0ce978b7be7d34146b8b9538dffaa3445a587c722300",
+      "bytes": 4883,
+      "sha256": "9d9d945cfa2d86d7539d0cc2ca9cce482904af6a99d406cf51d412ecf6a2e70a",
       "mode": 420
     },
     {
@@ -3832,68 +3898,68 @@
     },
     {
       "path": "src/Knowz.SelfHosted.Tests/GitCommitHistoryTests/CommitElaborationPromptBuilderTests.cs",
-      "bytes": 4726,
-      "sha256": "4a92ece73e329eebfee80d278946de8bda3aba0377cda85cb6fd90a02251866d",
+      "bytes": 4615,
+      "sha256": "71035e80c893765cac75c98aa5de6405db2b6eef745809bf559d2c56c305941b",
       "mode": 420
     },
     {
       "path": "src/Knowz.SelfHosted.Tests/GitCommitHistoryTests/CommitElaborationSecurityTests.cs",
-      "bytes": 11544,
-      "sha256": "f6e963672d3fb4487e0d303a6c88be158404af0365932947414818341950ee33",
+      "bytes": 11433,
+      "sha256": "e585020be00d42ba551c9848343879a482195294630cfd31e35ad6b63843b880",
       "mode": 420
     },
     {
       "path": "src/Knowz.SelfHosted.Tests/GitCommitHistoryTests/CommitHistoryEndpointTests.cs",
-      "bytes": 11083,
-      "sha256": "47c58fa377f7d80ef91eedbf8ae5addb704bb53209338364acd8dcaebfb29335",
+      "bytes": 11880,
+      "sha256": "b3160521049af589d9f196aa487c9867357447439c0d87e899700af5eec9f204",
       "mode": 420
     },
     {
       "path": "src/Knowz.SelfHosted.Tests/GitCommitHistoryTests/CommitHistoryQueryTests.cs",
-      "bytes": 9585,
-      "sha256": "754a781a37ca7e74b0480b0b034957af8927c71ddb754e22b02352882f077fe2",
+      "bytes": 9518,
+      "sha256": "9ac64b2ec606eccb97cabf8ad2eadfe8ff598080730d39b82dca8689a8407cf4",
       "mode": 420
     },
     {
       "path": "src/Knowz.SelfHosted.Tests/GitCommitHistoryTests/CommitKnowledgeLinkageTests.cs",
-      "bytes": 15700,
-      "sha256": "914df1d0cc14fe745ee8a33d9ad4e345877e5920d25125b6bf9ebb1325907ef1",
+      "bytes": 15638,
+      "sha256": "e082468244f4c35da144867684bf54fe4ecdded9c64c88bc82a8c38eea9e367c",
       "mode": 420
     },
     {
       "path": "src/Knowz.SelfHosted.Tests/GitCommitHistoryTests/CommitRelinkEndpointTests.cs",
-      "bytes": 13359,
-      "sha256": "6651470a8a674b84fcb64554412469e60c40eb4d716f8f93a37a443951a16671",
+      "bytes": 14265,
+      "sha256": "116881f62aff04c46e763b4f7bb11526a1d67e367bb4310cd7ed1c8559faeda7",
       "mode": 420
     },
     {
       "path": "src/Knowz.SelfHosted.Tests/GitCommitHistoryTests/CommitRelinkServiceTests.cs",
-      "bytes": 19071,
-      "sha256": "27b7938edf137a25155a922370510a38527011954b8045a30b41a8aa01e27f43",
+      "bytes": 18966,
+      "sha256": "58c07152aa257d5a807c63cb19a642abdb21f548fb4ca98e15b83239dffff840",
       "mode": 420
     },
     {
       "path": "src/Knowz.SelfHosted.Tests/GitCommitHistoryTests/CommitSecretScannerTests.cs",
-      "bytes": 4165,
-      "sha256": "93f0d4e3c1bd897b1637cafd24b31fd6648d86209be6924773778b008a5f7758",
+      "bytes": 4054,
+      "sha256": "42f9db6f3e136a05fbd6b37f855888679d47703bd445dda7d3fc0655f8b2733b",
       "mode": 420
     },
     {
       "path": "src/Knowz.SelfHosted.Tests/GitCommitHistoryTests/CommittedAtColumnTests.cs",
-      "bytes": 16549,
-      "sha256": "0c9212f5f6d8cb7cb0137b7c9e66fbb4649445c5e7ea750e69a2bda04110ec89",
+      "bytes": 16444,
+      "sha256": "601e6fcf9c9d401db9562e7e6cb05f96fcff64f8263c5a54ea79abad432b6bcf",
       "mode": 420
     },
     {
       "path": "src/Knowz.SelfHosted.Tests/GitCommitHistoryTests/GitCommitHistoryServiceTests.cs",
-      "bytes": 12118,
-      "sha256": "ae2a0dc9f7afa25aed38ef3248a30f871e0d84f4462a157b368431d941044ec7",
+      "bytes": 12007,
+      "sha256": "ede8bb7b39fc118f4bf722a19d3274b8a9606b8572eff315c09c39c6e6c3393d",
       "mode": 420
     },
     {
       "path": "src/Knowz.SelfHosted.Tests/GitCommitHistoryTests/PlatformSyncRelationshipPayloadTests.cs",
-      "bytes": 18275,
-      "sha256": "18b14655594c867b6822b07224656e29836c2f99a9b401d02ac8825cfc808dc5",
+      "bytes": 18159,
+      "sha256": "95f4fc3950f88431552e3c540cb6c83c1cf30e8c70e42bf30df5f84cc468d478",
       "mode": 420
     },
     {
@@ -4096,8 +4162,8 @@
     },
     {
       "path": "src/Knowz.SelfHosted.Tests/PlatformSyncItemOpsTests.cs",
-      "bytes": 10526,
-      "sha256": "15dca124b5a8c157c87d89e624ea2b556e55ff796d1fa359bf7230efe2cc9eba",
+      "bytes": 10525,
+      "sha256": "2d23a81db4d752f313bc95ac816f9d481352c23cc430bb8a1e54ed325fc144aa",
       "mode": 420
     },
     {
@@ -4216,8 +4282,8 @@
     },
     {
       "path": "src/Knowz.SelfHosted.Tests/ProtectedFileContinuityPostgresTests.cs",
-      "bytes": 19100,
-      "sha256": "c0ea836d0f70a04f5486eecb8de1005231227cdf164e51d697f4f5cfb6509d8c",
+      "bytes": 19208,
+      "sha256": "d91f10b10cbfe0ffa3b26e87612fc7e27bb6b5d3df030a31a2236d548722c458",
       "mode": 420
     },
     {
@@ -4263,6 +4329,66 @@
       "mode": 420
     },
     {
+      "path": "src/Knowz.SelfHosted.Tests/Round10SelfHostedAuthAndAdminIsolationTests.cs",
+      "bytes": 62397,
+      "sha256": "4cfe0f961dc649dc2e305124117198c40242ac078efa47364b1b9cdf505bfd7d",
+      "mode": 420
+    },
+    {
+      "path": "src/Knowz.SelfHosted.Tests/Round11SelfHostedFilterHygieneTests.cs",
+      "bytes": 28833,
+      "sha256": "e35d4f2fd9f0f0b987f307b58f9e3cac05a2d4aaa3c0d1cfb82c2d4c10b4e1f4",
+      "mode": 420
+    },
+    {
+      "path": "src/Knowz.SelfHosted.Tests/Round2SelfHostedMcpSandboxTests.cs",
+      "bytes": 27198,
+      "sha256": "ed9a9049ffb6d8cf65b245ff9c923586cc3aa117d25d9a2eee8345f0d3193e46",
+      "mode": 420
+    },
+    {
+      "path": "src/Knowz.SelfHosted.Tests/Round4SelfHostedChatAndVaultRbacTests.cs",
+      "bytes": 30434,
+      "sha256": "6efb89a6b2231a275becc9028371b8de370a90c296fa4465a167d30033123e21",
+      "mode": 420
+    },
+    {
+      "path": "src/Knowz.SelfHosted.Tests/Round5SelfHostedEndpointsRbacTests.cs",
+      "bytes": 48277,
+      "sha256": "50632b9cd11e80994b23df05b447c58066a0a0dfbd76e0559ad819bfe72bcb80",
+      "mode": 420
+    },
+    {
+      "path": "src/Knowz.SelfHosted.Tests/Round6SelfHostedReprocessAndFilesTests.cs",
+      "bytes": 30598,
+      "sha256": "dcc1b0225b9ccc1d5b3e42ffa430a196010f64b56d0d71eaaf1fd72bf1ba01a0",
+      "mode": 420
+    },
+    {
+      "path": "src/Knowz.SelfHosted.Tests/Round7SelfHostedGitSyncCustodyTests.cs",
+      "bytes": 43168,
+      "sha256": "2c1e814782560e5dc01bd01b2f07c4d44d015faac91fdd94a53c00b59d9922aa",
+      "mode": 420
+    },
+    {
+      "path": "src/Knowz.SelfHosted.Tests/Round8SelfHostedIsolationClosureTests.cs",
+      "bytes": 89932,
+      "sha256": "102c6e68f576f078d073c48253b556257198b13f06b58a95415193c2f650b849",
+      "mode": 420
+    },
+    {
+      "path": "src/Knowz.SelfHosted.Tests/Round9SelfHostedAdminSsoVaultAccessTests.cs",
+      "bytes": 56094,
+      "sha256": "194df20f5154620444db9c271e676f9372c10e39bbbddf5495230ebb1b7aead4",
+      "mode": 420
+    },
+    {
+      "path": "src/Knowz.SelfHosted.Tests/Round9SelfHostedGitArchiveSyncEncryptedTests.cs",
+      "bytes": 79450,
+      "sha256": "568f05e347a566250f344f9b3d16850217b04cb93e24fe20299d092fba58f0b6",
+      "mode": 420
+    },
+    {
       "path": "src/Knowz.SelfHosted.Tests/RuntimeEmbeddingSpaceEndpointsTests.cs",
       "bytes": 3641,
       "sha256": "5444b557b485ae2fd1dd8568947b84d7705bc6af337551a8b88d6e383b42d98e",
@@ -4300,14 +4426,14 @@
     },
     {
       "path": "src/Knowz.SelfHosted.Tests/SearchFacadeTranscriptBoxingTests.cs",
-      "bytes": 13499,
-      "sha256": "914582d4771091d772ddcb1b86cdadcab04d5dd8d697b2c338b64facc378ee1a",
+      "bytes": 13434,
+      "sha256": "4e865b0cf5655ffee459e61bb7ccfd93b8f657d43a1980c076e250658d3c695f",
       "mode": 420
     },
     {
       "path": "src/Knowz.SelfHosted.Tests/SearchResultPolicyProcessorTests.cs",
-      "bytes": 13645,
-      "sha256": "92c832bf05fa301ed8885a322d48856a52d3d41e99d55f29ede3f995059571b6",
+      "bytes": 13576,
+      "sha256": "148afb66979f1aeeeeb15bcfef605c46c8ecfafa4de5a0c0a8b5466d030ec532",
       "mode": 420
     },
     {
@@ -4420,8 +4546,8 @@
     },
     {
       "path": "src/Knowz.SelfHosted.Tests/SelfHostedGraphStoreTests.LocalAi.Postgres.cs",
-      "bytes": 17421,
-      "sha256": "3d0ea6db5340d842618856d6f6401010602074e0f06f4ae078f14f272e81964e",
+      "bytes": 17578,
+      "sha256": "979bd0e713aaf48d026e48472730da54129c347edb99c50ff2c2545b7937070c",
       "mode": 420
     },
     {
@@ -4546,20 +4672,20 @@
     },
     {
       "path": "src/Knowz.SelfHosted.Tests/SyncConnectionAuthorizationTests.cs",
-      "bytes": 10219,
-      "sha256": "da2cbe0839d1aba737f80da0b3fc2bb9574846c44618c3fe2a3b9eae3da36ce7",
+      "bytes": 11819,
+      "sha256": "1c3dd822091cb505fcf7b4d225191cfd006d565982609c840dcc2d9274374fdc",
       "mode": 420
     },
     {
       "path": "src/Knowz.SelfHosted.Tests/SyncReceiveEndpointsTests.cs",
-      "bytes": 20388,
-      "sha256": "2a7c04040a0b838b5f14cff34c4a4424c085765dec7b958f5a415bc40004bea2",
+      "bytes": 23273,
+      "sha256": "9057d77fbb3ec2b699945f6811888f79192d6dbef0ddb5e7c6436aaba7b13a0c",
       "mode": 420
     },
     {
       "path": "src/Knowz.SelfHosted.Tests/TemporalAwarenessTests.cs",
-      "bytes": 14506,
-      "sha256": "fa0f87330b45e6614c303cd622c8cad7093f28a8bfdf515a681b581d3841685b",
+      "bytes": 14436,
+      "sha256": "ad66c89f38a2c94ca80b4bb8810cd7a9e0b3088bdbe7827f60d9811c7386e5c2",
       "mode": 420
     },
     {
@@ -4654,8 +4780,8 @@
     },
     {
       "path": "src/knowz-selfhosted-web/Dockerfile",
-      "bytes": 4333,
-      "sha256": "74fc5beed4264ee206b73af0df4409eb07d04ce6c672a936c42f84a6ff838e3e",
+      "bytes": 4444,
+      "sha256": "28c87ad7ab50547352b66a36bbdad334fbcd20ac059f37128c6ac634f765f1c4",
       "mode": 420
     },
     {
@@ -4667,7 +4793,7 @@
     {
       "path": "src/knowz-selfhosted-web/package-lock.json",
       "bytes": 174460,
-      "sha256": "2dadaf2f56294d09cc2fb6208451701af1ecb5adcfadebdf11424ec7f6e0b1a1",
+      "sha256": "7d817fe848caab7ef67485af719abe32e55cf11cb1059dbda47bcb71f5373df1",
       "mode": 420
     },
     {
@@ -4732,14 +4858,14 @@
     },
     {
       "path": "src/knowz-selfhosted-web/src/components/CloudSharePopover.tsx",
-      "bytes": 19529,
-      "sha256": "efe8f72a34e185c68d68e5b92e60c3e3ff99067c7f85871524cc5c60220a9d67",
+      "bytes": 20996,
+      "sha256": "69666bb30110f99c68d0913fa64877bdaf9495e9326d645f714a9c4bb10f60ce",
       "mode": 420
     },
     {
       "path": "src/knowz-selfhosted-web/src/components/CommentSection.tsx",
-      "bytes": 24265,
-      "sha256": "444d1b504d683abd094d52fabc4b80eb7e939be07860aa2c04efbdb345c31942",
+      "bytes": 23808,
+      "sha256": "259b7693a69a50a2f83710c479e5b53b780a7824bdd9f7afc93464a6c4853a1e",
       "mode": 420
     },
     {
@@ -4888,8 +5014,8 @@
     },
     {
       "path": "src/knowz-selfhosted-web/src/components/portability/EncryptedRecordWorkspace.tsx",
-      "bytes": 50351,
-      "sha256": "5aa90457772e738d48ae4b2c3a7dc6e9f31295d8651fb647450f542f000988ce",
+      "bytes": 50649,
+      "sha256": "5a8b89478751d3e3d3d0f529ea36e25e3e5f103b7cd2b64571ecc58c812beab2",
       "mode": 420
     },
     {
@@ -4966,8 +5092,8 @@
     },
     {
       "path": "src/knowz-selfhosted-web/src/lib/api-client.ts",
-      "bytes": 36433,
-      "sha256": "9912e650f339379f7a41f21bf18bac8d5776e58e9aa623da61bb499436c34733",
+      "bytes": 36419,
+      "sha256": "c22555bd4407552a1117441dee87ca5e6a79f87734528733655de98be5143c3d",
       "mode": 420
     },
     {
@@ -5014,8 +5140,8 @@
     },
     {
       "path": "src/knowz-selfhosted-web/src/lib/decrypt-flow.ts",
-      "bytes": 10254,
-      "sha256": "9863c320363aeb8519e74aa121f7a508f1d0dc17fbe590e6681283e8afef6f88",
+      "bytes": 10159,
+      "sha256": "c8f664dc91e0bffa1d2e9455656bd8e95680a9cf67d3964bb3b72675ecb8070e",
       "mode": 420
     },
     {
@@ -5050,8 +5176,8 @@
     },
     {
       "path": "src/knowz-selfhosted-web/src/lib/input-guard.ts",
-      "bytes": 3829,
-      "sha256": "b7523888be3a2c7600323223ffaccb0aab380f7bfa98b863d2a2520f25220216",
+      "bytes": 3734,
+      "sha256": "4da00d6770799a3fd992135a062655c10d324451498de27fff674325f12c893e",
       "mode": 420
     },
     {
@@ -5074,32 +5200,32 @@
     },
     {
       "path": "src/knowz-selfhosted-web/src/lib/types.ts",
-      "bytes": 20881,
-      "sha256": "543acdcf8cfa7d02c73a3f988805c6ee7d6af75bd4082b9df01586c61ec758d3",
+      "bytes": 20831,
+      "sha256": "42fa338a28c8f4ba1ec407c39cc771519562acb886bc2034df748f5af142c9c1",
       "mode": 420
     },
     {
       "path": "src/knowz-selfhosted-web/src/lib/vendored/key-file-crypto.ts",
-      "bytes": 13794,
-      "sha256": "1d62fc0aba7c8f22082fab1944cedc87db7c2d6e80e6b3e565178b0549cc89e5",
+      "bytes": 13687,
+      "sha256": "026755a098132961404a5d465695a2f0d6c48c83efb4d969f911eb4bcf983654",
       "mode": 420
     },
     {
       "path": "src/knowz-selfhosted-web/src/lib/vendored/key-file.ts",
-      "bytes": 6991,
-      "sha256": "9cf17a92d4c0e0a3359a3919493acfe89b3f8fc6a30cd3bf5da59f7bf864aa85",
+      "bytes": 6929,
+      "sha256": "0e6015c2c1e04c2be33e78c23ab2595e0c451682314c7a1479bc18fed6341de0",
       "mode": 420
     },
     {
       "path": "src/knowz-selfhosted-web/src/lib/vendored/portable-message.ts",
-      "bytes": 9376,
-      "sha256": "1f1e11b74420093f505217f2367521291d6f31c22a8e525f1643731296a36912",
+      "bytes": 9272,
+      "sha256": "e9b8a8422f1d0ea0f30cf086bdb3913653b41e677c2338f541c94454290bdf70",
       "mode": 420
     },
     {
       "path": "src/knowz-selfhosted-web/src/lib/vendored/portable/portable.ts",
-      "bytes": 37822,
-      "sha256": "c35fded50940a6c53f4a286de6f61b434e658015694158c317d64b04c6190e08",
+      "bytes": 40456,
+      "sha256": "74bbac56c5f003c5976e58bac4b98fbf6b05614d777e8770d32a44e9eda0ab61",
       "mode": 420
     },
     {
@@ -5122,8 +5248,8 @@
     },
     {
       "path": "src/knowz-selfhosted-web/src/lib/vendored/portable/portable/key-file-crypto.ts",
-      "bytes": 13789,
-      "sha256": "0999033e77ccf42fa5acccef26872e4b08b3a32ee4b896ce57ad5c54c242c3ca",
+      "bytes": 13682,
+      "sha256": "355f7e263c8a444b2b1a2a28b950db6d6e84e35dc9a937d1a620ede8008d9524",
       "mode": 420
     },
     {
@@ -5170,14 +5296,14 @@
     },
     {
       "path": "src/knowz-selfhosted-web/src/lib/vendored/portable/portable/vault-crypto.ts",
-      "bytes": 13715,
-      "sha256": "8daeeca36b4a94880f3a3b46a9fe698809456ad112e22e7c2d176ac110c23938",
+      "bytes": 13653,
+      "sha256": "391353fe64f2beea3483e72057e5add7faabae52ff1d8f493619cadc9fa1d192",
       "mode": 420
     },
     {
       "path": "src/knowz-selfhosted-web/src/lib/vendored/vault-crypto.ts",
-      "bytes": 13720,
-      "sha256": "743d73af1d03eeee9069cce0e091d88dfc696baeeca50b8ef0b6ed13d5ed4fc2",
+      "bytes": 13658,
+      "sha256": "07f43854e6a9c8a6d8637db4a0a034ea4a6a717e578239d6e6b73548e56dc69f",
       "mode": 420
     },
     {
@@ -5206,8 +5332,8 @@
     },
     {
       "path": "src/knowz-selfhosted-web/src/pages/ChatPage.tsx",
-      "bytes": 24548,
-      "sha256": "3d241ffb2b368c3f7c21ca8ac8bb2baeb3ab42698af7dcbaa7d0b585e59a7dc5",
+      "bytes": 25608,
+      "sha256": "40896e3a10bd76ab000937e8b7790e0287b290e7011c607637e65582b01d03f5",
       "mode": 420
     },
     {
@@ -5254,8 +5380,8 @@
     },
     {
       "path": "src/knowz-selfhosted-web/src/pages/KnowledgeDetailPage.tsx",
-      "bytes": 61810,
-      "sha256": "85a2f0161c8bf016f2fee8d466533fd484164784ab9a3bbad094a8ce549c4304",
+      "bytes": 61699,
+      "sha256": "6bf31045b1272e5daf8b1ad9710cb5f233fb3c67ddf8d0e2bef623b390dc8ee4",
       "mode": 420
     },
     {
@@ -5386,8 +5512,8 @@
     },
     {
       "path": "src/knowz-selfhosted-web/src/pages/admin/UsersPage.tsx",
-      "bytes": 61845,
-      "sha256": "6772794f28f0c480fe2d81012aef830101e795efc756c690c8541df71d7d6c4b",
+      "bytes": 61918,
+      "sha256": "9b3b9e2c11d3975c1d1703c2c13a0f00965fd1caedfac885ebdfeec638d9a90d",
       "mode": 420
     },
     {
@@ -5433,15 +5559,21 @@
       "mode": 420
     },
     {
+      "path": "src/knowz-selfhosted-web/src/test/ChatPage.vaultSwitch.test.tsx",
+      "bytes": 4438,
+      "sha256": "88483387b90b4bdd6146c32feb80b1ad0655bd8080409181b93dc13a19eb5099",
+      "mode": 420
+    },
+    {
       "path": "src/knowz-selfhosted-web/src/test/CloudSharePopover.test.tsx",
-      "bytes": 6459,
-      "sha256": "30d04e369ddc3ae004e9d2ee46bcb239c7558c0018e91d93740c3f1e8267a07c",
+      "bytes": 7495,
+      "sha256": "476160c4237b55a6a5d261b138f7aa32a27f7cf4bc14637e5522da23d11af33c",
       "mode": 420
     },
     {
       "path": "src/knowz-selfhosted-web/src/test/CommentSection.test.tsx",
-      "bytes": 23666,
-      "sha256": "bc90196d4f1745ec08f797945da3550ea966a0a4baab0bed6fc814c14fbc7356",
+      "bytes": 23440,
+      "sha256": "fd78ee39126839beb9244561185ba47c22447ba0d7361ba3d60b30667c74cf94",
       "mode": 420
     },
     {
@@ -5698,14 +5830,14 @@
     },
     {
       "path": "src/knowz-selfhosted-web/src/test/api-client-comments.test.ts",
-      "bytes": 7560,
-      "sha256": "f1ff392c69e82c1331c0b8071c64f19bef0584fb8472bb4631b02abc251863cd",
+      "bytes": 7416,
+      "sha256": "2987e627dc4252a033fa804a82f647abbc039c75c0ce34d0a39bebb1411366f2",
       "mode": 420
     },
     {
       "path": "src/knowz-selfhosted-web/src/test/api-client-files.test.ts",
-      "bytes": 7651,
-      "sha256": "72b4515302b8bfab2dca3e5fe90a903a243e0b97e79bdfee45c20ded298ec06d",
+      "bytes": 7540,
+      "sha256": "140edc42714696b66b06b744c3c886d1f49944770b6041315cd7953aafd4325b",
       "mode": 420
     },
     {
@@ -5842,8 +5974,8 @@
     },
     {
       "path": "src/knowz-selfhosted-web/tests/header-nav-smoke.spec.ts",
-      "bytes": 9160,
-      "sha256": "5d62e549c85816b0af1a8e3d487888bd3399ccac64ad84d53d10ba6136913581",
+      "bytes": 9104,
+      "sha256": "9f500939d468d38a2999f7f93cf9c20a1ab84819624a1484748332eb4d675cfa",
       "mode": 420
     },
     {
@@ -5883,7 +6015,7 @@
       "mode": 420
     }
   ],
-  "sourceRevision": "bc4398d5613424487a5643138173f56c7587bbc3",
+  "sourceRevision": "6407f3d62d143f44be12623514bf5eb15febde9e",
   "workingTreeDirty": false,
   "license": "Apache-2.0",
   "policySha256": "f3f2838c11f018661fd58d51e83211a7ca7c565c20c4f07ec8c96c82f95265f9"

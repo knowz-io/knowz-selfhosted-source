@@ -45,10 +45,13 @@ public static class McpTransportSetup
             }
 
             var sessionId = ResolveSessionId(context);
+            var sandboxVaultId = context.Items["SandboxVaultId"] as string;
             if (!string.IsNullOrWhiteSpace(apiKey))
             {
                 // Never re-bind a session id that belongs to another key: issue a fresh one instead.
-                sessionId = McpSessionBinding.BindOrRotate(sessionStore, sessionId, apiKey)!;
+                // Persist the session's immutable SandboxVaultId alongside the API key.
+                var binding = context.Items[McpDelegatedOAuthClient.BindingItem] as string ?? apiKey;
+                sessionId = McpSessionBinding.BindOrRotate(sessionStore, sessionId, binding, sandboxVaultId)!;
             }
 
             // In-flight handshake requests per session id (session metrics only; the middleware strips

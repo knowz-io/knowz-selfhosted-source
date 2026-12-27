@@ -1,5 +1,7 @@
+using Knowz.SelfHosted.API.Helpers;
 using Knowz.SelfHosted.Application.Interfaces;
 using Knowz.SelfHosted.Application.Services;
+using Knowz.SelfHosted.Infrastructure.Data;
 
 namespace Knowz.SelfHosted.API.Endpoints;
 
@@ -18,13 +20,20 @@ public static class VersionEndpoints
             HttpContext context,
             CancellationToken ct) =>
         {
+            var db = context.RequestServices.GetService<SelfHostedDbContext>();
+            if (db is not null && !await TenantMembershipResolver.IsTenantNotSuspendedAsync(db, db.CurrentTenantId, ct))
+                return AuthorizationHelpers.Forbidden("Tenant is inactive.");
+
             // Check the knowledge item exists
             var item = await knowledgeService.GetKnowledgeItemAsync(knowledgeId, ct);
             if (item == null)
                 return Results.NotFound(new { error = "Knowledge item not found" });
 
             // Check vault read access
+            var sandboxVaultId = VaultEndpoints.GetSandboxVaultId(context);
             var vaultIds = await knowledgeService.GetKnowledgeVaultIdsAsync(knowledgeId, ct);
+            if (vaultIds.Count == 0 && sandboxVaultId.HasValue)
+                return Results.Json(new { error = "Access denied to this knowledge item." }, statusCode: 403);
             if (vaultIds.Count > 0)
             {
                 var accessibleVaultIds = await VaultEndpoints.ResolveAccessibleVaultIdsAsync(context, vaultAccessService, ct);
@@ -49,13 +58,20 @@ public static class VersionEndpoints
             HttpContext context,
             CancellationToken ct) =>
         {
+            var db = context.RequestServices.GetService<SelfHostedDbContext>();
+            if (db is not null && !await TenantMembershipResolver.IsTenantNotSuspendedAsync(db, db.CurrentTenantId, ct))
+                return AuthorizationHelpers.Forbidden("Tenant is inactive.");
+
             // Check the knowledge item exists
             var item = await knowledgeService.GetKnowledgeItemAsync(knowledgeId, ct);
             if (item == null)
                 return Results.NotFound(new { error = "Knowledge item not found" });
 
             // Check vault read access
+            var sandboxVaultId = VaultEndpoints.GetSandboxVaultId(context);
             var vaultIds = await knowledgeService.GetKnowledgeVaultIdsAsync(knowledgeId, ct);
+            if (vaultIds.Count == 0 && sandboxVaultId.HasValue)
+                return Results.Json(new { error = "Access denied to this knowledge item." }, statusCode: 403);
             if (vaultIds.Count > 0)
             {
                 var accessibleVaultIds = await VaultEndpoints.ResolveAccessibleVaultIdsAsync(context, vaultAccessService, ct);
@@ -84,27 +100,19 @@ public static class VersionEndpoints
             HttpContext context,
             CancellationToken ct) =>
         {
+            var db = context.RequestServices.GetService<SelfHostedDbContext>();
+            if (db is not null && !await TenantMembershipResolver.IsTenantNotSuspendedAsync(db, db.CurrentTenantId, ct))
+                return AuthorizationHelpers.Forbidden("Tenant is inactive.");
+
             // Check the knowledge item exists
             var item = await knowledgeService.GetKnowledgeItemAsync(knowledgeId, ct);
             if (item == null)
                 return Results.NotFound(new { error = "Knowledge item not found" });
 
-            // Check vault write access
+            // Check vault write access across ALL containing vaults (and deny unvaulted for restricted/sandboxed callers)
             var vaultIds = await knowledgeService.GetKnowledgeVaultIdsAsync(knowledgeId, ct);
-            if (vaultIds.Count > 0)
-            {
-                var hasWriteAccess = false;
-                foreach (var vaultId in vaultIds)
-                {
-                    if (await VaultEndpoints.HasVaultAccessAsync(context, vaultAccessService, vaultId, requireWrite: true, ct: ct))
-                    {
-                        hasWriteAccess = true;
-                        break;
-                    }
-                }
-                if (!hasWriteAccess)
-                    return Results.Json(new { error = "Access denied. Write permission required." }, statusCode: 403);
-            }
+            if (!await KnowledgeEndpoints.HasFullKnowledgeAccessAsync(context, vaultAccessService, vaultIds, requireWrite: true, ct: ct))
+                return Results.Json(new { error = "Access denied. Write permission required." }, statusCode: 403);
 
             var userId = VaultEndpoints.GetUserIdFromContext(context);
             bool restored;

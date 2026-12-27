@@ -15,6 +15,8 @@ namespace Knowz.SelfHosted.API.Services;
 /// </summary>
 public class HttpTenantProvider : ITenantProvider
 {
+    public const string VerifiedTenantIdItemName = "Knowz.SelfHosted.VerifiedTenantId";
+
     private readonly IHttpContextAccessor _httpContextAccessor;
     private readonly SelfHostedOptions _options;
 
@@ -37,6 +39,13 @@ public class HttpTenantProvider : ITenantProvider
         var httpContext = _httpContextAccessor.HttpContext;
         if (httpContext is null)
             return _options.TenantId;
+
+        // 0b. Verified active tenant stamped by AuthenticationMiddleware
+        if (httpContext.Items.TryGetValue(VerifiedTenantIdItemName, out var verified) &&
+            verified is Guid verifiedTenantId && verifiedTenantId != Guid.Empty)
+        {
+            return verifiedTenantId;
+        }
 
         // 1. SuperAdmin header override
         if (httpContext.User.IsInRole("SuperAdmin") &&

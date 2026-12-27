@@ -39,6 +39,7 @@ public class SelfHostedSSOService : ISelfHostedSSOService
     private static readonly ConcurrentDictionary<string, (OpenIdConnectConfiguration Config, DateTime FetchedAt)>
         OidcConfigCache = new();
     private const int OidcCacheMinutes = 60;
+    private const string MicrosoftConsumerTenantId = "9188040d-6c67-4c5b-b112-36a304b66dad";
 
     public SelfHostedSSOService(
         SelfHostedDbContext db,
@@ -212,9 +213,23 @@ public class SelfHostedSSOService : ISelfHostedSSOService
                 ErrorMessage = "No account found. Registration is disabled for SSO users."
             };
 
-        // 5. Issue self-hosted JWT (same as login)
+        // 5. Resolve live active membership in an active tenant before minting JWT (never trust stale user.TenantId / user.Role)
+        var (resolved, failure) = await TenantMembershipResolver.ResolveDefaultActiveMembershipAsync(_db, user);
+        if (resolved is null)
+        {
+            _logger.LogWarning("SSO JWT issuance rejected for user {UserId}: {Failure}", user.Id, failure);
+            return new SSOCallbackResult
+            {
+                Success = false,
+                ErrorMessage = "No active tenant membership found for this account."
+            };
+        }
+
         var expiresAt = DateTime.UtcNow.AddMinutes(_options.JwtExpirationMinutes);
-        var token = GenerateJwtToken(user, expiresAt);
+        var displayName = string.IsNullOrWhiteSpace(user.DisplayName) ? user.Username : user.DisplayName;
+        var token = JwtTokenHelper.GenerateToken(
+            user.Id, displayName, resolved.TenantId, resolved.Role, expiresAt,
+            _options.JwtSecret, _options.JwtIssuer, _logger, user.MustChangePassword);
 
         return new SSOCallbackResult
         {
@@ -230,8 +245,11 @@ public class SelfHostedSSOService : ISelfHostedSSOService
     internal async Task<(User? User, bool WasAutoProvisioned)> FindOrCreateUserAsync(
         ValidatedTokenClaims claims, string provider)
     {
-        var normalizedEmail = claims.Email.Trim().ToLowerInvariant();
-        var subjectId = claims.SubjectId;
+        var normalizedEmail = claims.Email?.Trim().ToLowerInvariant() ?? string.Empty;
+        var subjectId = claims.SubjectId?.Trim() ?? string.Empty;
+
+        if (string.IsNullOrWhiteSpace(normalizedEmail) || string.IsNullOrWhiteSpace(subjectId))
+            return (null, false);
 
         // 1. Try match by OAuthSubjectId + OAuthProvider
         var user = await _db.Users
@@ -242,6 +260,13 @@ public class SelfHostedSSOService : ISelfHostedSSOService
 
         if (user != null)
         {
+            var (resolved, failure) = await TenantMembershipResolver.ResolveDefaultActiveMembershipAsync(_db, user);
+            if (resolved is null)
+            {
+                _logger.LogWarning("SSO login rejected for user {UserId}: {Failure}", user.Id, failure);
+                return (null, false);
+            }
+
             user.LastLoginAt = DateTime.UtcNow;
             user.OAuthEmail = normalizedEmail;
             await _db.SaveChangesAsync();
@@ -257,6 +282,64 @@ public class SelfHostedSSOService : ISelfHostedSSOService
 
         if (user != null)
         {
+            var (resolved, failure) = await TenantMembershipResolver.ResolveDefaultActiveMembershipAsync(_db, user);
+            if (resolved is null)
+            {
+                _logger.LogWarning("SSO login rejected for user {UserId}: {Failure}", user.Id, failure);
+                return (null, false);
+            }
+
+            // Never overwrite an already-bound OAuthSubjectId / OAuthProvider with a different external subject
+            if (!string.IsNullOrWhiteSpace(user.OAuthSubjectId))
+            {
+                _logger.LogWarning(
+                    "SSO account linking rejected for user {UserId}: account is already bound to provider {ExistingProvider}",
+                    user.Id, user.OAuthProvider ?? "<unknown>");
+                return (null, false);
+            }
+
+            var isMicrosoft = provider.Equals("Microsoft", StringComparison.OrdinalIgnoreCase);
+            var allowedTenantIds = isMicrosoft ? ParseAllowedTenantIds() : new List<Guid>();
+            var isPinnedMicrosoftTenant = isMicrosoft
+                && allowedTenantIds.Count > 0
+                && Guid.TryParse(claims.TenantId, out var claimTid)
+                && allowedTenantIds.Contains(claimTid);
+
+            var isPrivileged = user.Role is UserRole.Admin or UserRole.SuperAdmin
+                || await _db.UserTenantMemberships.AsNoTracking()
+                    .AnyAsync(m => m.UserId == user.Id && m.IsActive &&
+                        (m.Role == UserRole.Admin || m.Role == UserRole.SuperAdmin));
+
+            var isPasswordAuthenticated = !string.IsNullOrWhiteSpace(user.PasswordHash)
+                && !string.Equals(user.PasswordHash, "SSO_ONLY_NO_PASSWORD", StringComparison.Ordinal);
+
+            if (isPrivileged && claims.EmailVerified != true && !isPinnedMicrosoftTenant)
+            {
+                _logger.LogWarning(
+                    "SSO account linking rejected for privileged user {UserId} via {Provider}: requires pinned tenant allowlist or verified email",
+                    user.Id, provider);
+                return (null, false);
+            }
+
+            if (isPasswordAuthenticated)
+            {
+                if (isMicrosoft && claims.EmailVerified != true && !isPinnedMicrosoftTenant)
+                {
+                    _logger.LogWarning(
+                        "SSO account linking rejected for password-authenticated user {UserId} via unpinned Microsoft assertion without verified email",
+                        user.Id);
+                    return (null, false);
+                }
+
+                if (!isMicrosoft && claims.EmailVerified == false)
+                {
+                    _logger.LogWarning(
+                        "SSO account linking rejected for password-authenticated user {UserId} via {Provider}: unverified email",
+                        user.Id, provider);
+                    return (null, false);
+                }
+            }
+
             user.OAuthProvider = provider;
             user.OAuthSubjectId = subjectId;
             user.OAuthEmail = normalizedEmail;
@@ -274,8 +357,13 @@ public class SelfHostedSSOService : ISelfHostedSSOService
         if (!Enum.TryParse<UserRole>(defaultRoleStr, true, out var defaultRole))
             defaultRole = UserRole.User;
 
-        var tenant = await _db.Tenants.FirstOrDefaultAsync();
-        var tenantId = tenant?.Id ?? _options.TenantId;
+        var tenant = await _db.Tenants.FirstOrDefaultAsync(t => t.IsActive);
+        if (tenant == null)
+        {
+            _logger.LogWarning("SSO auto-provisioning rejected: no active tenant exists");
+            return (null, false);
+        }
+        var tenantId = tenant.Id;
 
         var displayName = claims.DisplayName
             ?? $"{claims.GivenName} {claims.FamilyName}".Trim();
@@ -349,7 +437,9 @@ public class SelfHostedSSOService : ISelfHostedSSOService
                 validationParameters.IssuerValidator = (issuer, _, _) =>
                 {
                     if (Uri.TryCreate(issuer, UriKind.Absolute, out var uri) &&
-                        uri.Host.Equals("login.microsoftonline.com", StringComparison.OrdinalIgnoreCase))
+                        uri.Scheme.Equals("https", StringComparison.OrdinalIgnoreCase) &&
+                        uri.Host.Equals("login.microsoftonline.com", StringComparison.OrdinalIgnoreCase) &&
+                        uri.AbsolutePath.EndsWith("/v2.0", StringComparison.OrdinalIgnoreCase))
                     {
                         return issuer;
                     }
@@ -367,55 +457,141 @@ public class SelfHostedSSOService : ISelfHostedSSOService
             }
 
             var tokenHandler = new JwtSecurityTokenHandler();
-            var principal = tokenHandler.ValidateToken(idToken, validationParameters, out _);
+            var principal = tokenHandler.ValidateToken(idToken, validationParameters, out var validatedToken);
+            var jwt = validatedToken as JwtSecurityToken;
 
             // Validate nonce
-            var nonceClaim = principal.FindFirst("nonce")?.Value;
+            var nonceClaim = jwt?.Claims.FirstOrDefault(c => c.Type == "nonce")?.Value
+                ?? principal.FindFirst("nonce")?.Value;
             if (nonceClaim != expectedNonce)
             {
                 _logger.LogWarning("SSO nonce mismatch for {Provider}", provider);
                 return null;
             }
 
-            // Validate tid claim against allowed tenant IDs
+            // Validate tid claim against allowed tenant IDs (fail closed when missing or foreign)
             string? tidValue = null;
-            if (provider.Equals("Microsoft", StringComparison.OrdinalIgnoreCase))
+            var allowedTenantIds = new List<Guid>();
+            var isMicrosoft = provider.Equals("Microsoft", StringComparison.OrdinalIgnoreCase);
+            if (isMicrosoft)
             {
-                tidValue = principal.FindFirst("tid")?.Value;
-                var allowedTenantIds = ParseAllowedTenantIds();
+                tidValue = jwt?.Claims.FirstOrDefault(c => c.Type == "tid")?.Value
+                    ?? principal.FindFirst("tid")?.Value;
+                allowedTenantIds = ParseAllowedTenantIds();
 
-                if (allowedTenantIds.Count > 0 && !string.IsNullOrEmpty(tidValue))
+                if (allowedTenantIds.Count > 0)
                 {
-                    if (!Guid.TryParse(tidValue, out var tokenTid) ||
+                    if (string.IsNullOrWhiteSpace(tidValue) ||
+                        !Guid.TryParse(tidValue, out var tokenTid) ||
                         !allowedTenantIds.Contains(tokenTid))
                     {
-                        _logger.LogWarning("SSO tenant ID {TenantId} not in allowed list for {Provider}",
-                            tidValue, provider);
+                        _logger.LogWarning("SSO tenant ID {TenantId} missing or not in allowed list for {Provider}",
+                            tidValue ?? "<missing>", provider);
+                        return null;
+                    }
+
+                    // Ensure issuer tenant segment also matches the allowlisted tid when issuer is Microsoft v2
+                    var issuerTenantSegment = ExtractMicrosoftIssuerTenantSegment(jwt?.Issuer);
+                    if (!string.IsNullOrEmpty(issuerTenantSegment) &&
+                        (!Guid.TryParse(issuerTenantSegment, out var issuerTid) || issuerTid != tokenTid))
+                    {
+                        _logger.LogWarning("SSO issuer tenant {IssuerTenant} does not match token tid {TokenTid}",
+                            issuerTenantSegment, tokenTid);
                         return null;
                     }
                 }
-                else if (DetectSSOMode(provider) == SSOMode.PkcePublicClient && allowedTenantIds.Count == 0)
+                else if (DetectSSOMode(provider) == SSOMode.PkcePublicClient)
                 {
                     _logger.LogError("PKCE mode requires DirectoryTenantId but none configured");
                     return null;
                 }
             }
 
-            // Extract claims
-            var email = principal.FindFirst(ClaimTypes.Email)?.Value
+            // Extract subject and email claims
+            var subjectId = jwt?.Claims.FirstOrDefault(c => c.Type == "sub")?.Value
+                ?? principal.FindFirst(ClaimTypes.NameIdentifier)?.Value
+                ?? principal.FindFirst("sub")?.Value;
+            if (string.IsNullOrWhiteSpace(subjectId))
+            {
+                _logger.LogWarning("SSO ID token has no subject claim for {Provider}", provider);
+                return null;
+            }
+
+            var email = jwt?.Claims.FirstOrDefault(c => c.Type == "email")?.Value
+                ?? principal.FindFirst(ClaimTypes.Email)?.Value
                 ?? principal.FindFirst("email")?.Value
+                ?? jwt?.Claims.FirstOrDefault(c => c.Type == "preferred_username")?.Value
                 ?? principal.FindFirst("preferred_username")?.Value;
 
-            if (string.IsNullOrEmpty(email))
+            if (string.IsNullOrWhiteSpace(email) || !email.Contains('@'))
             {
-                _logger.LogWarning("SSO ID token has no email claim for {Provider}", provider);
+                _logger.LogWarning("SSO ID token has no valid email claim for {Provider}", provider);
                 return null;
+            }
+
+            // B4-R9-C3: Fail-closed ID token email verification (ported from McpSSOService B3-R8-C1).
+            // Prevents Microsoft Entra /common nOAuth, consumer MSA spoofing, and unverified OIDC takeover.
+            var emailVerifiedRaw = jwt?.Claims.FirstOrDefault(c => c.Type == "email_verified")?.Value
+                ?? principal.FindFirst("email_verified")?.Value;
+            var xmsEdovRaw = jwt?.Claims.FirstOrDefault(c => c.Type == "xms_edov")?.Value
+                ?? principal.FindFirst("xms_edov")?.Value;
+            var tokenIssuer = jwt?.Issuer ?? principal.FindFirst("iss")?.Value;
+
+            var hasEmailVerifiedClaim = !string.IsNullOrWhiteSpace(emailVerifiedRaw);
+            var isEmailVerifiedTrue = bool.TryParse(emailVerifiedRaw, out var parsedEmailVerified) && parsedEmailVerified;
+            var isEmailVerifiedExplicitFalse = hasEmailVerifiedClaim && !isEmailVerifiedTrue;
+
+            var hasXmsEdovClaim = !string.IsNullOrWhiteSpace(xmsEdovRaw);
+            var isXmsEdovTrue = string.Equals(xmsEdovRaw, "1", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(xmsEdovRaw, "true", StringComparison.OrdinalIgnoreCase);
+            var isXmsEdovExplicitFalse = hasXmsEdovClaim && !isXmsEdovTrue;
+
+            // Explicit false/0 on either claim ALWAYS fails closed (including pinned enterprise tenants).
+            if (isEmailVerifiedExplicitFalse || isXmsEdovExplicitFalse)
+            {
+                _logger.LogWarning("SSO rejected unverified email token for {Provider}: explicit unverified claim", provider);
+                return null;
+            }
+
+            bool isEmailVerified;
+            if (isMicrosoft)
+            {
+                var isConsumerMsa = string.Equals(tidValue, MicrosoftConsumerTenantId, StringComparison.OrdinalIgnoreCase)
+                    || (!string.IsNullOrEmpty(tokenIssuer)
+                        && tokenIssuer.Contains(MicrosoftConsumerTenantId, StringComparison.OrdinalIgnoreCase));
+
+                if (isConsumerMsa && !isXmsEdovTrue)
+                {
+                    _logger.LogWarning("SSO rejected consumer Microsoft MSA token without xms_edov=1");
+                    return null;
+                }
+
+                // Microsoft Entra: require xms_edov == 1|true (domain owner verified),
+                // or explicit email_verified == true on a non-consumer Entra tenant issuer.
+                isEmailVerified = isXmsEdovTrue || (isEmailVerifiedTrue && !isConsumerMsa);
+
+                var isPinnedMicrosoftTenant = allowedTenantIds.Count > 0;
+                if (!isEmailVerified && !isPinnedMicrosoftTenant)
+                {
+                    _logger.LogWarning(
+                        "SSO rejected unverified Microsoft Entra email token (missing xms_edov=1 / verified enterprise email claim)");
+                    return null;
+                }
+            }
+            else
+            {
+                // Google & generic OIDC providers strictly require email_verified == true.
+                isEmailVerified = isEmailVerifiedTrue;
+                if (!isEmailVerified)
+                {
+                    _logger.LogWarning("SSO rejected unverified email token for {Provider}", provider);
+                    return null;
+                }
             }
 
             return new ValidatedTokenClaims
             {
-                SubjectId = principal.FindFirst(ClaimTypes.NameIdentifier)?.Value
-                    ?? principal.FindFirst("sub")?.Value ?? "",
+                SubjectId = subjectId,
                 Email = email,
                 DisplayName = principal.FindFirst("name")?.Value,
                 GivenName = principal.FindFirst(ClaimTypes.GivenName)?.Value
@@ -423,6 +599,7 @@ public class SelfHostedSSOService : ISelfHostedSSOService
                 FamilyName = principal.FindFirst(ClaimTypes.Surname)?.Value
                     ?? principal.FindFirst("family_name")?.Value,
                 TenantId = tidValue,
+                EmailVerified = isEmailVerified,
             };
         }
         catch (Exception ex)
@@ -521,6 +698,24 @@ public class SelfHostedSSOService : ISelfHostedSSOService
         return config;
     }
 
+    private Task<bool> IsTenantActiveAsync(Guid tenantId) =>
+        _db.Tenants.AsNoTracking().AnyAsync(t => t.Id == tenantId && t.IsActive);
+
+    private static string? ExtractMicrosoftIssuerTenantSegment(string? issuer)
+    {
+        if (string.IsNullOrWhiteSpace(issuer) ||
+            !Uri.TryCreate(issuer, UriKind.Absolute, out var uri) ||
+            !uri.Host.Equals("login.microsoftonline.com", StringComparison.OrdinalIgnoreCase))
+        {
+            return null;
+        }
+
+        var segments = uri.AbsolutePath.Trim('/').Split('/', StringSplitOptions.RemoveEmptyEntries);
+        return segments.Length >= 2 && segments[^1].Equals("v2.0", StringComparison.OrdinalIgnoreCase)
+            ? segments[0]
+            : null;
+    }
+
     private string GenerateJwtToken(User user, DateTime expiresAt) =>
         JwtTokenHelper.GenerateToken(user, expiresAt, _options.JwtSecret, _options.JwtIssuer, _logger);
 
@@ -614,6 +809,7 @@ public class ValidatedTokenClaims
     public string? GivenName { get; set; }
     public string? FamilyName { get; set; }
     public string? TenantId { get; set; }
+    public bool? EmailVerified { get; set; }
 }
 
 public enum SSOMode

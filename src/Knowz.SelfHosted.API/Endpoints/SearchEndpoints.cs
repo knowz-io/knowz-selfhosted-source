@@ -33,6 +33,15 @@ public static class SearchEndpoints
             if (string.IsNullOrWhiteSpace(q))
                 return Results.BadRequest(new { error = "q (query) parameter is required" });
 
+            var sandboxVaultId = VaultEndpoints.GetSandboxVaultId(context);
+            if (sandboxVaultId.HasValue)
+            {
+                if (vaultId.HasValue && vaultId.Value != sandboxVaultId.Value)
+                    return Results.Json(new { error = "Access denied to this vault." }, statusCode: 403);
+                vaultId = sandboxVaultId.Value;
+                includeChildren = false;
+            }
+
             var accessibleVaultIds = await VaultEndpoints.ResolveAccessibleVaultIdsAsync(context, vaultAccessService, ct);
 
             var tagList = string.IsNullOrWhiteSpace(tags)
@@ -44,7 +53,8 @@ public static class SearchEndpoints
             if (!string.IsNullOrWhiteSpace(endDate) && DateTime.TryParse(endDate, out var ed)) end = ed;
 
             var result = await svc.SearchKnowledgeAsync(
-                q, limit, vaultId, includeChildren, tagList, requireAllTags, start, end, type, ct, accessibleVaultIds);
+                q, limit, vaultId, includeChildren, tagList, requireAllTags, start, end, type, ct, accessibleVaultIds,
+                strictVaultScope: sandboxVaultId.HasValue);
             return Results.Ok(result);
         }).WithTags("Search").Produces<SearchResponse>().Produces(400);
 
@@ -58,13 +68,30 @@ public static class SearchEndpoints
             if (string.IsNullOrWhiteSpace(req.Question))
                 return Results.BadRequest(new { error = "question is required" });
 
-            var accessibleVaultIds = await VaultEndpoints.ResolveAccessibleVaultIdsAsync(context, vaultAccessService, ct);
-
+            var sandboxVaultId = VaultEndpoints.GetSandboxVaultId(context);
             Guid? vaultId = null;
-            if (!string.IsNullOrWhiteSpace(req.VaultId) && Guid.TryParse(req.VaultId, out var vid))
-                vaultId = vid;
+            if (!string.IsNullOrWhiteSpace(req.VaultId))
+            {
+                if (Guid.TryParse(req.VaultId, out var vid))
+                    vaultId = vid;
+                else if (sandboxVaultId.HasValue)
+                    return Results.Json(new { error = "Access denied to this vault." }, statusCode: 403);
+            }
 
-            var result = await svc.AskQuestionAsync(req.Question, vaultId, req.ResearchMode, ct, accessibleVaultIds);
+            if (sandboxVaultId.HasValue)
+            {
+                if (vaultId.HasValue && vaultId.Value != sandboxVaultId.Value)
+                    return Results.Json(new { error = "Access denied to this vault." }, statusCode: 403);
+                vaultId = sandboxVaultId.Value;
+            }
+
+            var accessibleVaultIds = await VaultEndpoints.ResolveAccessibleVaultIdsAsync(context, vaultAccessService, ct);
+            var includeDescendants = sandboxVaultId.HasValue ? false : (req.IncludeDescendants ?? true);
+
+            var result = await svc.AskQuestionAsync(
+                req.Question, vaultId, req.ResearchMode, ct, accessibleVaultIds,
+                includeDescendants: includeDescendants,
+                strictVaultScope: sandboxVaultId.HasValue);
             return Results.Ok(result);
         }).WithTags("Search").Produces<AskAnswerResponse>().Produces(400);
 
@@ -82,11 +109,33 @@ public static class SearchEndpoints
                 return;
             }
 
-            var accessibleVaultIds = await VaultEndpoints.ResolveAccessibleVaultIdsAsync(context, vaultAccessService, ct);
-
+            var sandboxVaultId = VaultEndpoints.GetSandboxVaultId(context);
             Guid? vaultId = null;
-            if (!string.IsNullOrWhiteSpace(req.VaultId) && Guid.TryParse(req.VaultId, out var vid))
-                vaultId = vid;
+            if (!string.IsNullOrWhiteSpace(req.VaultId))
+            {
+                if (Guid.TryParse(req.VaultId, out var vid))
+                    vaultId = vid;
+                else if (sandboxVaultId.HasValue)
+                {
+                    context.Response.StatusCode = 403;
+                    await context.Response.WriteAsJsonAsync(new { error = "Access denied to this vault." });
+                    return;
+                }
+            }
+
+            if (sandboxVaultId.HasValue)
+            {
+                if (vaultId.HasValue && vaultId.Value != sandboxVaultId.Value)
+                {
+                    context.Response.StatusCode = 403;
+                    await context.Response.WriteAsJsonAsync(new { error = "Access denied to this vault." });
+                    return;
+                }
+                vaultId = sandboxVaultId.Value;
+            }
+
+            var accessibleVaultIds = await VaultEndpoints.ResolveAccessibleVaultIdsAsync(context, vaultAccessService, ct);
+            var includeDescendants = sandboxVaultId.HasValue ? false : (req.IncludeDescendants ?? true);
 
             context.Response.Headers["Content-Type"] = "text/event-stream";
             context.Response.Headers["Cache-Control"] = "no-cache";
@@ -94,7 +143,10 @@ public static class SearchEndpoints
 
             try
             {
-                var result = await svc.AskQuestionStreamingAsync(req.Question, vaultId, req.ResearchMode, ct, accessibleVaultIds);
+                var result = await svc.AskQuestionStreamingAsync(
+                    req.Question, vaultId, req.ResearchMode, ct, accessibleVaultIds,
+                    includeDescendants: includeDescendants,
+                    strictVaultScope: sandboxVaultId.HasValue);
 
                 var sourcesJson = System.Text.Json.JsonSerializer.Serialize(new
                 {

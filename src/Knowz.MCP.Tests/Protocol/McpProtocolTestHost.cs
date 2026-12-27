@@ -149,6 +149,7 @@ public sealed class RecordingToolBackend : IToolBackend
 public sealed class CountingSessionStore : IMcpSessionStore
 {
     private readonly ConcurrentDictionary<string, string> _keys = new();
+    private readonly ConcurrentDictionary<string, string> _opaqueTokens = new();
     private int _writes;
 
     public int Writes => Volatile.Read(ref _writes);
@@ -162,6 +163,16 @@ public sealed class CountingSessionStore : IMcpSessionStore
     }
 
     public string? GetApiKey(string sessionId) => _keys.TryGetValue(sessionId, out var key) ? key : null;
+
+    public void StoreOpaqueAccessToken(string accessToken, string apiKey)
+    {
+        Interlocked.Increment(ref _writes);
+        _opaqueTokens[accessToken] = apiKey;
+    }
+
+    public string? GetOpaqueAccessTokenApiKey(string accessToken) => _opaqueTokens.TryGetValue(accessToken, out var key) ? key : null;
+
+    public void RemoveOpaqueAccessToken(string accessToken) => _opaqueTokens.TryRemove(accessToken, out _);
 
     public void RemoveSession(string sessionId) => _keys.TryRemove(sessionId, out _);
 

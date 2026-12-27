@@ -1,4 +1,7 @@
+using Knowz.SelfHosted.API.Helpers;
+using Knowz.SelfHosted.Application.Interfaces;
 using Knowz.SelfHosted.Application.Services;
+using Knowz.SelfHosted.Infrastructure.Data;
 
 namespace Knowz.SelfHosted.API.Endpoints;
 
@@ -10,12 +13,32 @@ public static class AuditEndpoints
 
         group.MapGet("/", async (
             VersioningService versioningService,
+            IVaultAccessService vaultAccessService,
+            SelfHostedDbContext db,
+            HttpContext context,
             Guid? entityId = null,
             string? entityType = null,
             int page = 1,
             int pageSize = 50,
             CancellationToken ct = default) =>
         {
+            if (VaultEndpoints.GetSandboxVaultId(context).HasValue)
+                return AuthorizationHelpers.Forbidden("Audit logs are not accessible in a sandboxed vault session.");
+
+            if (!AuthorizationHelpers.IsAdminOrAbove(context))
+                return AuthorizationHelpers.Forbidden("Admin access required.");
+
+            var callerTenantId = AuthorizationHelpers.GetCallerTenantId(context) ?? db.CurrentTenantId;
+            if (!await TenantMembershipResolver.IsTenantActiveStrictAsync(db, callerTenantId, ct))
+                return AuthorizationHelpers.Forbidden("Tenant is inactive.");
+
+            if (!AuthorizationHelpers.IsSuperAdmin(context))
+            {
+                var callerId = AuthorizationHelpers.GetCallerId(context);
+                if (!callerId.HasValue || !await vaultAccessService.HasAllVaultsAccessAsync(callerId.Value, ct))
+                    return AuthorizationHelpers.Forbidden("Vault-restricted administrators cannot access tenant-wide audit logs.");
+            }
+
             pageSize = Math.Clamp(pageSize, 1, 100);
             page = Math.Max(page, 1);
 

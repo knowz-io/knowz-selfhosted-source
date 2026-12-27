@@ -10,6 +10,7 @@ using Knowz.Core.Enums;
 using Knowz.Core.Interfaces;
 using Knowz.SelfHosted.Application.Interfaces;
 using Knowz.SelfHosted.Infrastructure.Data;
+using Knowz.SelfHosted.Infrastructure.Data.Entities;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
@@ -29,8 +30,6 @@ namespace Knowz.SelfHosted.Tests.GitCommitHistoryTests;
 /// with an NSubstitute mock so the test can return controlled vault access
 /// lists without requiring real UserPermissions rows.
 ///
-/// WorkGroupID: kc-feat-commit-knowledge-link-20260410-230500
-/// NodeID: SelfHostedKnowledgeCommitHistoryQuery
 /// </summary>
 public class CommitHistoryEndpointTests : IAsyncLifetime
 {
@@ -133,8 +132,20 @@ public class CommitHistoryEndpointTests : IAsyncLifetime
     /// (<c>HmacSha256</c>) and claims (<c>sub</c>, <c>tenantId</c>). Matches
     /// <c>JwtTokenHelper.GenerateToken</c>.
     /// </summary>
-    private static string BuildJwt(Guid userId, Guid tenantId)
+    private string BuildJwt(Guid userId, Guid tenantId)
     {
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<SelfHostedDbContext>();
+            if (!db.Tenants.Any(t => t.Id == tenantId))
+                db.Tenants.Add(new Tenant { Id = tenantId, Name = "Commit History Test", Slug = "commit-history-test", IsActive = true });
+            if (!db.Users.Any(u => u.Id == userId))
+                db.Users.Add(new User { Id = userId, TenantId = tenantId, Username = $"ch-{userId:N}", PasswordHash = "unused", Role = UserRole.User, IsActive = true });
+            if (!db.UserTenantMemberships.Any(m => m.UserId == userId && m.TenantId == tenantId))
+                db.UserTenantMemberships.Add(new UserTenantMembership { UserId = userId, TenantId = tenantId, Role = UserRole.User, IsActive = true });
+            db.SaveChanges();
+        }
+
         var key = new SymmetricSecurityKey(Encoding.UTF8.GetBytes(JwtSecret));
         var credentials = new SigningCredentials(key, SecurityAlgorithms.HmacSha256);
 

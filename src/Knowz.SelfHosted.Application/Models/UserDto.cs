@@ -16,7 +16,23 @@ public class UserDto
     public string? TenantName { get; set; }
     public bool IsActive { get; set; }
     public bool MustChangePassword { get; set; }
+
+    /// <summary>
+    /// Always null on read DTOs (B4-R9-C1): plaintext API keys are never disclosed from user list/detail endpoints
+    /// and are returned only once at generation time via POST /generate-api-key.
+    /// </summary>
     public string? ApiKey { get; set; }
+
+    /// <summary>
+    /// Indicates whether the user currently has an API key configured.
+    /// </summary>
+    public bool HasApiKey { get; set; }
+
+    /// <summary>
+    /// Non-sensitive masked representation of the user's API key (e.g. "ksh_****abcd"), or null if none.
+    /// </summary>
+    public string? ApiKeyMask { get; set; }
+
     public DateTime CreatedAt { get; set; }
     public DateTime? LastLoginAt { get; set; }
 

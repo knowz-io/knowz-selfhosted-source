@@ -12,7 +12,6 @@
  * non-leaking string. The UI renders `error.message` directly and can trust it never
  * contains a stack, the raw input, key material, or partial plaintext.
  *
- * WorkGroupID: kc-feat-vault-encryption-e2e-20260703-135844 (N5 FEAT_StandaloneDecryptPortal)
  */
 
 import { x25519 } from '@noble/curves/ed25519.js'

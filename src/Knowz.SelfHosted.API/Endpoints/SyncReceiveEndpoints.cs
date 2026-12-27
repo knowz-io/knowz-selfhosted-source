@@ -5,6 +5,7 @@ using Knowz.Core.Interfaces;
 using Knowz.Core.Portability;
 using Knowz.Core.Schema;
 using Knowz.SelfHosted.API.Helpers;
+using Knowz.SelfHosted.Application.DTOs;
 using Knowz.SelfHosted.Application.Interfaces;
 using Knowz.SelfHosted.Application.Services;
 using Knowz.SelfHosted.Infrastructure.Data;
@@ -77,6 +78,9 @@ public static class SyncReceiveEndpoints
             if (!TryRequirePeerCaller(context, out var userId, out var denied))
                 return denied!;
 
+            if (await RejectInactiveOrSandboxAsync(context, db, vaultId, ct) is { } scopeDenied)
+                return scopeDenied;
+
             if (!await vaultAccess.HasVaultAccessAsync(userId, vaultId, requireWrite: true, ct: ct))
                 return Fail(StatusCodes.Status403Forbidden, "No write access to vault");
 
@@ -105,6 +109,9 @@ public static class SyncReceiveEndpoints
         {
             if (!TryRequirePeerCaller(context, out var userId, out var denied))
                 return denied!;
+
+            if (await RejectInactiveOrSandboxAsync(context, db, vaultId, ct) is { } scopeDenied)
+                return scopeDenied;
 
             if (!await vaultAccess.HasVaultAccessAsync(userId, vaultId, ct: ct))
                 return Fail(StatusCodes.Status403Forbidden, "No access to vault");
@@ -157,6 +164,9 @@ public static class SyncReceiveEndpoints
             if (!TryRequirePeerCaller(context, out var userId, out var denied))
                 return denied!;
 
+            if (await RejectInactiveOrSandboxAsync(context, db, vaultId, ct) is { } scopeDenied)
+                return scopeDenied;
+
             if (!await vaultAccess.HasVaultAccessAsync(userId, vaultId, ct: ct))
                 return Fail(StatusCodes.Status403Forbidden, "No access to vault");
 
@@ -186,6 +196,9 @@ public static class SyncReceiveEndpoints
         {
             if (!TryRequirePeerCaller(context, out var userId, out var denied))
                 return denied!;
+
+            if (await RejectInactiveOrSandboxAsync(context, db, vaultId, ct) is { } scopeDenied)
+                return scopeDenied;
 
             if (!await vaultAccess.HasVaultAccessAsync(userId, vaultId, ct: ct))
                 return Fail(StatusCodes.Status403Forbidden, "No access to vault");
@@ -221,17 +234,34 @@ public static class SyncReceiveEndpoints
             if (!TryRequirePeerCaller(context, out var userId, out var denied))
                 return denied!;
 
+            var tenantId = AuthorizationHelpers.GetCallerTenantId(context) ?? db.CurrentTenantId;
+            if (tenantId != db.CurrentTenantId
+                || await db.Tenants.AsNoTracking().AnyAsync(t => t.Id == tenantId && !t.IsActive, ct))
+            {
+                return Fail(StatusCodes.Status403Forbidden, "Tenant is suspended or inactive.");
+            }
+
+            var sandboxVaultId = VaultEndpoints.GetSandboxVaultId(context);
+            if (sandboxVaultId.HasValue && vaultId != sandboxVaultId.Value)
+                return Fail(StatusCodes.Status403Forbidden, "No write access to vault");
+
             if (package?.Data is null)
                 return Fail(StatusCodes.Status400BadRequest, "A sync package body is required");
 
             if (!await vaultAccess.HasVaultAccessAsync(userId, vaultId, requireWrite: true, ct: ct))
                 return Fail(StatusCodes.Status403Forbidden, "No write access to vault");
 
-            var vaultExists = await db.Vaults.AsNoTracking().AnyAsync(v => v.Id == vaultId, ct);
+            var vaultExists = await db.Vaults.AsNoTracking()
+                .AnyAsync(v => v.Id == vaultId && v.TenantId == tenantId && !v.IsDeleted, ct);
             if (!vaultExists)
                 return Fail(StatusCodes.Status404NotFound, "Vault not found");
 
-            if (SelfHostedInlineSyncPolicy.HasProtectedGraph(package) || await SelfHostedInlineSyncPolicy.IsProtectedVaultAsync(db, AuthorizationHelpers.GetCallerTenantId(context)!.Value, vaultId, ct)) return ArchiveRequired();
+            if (SelfHostedInlineSyncPolicy.HasProtectedGraph(package)
+                || await SelfHostedInlineSyncPolicy.IsProtectedVaultAsync(db, tenantId, vaultId, ct))
+            {
+                return ArchiveRequired();
+            }
+
             if (!CoreSchema.CanRead(package.SchemaVersion))
             {
                 return Fail(StatusCodes.Status400BadRequest,
@@ -247,7 +277,27 @@ public static class SyncReceiveEndpoints
                     $"({package.Data.KnowledgeItems.Count} items). Split the push and re-run.");
             }
 
-            var result = await orchestrator.ImportSyncDeltaAsync(package, vaultId, ct);
+            var hasAllVaults = !sandboxVaultId.HasValue
+                && await vaultAccess.HasAllVaultsAccessAsync(userId, ct);
+            var canDelete = await vaultAccess.HasVaultAccessAsync(userId, vaultId, requireDelete: true, ct: ct);
+            var callerContext = new SyncImportCallerContext(userId, hasAllVaults, canDelete, sandboxVaultId);
+
+            SyncDeltaImportResult result;
+            try
+            {
+                result = orchestrator is VaultSyncOrchestrator concrete
+                    ? await concrete.ImportSyncDeltaAsync(package, vaultId, callerContext, ct)
+                    : await orchestrator.ImportSyncDeltaAsync(package, vaultId, ct);
+            }
+            catch (SealedItemLockedException)
+            {
+                return ArchiveRequired();
+            }
+            catch (UnauthorizedAccessException ex)
+            {
+                return Fail(StatusCodes.Status403Forbidden, ex.Message);
+            }
+
             var body = new
             {
                 success = result.Success,
@@ -265,6 +315,26 @@ public static class SyncReceiveEndpoints
                     new { success = false, error = result.Error ?? "Import failed", errors = new[] { result.Error ?? "Import failed" }, data = body },
                     statusCode: StatusCodes.Status400BadRequest);
         }).WithName("SelfHostedImportVaultDelta");
+    }
+
+    private static async Task<IResult?> RejectInactiveOrSandboxAsync(
+        HttpContext context,
+        SelfHostedDbContext db,
+        Guid vaultId,
+        CancellationToken ct)
+    {
+        var tenantId = AuthorizationHelpers.GetCallerTenantId(context) ?? db.CurrentTenantId;
+        if (tenantId != db.CurrentTenantId
+            || await db.Tenants.AsNoTracking().AnyAsync(t => t.Id == tenantId && !t.IsActive, ct))
+        {
+            return Fail(StatusCodes.Status403Forbidden, "Tenant is suspended or inactive.");
+        }
+
+        var sandboxVaultId = VaultEndpoints.GetSandboxVaultId(context);
+        if (sandboxVaultId.HasValue && vaultId != sandboxVaultId.Value)
+            return Fail(StatusCodes.Status403Forbidden, "No access to vault");
+
+        return null;
     }
 
     private static IResult ArchiveRequired() => Results.Json(new { success = false, error = SelfHostedInlineSyncPolicy.Message,

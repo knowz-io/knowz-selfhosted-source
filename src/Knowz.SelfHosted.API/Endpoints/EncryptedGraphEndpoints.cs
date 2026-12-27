@@ -194,6 +194,7 @@ public static class EncryptedGraphEndpoints
         if (user == null) return false;
         var membership = await db.UserTenantMemberships.AsNoTracking().SingleOrDefaultAsync(m => m.UserId == userId && m.TenantId == tenantId, ct);
         if (membership != null ? !membership.IsActive : user.TenantId != tenantId) return false;
+        if (!await db.Tenants.AsNoTracking().AnyAsync(t => t.Id == tenantId && t.IsActive, ct)) return false;
         var delete = HttpMethods.IsDelete(http.Request.Method);
         var write = !HttpMethods.IsGet(http.Request.Method) && !delete;
         Guid? knowledgeId = null;
@@ -202,7 +203,7 @@ public static class EncryptedGraphEndpoints
         else if (Guid.TryParse(http.Request.RouteValues["commentId"]?.ToString(), out var comment)) knowledgeId = await db.ShSealedComments.Where(c => c.Id == comment).Select(c => (Guid?)c.KnowledgeId).SingleOrDefaultAsync(ct);
         if (knowledgeId.HasValue)
         {
-            var vaults = await db.KnowledgeVaults.Where(v => v.KnowledgeId == knowledgeId).Select(v => v.VaultId).ToListAsync(ct);
+            var vaults = await db.KnowledgeVaults.Where(v => v.KnowledgeId == knowledgeId).Select(v => v.VaultId).Distinct().ToListAsync(ct);
             if (vaults.Count == 0) return false;
             if (delete)
             {
@@ -210,7 +211,14 @@ public static class EncryptedGraphEndpoints
                 foreach (var vault in vaults) if (!await AuthorizedAsync(http, vault, db, access, false, ct, requireDelete: true)) return false;
                 return true;
             }
-            foreach (var vault in vaults) if (await AuthorizedAsync(http, vault, db, access, write, ct)) return true;
+            if (write)
+            {
+                // B4-R9-H4: ALL mutating routes (PUT/POST/PATCH) require write + sandbox authorization on EVERY containing vault.
+                if (!await db.KnowledgeItems.AnyAsync(k => k.Id == knowledgeId.Value, ct)) return false;
+                foreach (var vault in vaults) if (!await AuthorizedAsync(http, vault, db, access, true, ct)) return false;
+                return true;
+            }
+            foreach (var vault in vaults) if (await AuthorizedAsync(http, vault, db, access, false, ct)) return true;
             return false;
         }
         if (Guid.TryParse(http.Request.RouteValues["vaultId"]?.ToString(), out var routeVault)) return await AuthorizedAsync(http, routeVault, db, access, write, ct);
@@ -228,6 +236,9 @@ public static class EncryptedGraphEndpoints
     }
     internal static async Task<bool> AuthorizedAsync(HttpContext http, Guid vaultId, SelfHostedDbContext db, IVaultAccessService access, bool write, CancellationToken ct, bool requireDelete = false)
     {
+        // B4-R9-H4: Enforce MCP sandbox pinning across every encrypted graph/vault/file/attachment authorization check.
+        var sandboxVaultId = http.RequestServices is not null ? VaultEndpoints.GetSandboxVaultId(http) : null;
+        if (sandboxVaultId.HasValue && vaultId != sandboxVaultId.Value) return false;
         var userId = AuthorizationHelpers.GetCallerId(http); var tenantId = AuthorizationHelpers.GetCallerTenantId(http);
         if (!AuthorizationHelpers.IsAuthenticatedKnowzUser(http) || !userId.HasValue || !tenantId.HasValue) return false;
         var user = await db.Users.AsNoTracking().SingleOrDefaultAsync(u => u.Id == userId && u.IsActive, ct);

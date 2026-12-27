@@ -2,6 +2,9 @@ using Knowz.Core.Enums;
 using Knowz.SelfHosted.API.Helpers;
 using Knowz.SelfHosted.Application.Interfaces;
 using Knowz.SelfHosted.Application.Models;
+using Knowz.SelfHosted.Application.Services;
+using Knowz.SelfHosted.Infrastructure.Data;
+using Microsoft.EntityFrameworkCore;
 
 namespace Knowz.SelfHosted.API.Endpoints;
 
@@ -11,29 +14,32 @@ public static class AdminEndpoints
     {
         var group = app.MapGroup("/api/v1/admin").WithTags("Administration");
 
-        // --- Tenant endpoints (SuperAdmin only) ---
+        // --- Tenant endpoints (SuperAdmin only, never allowed under MCP sandbox) ---
 
-        group.MapGet("/tenants", async (HttpContext context, ITenantManagementService svc) =>
+        group.MapGet("/tenants", async (HttpContext context, ITenantManagementService svc, SelfHostedDbContext db) =>
         {
-            if (!AuthorizationHelpers.IsSuperAdmin(context))
-                return AuthorizationHelpers.Forbidden();
+            var error = await AuthorizeSuperAdminCallerAsync(context, db);
+            if (error is not null)
+                return error;
             return Results.Ok(await svc.ListTenantsAsync());
         }).Produces<List<TenantDto>>().Produces(403);
 
-        group.MapGet("/tenants/{id:guid}", async (HttpContext context, ITenantManagementService svc, Guid id) =>
+        group.MapGet("/tenants/{id:guid}", async (HttpContext context, ITenantManagementService svc, SelfHostedDbContext db, Guid id) =>
         {
-            if (!AuthorizationHelpers.IsSuperAdmin(context))
-                return AuthorizationHelpers.Forbidden();
+            var error = await AuthorizeSuperAdminCallerAsync(context, db);
+            if (error is not null)
+                return error;
             var result = await svc.GetTenantAsync(id);
             return result is null
                 ? Results.NotFound(new { error = "Tenant not found." })
                 : Results.Ok(result);
         }).Produces<TenantDto>().Produces(403).Produces(404);
 
-        group.MapPost("/tenants", async (HttpContext context, ITenantManagementService svc, CreateTenantRequest request) =>
+        group.MapPost("/tenants", async (HttpContext context, ITenantManagementService svc, SelfHostedDbContext db, CreateTenantRequest request) =>
         {
-            if (!AuthorizationHelpers.IsSuperAdmin(context))
-                return AuthorizationHelpers.Forbidden();
+            var error = await AuthorizeSuperAdminCallerAsync(context, db);
+            if (error is not null)
+                return error;
 
             if (string.IsNullOrWhiteSpace(request.Name))
                 return Results.BadRequest(new { error = "Name is required." });
@@ -51,10 +57,11 @@ public static class AdminEndpoints
             }
         }).Produces<TenantDto>(201).Produces(400).Produces(403).Produces(409);
 
-        group.MapPut("/tenants/{id:guid}", async (HttpContext context, ITenantManagementService svc, Guid id, UpdateTenantRequest request) =>
+        group.MapPut("/tenants/{id:guid}", async (HttpContext context, ITenantManagementService svc, SelfHostedDbContext db, Guid id, UpdateTenantRequest request) =>
         {
-            if (!AuthorizationHelpers.IsSuperAdmin(context))
-                return AuthorizationHelpers.Forbidden();
+            var error = await AuthorizeSuperAdminCallerAsync(context, db);
+            if (error is not null)
+                return error;
 
             try
             {
@@ -71,10 +78,11 @@ public static class AdminEndpoints
             }
         }).Produces<TenantDto>().Produces(403).Produces(404).Produces(409);
 
-        group.MapDelete("/tenants/{id:guid}", async (HttpContext context, ITenantManagementService svc, Guid id) =>
+        group.MapDelete("/tenants/{id:guid}", async (HttpContext context, ITenantManagementService svc, SelfHostedDbContext db, Guid id) =>
         {
-            if (!AuthorizationHelpers.IsSuperAdmin(context))
-                return AuthorizationHelpers.Forbidden();
+            var error = await AuthorizeSuperAdminCallerAsync(context, db);
+            if (error is not null)
+                return error;
 
             try
             {
@@ -89,54 +97,71 @@ public static class AdminEndpoints
 
         // --- User endpoints (Admin or above, with tenant scoping) ---
 
-        group.MapGet("/users", async (HttpContext context, IUserManagementService svc, Guid? tenantId) =>
+        group.MapGet("/users", async (HttpContext context, IUserManagementService svc, SelfHostedDbContext db, IVaultAccessService vaultAccess, Guid? tenantId) =>
         {
-            if (!AuthorizationHelpers.IsAdminOrAbove(context))
-                return AuthorizationHelpers.Forbidden();
+            var (error, isSuperAdmin, callerTenantId) = await AuthorizeAdminCallerAsync(
+                context, db, vaultAccess, requireUnrestrictedAdmin: false);
+            if (error is not null)
+                return error;
 
-            // Admin: force-scope to own tenant, ignore query param
-            if (!AuthorizationHelpers.IsSuperAdmin(context))
+            // Admin: force-scope to own active tenant, ignore query param, and hide SuperAdmins
+            if (!isSuperAdmin)
             {
-                tenantId = AuthorizationHelpers.GetCallerTenantId(context);
-                if (!tenantId.HasValue)
-                    return AuthorizationHelpers.Forbidden("Tenant context required.");
+                tenantId = callerTenantId;
             }
 
-            return Results.Ok(await svc.ListUsersAsync(tenantId));
+            var users = await svc.ListUsersAsync(tenantId);
+            if (!isSuperAdmin)
+            {
+                var superAdminMemberIds = await db.UserTenantMemberships.AsNoTracking()
+                    .Where(m => m.Role == UserRole.SuperAdmin)
+                    .Select(m => m.UserId)
+                    .ToHashSetAsync();
+
+                users = users
+                    .Where(u => u.Role != UserRole.SuperAdmin && !superAdminMemberIds.Contains(u.Id))
+                    .ToList();
+            }
+
+            return Results.Ok(users);
         }).Produces<List<UserDto>>().Produces(403);
 
-        group.MapGet("/users/{id:guid}", async (HttpContext context, IUserManagementService svc, Guid id) =>
+        group.MapGet("/users/{id:guid}", async (HttpContext context, IUserManagementService svc, SelfHostedDbContext db, IVaultAccessService vaultAccess, Guid id) =>
         {
-            if (!AuthorizationHelpers.IsAdminOrAbove(context))
-                return AuthorizationHelpers.Forbidden();
+            var (error, isSuperAdmin, callerTenantId) = await AuthorizeAdminCallerAsync(
+                context, db, vaultAccess, requireUnrestrictedAdmin: false);
+            if (error is not null)
+                return error;
 
             var result = await svc.GetUserAsync(id);
             if (result is null)
                 return Results.NotFound(new { error = "User not found." });
 
-            // Admin: validate same tenant
-            if (!AuthorizationHelpers.IsSuperAdmin(context))
+            // Admin: validate same tenant and hide SuperAdmin accounts
+            if (!isSuperAdmin)
             {
-                var callerTenantId = AuthorizationHelpers.GetCallerTenantId(context);
-                if (result.TenantId != callerTenantId)
+                if (result.TenantId != callerTenantId ||
+                    result.Role == UserRole.SuperAdmin ||
+                    await HasSuperAdminMembershipAsync(db, id))
+                {
                     return Results.NotFound(new { error = "User not found." });
+                }
             }
 
             return Results.Ok(result);
         }).Produces<UserDto>().Produces(403).Produces(404);
 
-        group.MapPost("/users", async (HttpContext context, IUserManagementService svc, CreateUserRequest request) =>
+        group.MapPost("/users", async (HttpContext context, IUserManagementService svc, SelfHostedDbContext db, IVaultAccessService vaultAccess, CreateUserRequest request) =>
         {
-            if (!AuthorizationHelpers.IsAdminOrAbove(context))
-                return AuthorizationHelpers.Forbidden();
+            var (error, isSuperAdmin, callerTenantId) = await AuthorizeAdminCallerAsync(
+                context, db, vaultAccess, requireUnrestrictedAdmin: true);
+            if (error is not null)
+                return error;
 
             // Admin: force tenant to own tenant
-            if (!AuthorizationHelpers.IsSuperAdmin(context))
+            if (!isSuperAdmin)
             {
-                var callerTenantId = AuthorizationHelpers.GetCallerTenantId(context);
-                if (!callerTenantId.HasValue)
-                    return AuthorizationHelpers.Forbidden("Tenant context required.");
-                request.TenantId = callerTenantId.Value;
+                request.TenantId = callerTenantId!.Value;
             }
 
             // Role-cap validation
@@ -166,20 +191,20 @@ public static class AdminEndpoints
             }
         }).Produces<UserDto>(201).Produces(400).Produces(403).Produces(404).Produces(409);
 
-        group.MapPut("/users/{id:guid}", async (HttpContext context, IUserManagementService svc, Guid id, UpdateUserRequest request) =>
+        group.MapPut("/users/{id:guid}", async (HttpContext context, IUserManagementService svc, SelfHostedDbContext db, IVaultAccessService vaultAccess, Guid id, UpdateUserRequest request) =>
         {
-            if (!AuthorizationHelpers.IsAdminOrAbove(context))
-                return AuthorizationHelpers.Forbidden();
+            var (error, isSuperAdmin, callerTenantId) = await AuthorizeAdminCallerAsync(
+                context, db, vaultAccess, requireUnrestrictedAdmin: true);
+            if (error is not null)
+                return error;
 
-            // Admin: validate target user is in same tenant and not a higher role
-            if (!AuthorizationHelpers.IsSuperAdmin(context))
+            // Admin: validate target user is strictly single-tenant in own tenant and not privileged
+            if (!isSuperAdmin)
             {
-                var callerTenantId = AuthorizationHelpers.GetCallerTenantId(context);
-                var targetUser = await svc.GetUserAsync(id);
-                if (targetUser is null || targetUser.TenantId != callerTenantId)
-                    return Results.NotFound(new { error = "User not found." });
-                if (AuthorizationHelpers.IsPrivilegedRole(targetUser.Role))
-                    return AuthorizationHelpers.Forbidden("Cannot modify a user with Admin or higher role.");
+                var targetError = await ValidateTenantAdminCanMutateGlobalUserAsync(
+                    context, db, id, callerTenantId!.Value, "modify");
+                if (targetError is not null)
+                    return targetError;
             }
 
             // Role-cap validation
@@ -198,20 +223,20 @@ public static class AdminEndpoints
             }
         }).Produces<UserDto>().Produces(403).Produces(404);
 
-        group.MapDelete("/users/{id:guid}", async (HttpContext context, IUserManagementService svc, Guid id) =>
+        group.MapDelete("/users/{id:guid}", async (HttpContext context, IUserManagementService svc, SelfHostedDbContext db, IVaultAccessService vaultAccess, Guid id) =>
         {
-            if (!AuthorizationHelpers.IsAdminOrAbove(context))
-                return AuthorizationHelpers.Forbidden();
+            var (error, isSuperAdmin, callerTenantId) = await AuthorizeAdminCallerAsync(
+                context, db, vaultAccess, requireUnrestrictedAdmin: true);
+            if (error is not null)
+                return error;
 
-            // Admin: validate target user is in same tenant and not a higher role
-            if (!AuthorizationHelpers.IsSuperAdmin(context))
+            // Admin: validate target user is strictly single-tenant in own tenant and not privileged
+            if (!isSuperAdmin)
             {
-                var callerTenantId = AuthorizationHelpers.GetCallerTenantId(context);
-                var targetUser = await svc.GetUserAsync(id);
-                if (targetUser is null || targetUser.TenantId != callerTenantId)
-                    return Results.NotFound(new { error = "User not found." });
-                if (AuthorizationHelpers.IsPrivilegedRole(targetUser.Role))
-                    return AuthorizationHelpers.Forbidden("Cannot delete a user with Admin or higher role.");
+                var targetError = await ValidateTenantAdminCanMutateGlobalUserAsync(
+                    context, db, id, callerTenantId!.Value, "delete");
+                if (targetError is not null)
+                    return targetError;
             }
 
             try
@@ -225,20 +250,20 @@ public static class AdminEndpoints
             }
         }).Produces(200).Produces(403).Produces(404);
 
-        group.MapPost("/users/{id:guid}/generate-api-key", async (HttpContext context, IUserManagementService svc, Guid id) =>
+        group.MapPost("/users/{id:guid}/generate-api-key", async (HttpContext context, IUserManagementService svc, SelfHostedDbContext db, IVaultAccessService vaultAccess, Guid id) =>
         {
-            if (!AuthorizationHelpers.IsAdminOrAbove(context))
-                return AuthorizationHelpers.Forbidden();
+            var (error, isSuperAdmin, callerTenantId) = await AuthorizeAdminCallerAsync(
+                context, db, vaultAccess, requireUnrestrictedAdmin: true);
+            if (error is not null)
+                return error;
 
-            // Admin: validate target user is in same tenant and not a higher role
-            if (!AuthorizationHelpers.IsSuperAdmin(context))
+            // Admin: validate target user is strictly single-tenant in own tenant and not privileged
+            if (!isSuperAdmin)
             {
-                var callerTenantId = AuthorizationHelpers.GetCallerTenantId(context);
-                var targetUser = await svc.GetUserAsync(id);
-                if (targetUser is null || targetUser.TenantId != callerTenantId)
-                    return Results.NotFound(new { error = "User not found." });
-                if (AuthorizationHelpers.IsPrivilegedRole(targetUser.Role))
-                    return AuthorizationHelpers.Forbidden("Cannot generate API key for a user with Admin or higher role.");
+                var targetError = await ValidateTenantAdminCanMutateGlobalUserAsync(
+                    context, db, id, callerTenantId!.Value, "generate API key for");
+                if (targetError is not null)
+                    return targetError;
             }
 
             try
@@ -252,20 +277,20 @@ public static class AdminEndpoints
             }
         }).Produces(200).Produces(403).Produces(404);
 
-        group.MapPost("/users/{id:guid}/reset-password", async (HttpContext context, IUserManagementService svc, Guid id, ResetPasswordRequest request) =>
+        group.MapPost("/users/{id:guid}/reset-password", async (HttpContext context, IUserManagementService svc, SelfHostedDbContext db, IVaultAccessService vaultAccess, Guid id, ResetPasswordRequest request) =>
         {
-            if (!AuthorizationHelpers.IsAdminOrAbove(context))
-                return AuthorizationHelpers.Forbidden();
+            var (error, isSuperAdmin, callerTenantId) = await AuthorizeAdminCallerAsync(
+                context, db, vaultAccess, requireUnrestrictedAdmin: true);
+            if (error is not null)
+                return error;
 
-            // Admin: validate target user is in same tenant and not a higher role
-            if (!AuthorizationHelpers.IsSuperAdmin(context))
+            // Admin: validate target user is strictly single-tenant in own tenant and not privileged
+            if (!isSuperAdmin)
             {
-                var callerTenantId = AuthorizationHelpers.GetCallerTenantId(context);
-                var targetUser = await svc.GetUserAsync(id);
-                if (targetUser is null || targetUser.TenantId != callerTenantId)
-                    return Results.NotFound(new { error = "User not found." });
-                if (AuthorizationHelpers.IsPrivilegedRole(targetUser.Role))
-                    return AuthorizationHelpers.Forbidden("Cannot reset password for a user with Admin or higher role.");
+                var targetError = await ValidateTenantAdminCanMutateGlobalUserAsync(
+                    context, db, id, callerTenantId!.Value, "reset password for");
+                if (targetError is not null)
+                    return targetError;
             }
 
             if (string.IsNullOrWhiteSpace(request.NewPassword))
@@ -286,35 +311,63 @@ public static class AdminEndpoints
 
         // --- User Tenant Memberships ---
 
-        group.MapGet("/users/{userId:guid}/tenants", async (HttpContext context, IUserManagementService svc, Guid userId) =>
+        group.MapGet("/users/{userId:guid}/tenants", async (HttpContext context, IUserManagementService svc, SelfHostedDbContext db, IVaultAccessService vaultAccess, Guid userId) =>
         {
-            if (!AuthorizationHelpers.IsAdminOrAbove(context))
-                return AuthorizationHelpers.Forbidden();
+            var (error, isSuperAdmin, callerTenantId) = await AuthorizeAdminCallerAsync(
+                context, db, vaultAccess, requireUnrestrictedAdmin: false);
+            if (error is not null)
+                return error;
 
-            // Admin: validate target user is in same tenant
-            if (!AuthorizationHelpers.IsSuperAdmin(context))
+            if (!isSuperAdmin)
             {
-                var callerTenantId = AuthorizationHelpers.GetCallerTenantId(context);
-                var targetUser = await svc.GetUserAsync(userId);
-                if (targetUser is null || targetUser.TenantId != callerTenantId)
+                var targetUser = await db.Users.AsNoTracking()
+                    .FirstOrDefaultAsync(u => u.Id == userId);
+                if (targetUser is null ||
+                    targetUser.Role == UserRole.SuperAdmin ||
+                    await HasSuperAdminMembershipAsync(db, userId))
+                {
                     return Results.NotFound(new { error = "User not found." });
+                }
+
+                var hasLocalMembership = targetUser.TenantId == callerTenantId!.Value ||
+                    await db.UserTenantMemberships.AsNoTracking()
+                        .AnyAsync(m => m.UserId == userId && m.TenantId == callerTenantId.Value);
+                if (!hasLocalMembership)
+                    return Results.NotFound(new { error = "User not found." });
+
+                // Never enumerate foreign tenants for non-SuperAdmin Tenant Admins
+                var localMemberships = (await svc.GetUserTenantsAsync(userId))
+                    .Where(m => m.TenantId == callerTenantId.Value)
+                    .ToList();
+                return Results.Ok(localMemberships);
             }
 
             var memberships = await svc.GetUserTenantsAsync(userId);
             return Results.Ok(memberships);
         }).Produces<List<TenantMembershipDto>>().Produces(403).Produces(404);
 
-        group.MapPost("/users/{userId:guid}/tenants", async (HttpContext context, IUserManagementService svc, Guid userId, AddUserToTenantRequest request) =>
+        group.MapPost("/users/{userId:guid}/tenants", async (HttpContext context, IUserManagementService svc, SelfHostedDbContext db, IVaultAccessService vaultAccess, Guid userId, AddUserToTenantRequest request) =>
         {
-            if (!AuthorizationHelpers.IsAdminOrAbove(context))
-                return AuthorizationHelpers.Forbidden();
+            var (error, isSuperAdmin, callerTenantId) = await AuthorizeAdminCallerAsync(
+                context, db, vaultAccess, requireUnrestrictedAdmin: true);
+            if (error is not null)
+                return error;
 
-            // Admin can only add users to their own tenant
-            if (!AuthorizationHelpers.IsSuperAdmin(context))
+            // Admin can only add home-tenant non-privileged users to their own tenant
+            if (!isSuperAdmin)
             {
-                var callerTenantId = AuthorizationHelpers.GetCallerTenantId(context);
-                if (!callerTenantId.HasValue || request.TenantId != callerTenantId.Value)
+                if (request.TenantId != callerTenantId!.Value)
                     return AuthorizationHelpers.Forbidden("Can only add users to your own tenant.");
+
+                var targetUser = await db.Users.AsNoTracking().FirstOrDefaultAsync(u => u.Id == userId);
+                if (targetUser is null || targetUser.TenantId != callerTenantId.Value)
+                    return Results.NotFound(new { error = "User not found." });
+
+                if (AuthorizationHelpers.IsPrivilegedRole(targetUser.Role) ||
+                    await HasSuperAdminMembershipAsync(db, userId))
+                {
+                    return AuthorizationHelpers.Forbidden("Cannot manage memberships for a user with Admin or higher role.");
+                }
             }
 
             // Role-cap validation
@@ -336,17 +389,20 @@ public static class AdminEndpoints
             }
         }).Produces<TenantMembershipDto>(201).Produces(400).Produces(403).Produces(409);
 
-        group.MapPut("/users/{userId:guid}/tenants/{tenantId:guid}", async (HttpContext context, IUserManagementService svc, Guid userId, Guid tenantId, UpdateUserTenantRoleRequest request) =>
+        group.MapPut("/users/{userId:guid}/tenants/{tenantId:guid}", async (HttpContext context, IUserManagementService svc, SelfHostedDbContext db, IVaultAccessService vaultAccess, Guid userId, Guid tenantId, UpdateUserTenantRoleRequest request) =>
         {
-            if (!AuthorizationHelpers.IsAdminOrAbove(context))
-                return AuthorizationHelpers.Forbidden();
+            var (error, isSuperAdmin, callerTenantId) = await AuthorizeAdminCallerAsync(
+                context, db, vaultAccess, requireUnrestrictedAdmin: true);
+            if (error is not null)
+                return error;
 
-            // Admin: can only manage memberships in own tenant
-            if (!AuthorizationHelpers.IsSuperAdmin(context))
+            // Admin: can only manage non-privileged memberships in own tenant
+            if (!isSuperAdmin)
             {
-                var callerTenantId = AuthorizationHelpers.GetCallerTenantId(context);
-                if (tenantId != callerTenantId)
-                    return AuthorizationHelpers.Forbidden("Can only manage memberships in your own tenant.");
+                var targetError = await ValidateTenantAdminCanMutateMembershipAsync(
+                    context, db, userId, tenantId, callerTenantId!.Value, "modify");
+                if (targetError is not null)
+                    return targetError;
             }
 
             if (!AuthorizationHelpers.CanAssignRole(context, request.Role))
@@ -363,17 +419,20 @@ public static class AdminEndpoints
             }
         }).Produces<TenantMembershipDto>().Produces(403).Produces(404);
 
-        group.MapDelete("/users/{userId:guid}/tenants/{tenantId:guid}", async (HttpContext context, IUserManagementService svc, Guid userId, Guid tenantId) =>
+        group.MapDelete("/users/{userId:guid}/tenants/{tenantId:guid}", async (HttpContext context, IUserManagementService svc, SelfHostedDbContext db, IVaultAccessService vaultAccess, Guid userId, Guid tenantId) =>
         {
-            if (!AuthorizationHelpers.IsAdminOrAbove(context))
-                return AuthorizationHelpers.Forbidden();
+            var (error, isSuperAdmin, callerTenantId) = await AuthorizeAdminCallerAsync(
+                context, db, vaultAccess, requireUnrestrictedAdmin: true);
+            if (error is not null)
+                return error;
 
-            // Admin: can only remove memberships from own tenant
-            if (!AuthorizationHelpers.IsSuperAdmin(context))
+            // Admin: can only remove non-privileged memberships from own tenant
+            if (!isSuperAdmin)
             {
-                var callerTenantId = AuthorizationHelpers.GetCallerTenantId(context);
-                if (tenantId != callerTenantId)
-                    return AuthorizationHelpers.Forbidden("Can only manage memberships in your own tenant.");
+                var targetError = await ValidateTenantAdminCanMutateMembershipAsync(
+                    context, db, userId, tenantId, callerTenantId!.Value, "remove");
+                if (targetError is not null)
+                    return targetError;
             }
 
             try
@@ -386,5 +445,149 @@ public static class AdminEndpoints
                 return Results.NotFound(new { error = "Membership not found." });
             }
         }).Produces(200).Produces(403).Produces(404);
+    }
+
+    private static async Task<IResult?> AuthorizeSuperAdminCallerAsync(
+        HttpContext context,
+        SelfHostedDbContext db)
+    {
+        if (VaultEndpoints.GetSandboxVaultId(context).HasValue)
+            return AuthorizationHelpers.Forbidden("Admin operations are not permitted within a vault-sandboxed MCP session.");
+
+        if (!AuthorizationHelpers.IsSuperAdmin(context))
+            return AuthorizationHelpers.Forbidden();
+
+        var callerId = AuthorizationHelpers.GetCallerId(context);
+        var callerTenantId = AuthorizationHelpers.GetCallerTenantId(context);
+        if (!callerId.HasValue || !callerTenantId.HasValue)
+            return AuthorizationHelpers.Forbidden("Authenticated SuperAdmin context required.");
+
+        var callerUser = await db.Users.AsNoTracking()
+            .FirstOrDefaultAsync(u => u.Id == callerId.Value);
+        if (callerUser is null || !callerUser.IsActive)
+            return AuthorizationHelpers.Forbidden("Caller account is inactive.");
+
+        var (resolved, _) = await TenantMembershipResolver.ResolveForSpecificTenantAsync(db, callerUser, callerTenantId.Value);
+        if (resolved is null || resolved.Role != UserRole.SuperAdmin)
+            return AuthorizationHelpers.Forbidden("Active SuperAdmin membership in an active tenant is required.");
+
+        return null;
+    }
+
+    private static async Task<(IResult? Error, bool IsSuperAdmin, Guid? CallerTenantId)> AuthorizeAdminCallerAsync(
+        HttpContext context,
+        SelfHostedDbContext db,
+        IVaultAccessService vaultAccess,
+        bool requireUnrestrictedAdmin)
+    {
+        if (VaultEndpoints.GetSandboxVaultId(context).HasValue)
+            return (AuthorizationHelpers.Forbidden("Admin operations are not permitted within a vault-sandboxed MCP session."), false, null);
+
+        if (!AuthorizationHelpers.IsAdminOrAbove(context))
+            return (AuthorizationHelpers.Forbidden(), false, null);
+
+        var callerId = AuthorizationHelpers.GetCallerId(context);
+        var callerTenantId = AuthorizationHelpers.GetCallerTenantId(context);
+        if (!callerId.HasValue || !callerTenantId.HasValue)
+            return (AuthorizationHelpers.Forbidden("Authenticated tenant context required."), false, null);
+
+        var callerUser = await db.Users.AsNoTracking()
+            .FirstOrDefaultAsync(u => u.Id == callerId.Value);
+        if (callerUser is null || !callerUser.IsActive)
+            return (AuthorizationHelpers.Forbidden("Caller account is inactive."), false, null);
+
+        var (resolved, failure) = await TenantMembershipResolver.ResolveForSpecificTenantAsync(db, callerUser, callerTenantId.Value);
+        if (resolved is null)
+        {
+            return (AuthorizationHelpers.Forbidden(failure == TenantResolutionFailure.TenantInactive
+                ? "Tenant is inactive."
+                : "Tenant membership is inactive or has been revoked."), false, null);
+        }
+
+        if (resolved.Role is not (UserRole.Admin or UserRole.SuperAdmin))
+            return (AuthorizationHelpers.Forbidden("Admin access required."), false, null);
+
+        var liveIsSuperAdmin = resolved.Role == UserRole.SuperAdmin;
+        if (AuthorizationHelpers.IsSuperAdmin(context) && !liveIsSuperAdmin)
+            return (AuthorizationHelpers.Forbidden("Session role is no longer valid."), false, null);
+
+        if (liveIsSuperAdmin)
+            return (null, true, callerTenantId);
+
+        if (requireUnrestrictedAdmin && !await vaultAccess.HasAllVaultsAccessAsync(callerId.Value))
+            return (AuthorizationHelpers.Forbidden("Vault-restricted administrators cannot perform user management mutations."), false, null);
+
+        return (null, false, callerTenantId);
+    }
+
+    private static Task<bool> HasSuperAdminMembershipAsync(SelfHostedDbContext db, Guid userId) =>
+        db.UserTenantMemberships.AsNoTracking()
+            .AnyAsync(m => m.UserId == userId && m.Role == UserRole.SuperAdmin);
+
+    private static async Task<IResult?> ValidateTenantAdminCanMutateGlobalUserAsync(
+        HttpContext context,
+        SelfHostedDbContext db,
+        Guid targetUserId,
+        Guid callerTenantId,
+        string action)
+    {
+        var targetUser = await db.Users.AsNoTracking()
+            .FirstOrDefaultAsync(u => u.Id == targetUserId);
+        if (targetUser is null || targetUser.TenantId != callerTenantId)
+            return Results.NotFound(new { error = "User not found." });
+
+        if (AuthorizationHelpers.GetCallerId(context) == targetUserId)
+            return AuthorizationHelpers.Forbidden($"Cannot {action} your own account via admin endpoints.");
+
+        if (AuthorizationHelpers.IsPrivilegedRole(targetUser.Role))
+            return AuthorizationHelpers.Forbidden($"Cannot {action} a user with Admin or higher role.");
+
+        var memberships = await db.UserTenantMemberships.AsNoTracking()
+            .Where(m => m.UserId == targetUserId)
+            .ToListAsync();
+
+        if (memberships.Any(m => AuthorizationHelpers.IsPrivilegedRole(m.Role)))
+            return AuthorizationHelpers.Forbidden($"Cannot {action} a user with Admin or higher role.");
+
+        if (memberships.Any(m => m.IsActive && m.TenantId != callerTenantId))
+            return AuthorizationHelpers.Forbidden($"Cannot {action} a multi-tenant user who belongs to another tenant.");
+
+        return null;
+    }
+
+    private static async Task<IResult?> ValidateTenantAdminCanMutateMembershipAsync(
+        HttpContext context,
+        SelfHostedDbContext db,
+        Guid targetUserId,
+        Guid targetTenantId,
+        Guid callerTenantId,
+        string action)
+    {
+        if (targetTenantId != callerTenantId)
+            return AuthorizationHelpers.Forbidden("Can only manage memberships in your own tenant.");
+
+        if (AuthorizationHelpers.GetCallerId(context) == targetUserId)
+            return AuthorizationHelpers.Forbidden($"Cannot {action} your own tenant membership.");
+
+        var targetUser = await db.Users.AsNoTracking()
+            .FirstOrDefaultAsync(u => u.Id == targetUserId);
+        if (targetUser is null)
+            return Results.NotFound(new { error = "Membership not found." });
+
+        if (targetUser.Role == UserRole.SuperAdmin || await HasSuperAdminMembershipAsync(db, targetUserId))
+            return AuthorizationHelpers.Forbidden($"Cannot {action} membership for a SuperAdmin user.");
+
+        if (targetUser.TenantId == callerTenantId && AuthorizationHelpers.IsPrivilegedRole(targetUser.Role))
+            return AuthorizationHelpers.Forbidden($"Cannot {action} membership for a user with Admin or higher role.");
+
+        var targetMembership = await db.UserTenantMemberships.AsNoTracking()
+            .FirstOrDefaultAsync(m => m.UserId == targetUserId && m.TenantId == targetTenantId);
+        if (targetMembership is null)
+            return Results.NotFound(new { error = "Membership not found." });
+
+        if (AuthorizationHelpers.IsPrivilegedRole(targetMembership.Role))
+            return AuthorizationHelpers.Forbidden($"Cannot {action} membership for a user with Admin or higher role.");
+
+        return null;
     }
 }

@@ -241,7 +241,7 @@ public class OAuthStateRedisTests
         var result = service.ExchangeCode(code, verifier, "http://localhost:8080/callback");
         result.Should().NotBeNull();
         result!.AccessToken.Should().NotBe("ukz_test_key_123456789");
-        _sessionStore.GetApiKey(result.AccessToken).Should().Be("ukz_test_key_123456789");
+        _sessionStore.GetOpaqueAccessTokenApiKey(result.AccessToken).Should().Be("ukz_test_key_123456789");
     }
 
     // VERIFY-8: PKCE validation still works after migration

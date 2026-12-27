@@ -527,7 +527,6 @@ export const api = {
   getKnowledgeAttachments: (knowledgeId: string) =>
     request<FileMetadataDto[]>(`/api/v1/knowledge/${knowledgeId}/attachments`),
 
-  // WorkGroupID: kc-feat-file-delete-orphan-policy-20260616-140729 — FEAT_SelfHostedFileCleanupPolicy (N6).
   // `deleteFiles` is omitted from the URL entirely when undefined so AutoCleanup/PreserveAlways
   // configs hit the param-absent server path (which resolves fail-safe). Pass true/false explicitly
   // only after a PromptUser confirmation. Self-hosted deletes the blob IMMEDIATELY when effective.
@@ -559,7 +558,6 @@ export const api = {
       body: JSON.stringify(data),
     }),
 
-  // WorkGroupID: kc-fix-attach-delete-transcript-20260411-080000 — FEAT_CommentDeleteAttachmentChoice.
   // `deleteFiles` defaults to false (preserve). The backend returns the CommentDeleteResult
   // envelope with counts of preserved/deleted files so the UI can show an accurate toast.
   deleteComment: (commentId: string, deleteFiles: boolean = false) =>
@@ -1115,9 +1113,10 @@ export const api = {
       body: JSON.stringify(body),
     }),
 
-  revokeCloudShare: (shortCode: string, knowledgeId?: string) =>
+  /** Answers 422 while visitor replies wait that could not be copied. Then the page is off, but the share still exists. */
+  revokeCloudShare: (shortCode: string, knowledgeId?: string, discardWaiting?: boolean) =>
     request<void>(
-      `/api/v1/cloud-shares/${encodeURIComponent(shortCode)}${buildQuery({ knowledgeId })}`,
+      `/api/v1/cloud-shares/${encodeURIComponent(shortCode)}${buildQuery({ knowledgeId, discardWaiting: discardWaiting ? 'true' : undefined })}`,
       { method: 'DELETE' },
     ),
 

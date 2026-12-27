@@ -45,7 +45,6 @@ public static class ApplicationServiceExtensions
         services.AddScoped<CommentService>();
         services.AddScoped<ICommentService>(sp => sp.GetRequiredService<CommentService>());
         // File-cleanup policy is config-backed (FileCleanup:Mode), default PromptUser.
-        // WorkGroupID: kc-feat-file-delete-orphan-policy-20260616-140729 — FEAT_SelfHostedFileCleanupPolicy (N6).
         services.AddScoped<IFileCleanupPolicyResolver, FileCleanupPolicyResolver>();
         services.AddScoped<IUserPreferencesService, UserPreferencesService>();
 
@@ -98,7 +97,6 @@ public static class ApplicationServiceExtensions
         // Content extraction — composite pattern (routes by content type)
         // Order: local-first (anydoc), then AI-powered (they return CanExtract=false when NoOp),
         // then native fallbacks (PdfPig, OpenXML)
-        // NodeID SH_AnydocContentExtractor (R7/R9): options are bound here so the extractor and the
         // composite ordering can both read Anydoc:* without an IConfiguration parameter on this method.
         services.AddScoped<AnydocContentExtractor>();
         services.AddScoped<TextFileContentExtractor>();
@@ -137,7 +135,6 @@ public static class ApplicationServiceExtensions
         services.AddScoped<IGitCommitHistoryService>(sp => sp.GetRequiredService<GitCommitHistoryService>());
 
         // Git commit backfill / relink endpoint (NODE-3 CommitBackfillEndpoint)
-        // WorkGroupID: kc-feat-commit-history-polish-20260411-051000
         services.AddScoped<CommitRelinkService>();
 
         return services;
@@ -146,7 +143,6 @@ public static class ApplicationServiceExtensions
     /// <summary>
     /// Registers the ordered <see cref="IFileContentExtractor"/> composite. Extracted so the DI-ordering
     /// wiring test exercises the SAME factory production uses instead of a copy.
-    /// NodeID: SH_AnydocContentExtractor (R7).
     /// </summary>
     internal static void AddContentExtractionComposite(IServiceCollection services)
     {

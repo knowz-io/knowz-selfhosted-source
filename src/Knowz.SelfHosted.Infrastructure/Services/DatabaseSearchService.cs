@@ -40,7 +40,7 @@ public class DatabaseSearchService : ISearchService
         var terms = query.Split(' ', StringSplitOptions.RemoveEmptyEntries);
 
         // Match any term in any field (OR across terms, OR across fields)
-        var dbQuery = PortableProcessingPolicy.AllowedKnowledge(_db);
+        var dbQuery = await PortableProcessingPolicy.AllowedOrdinaryKnowledgeAsync(_db, cancellationToken);
         foreach (var term in terms)
         {
             var pattern = $"%{term}%";

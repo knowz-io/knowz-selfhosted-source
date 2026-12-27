@@ -11,7 +11,7 @@ namespace Knowz.SelfHosted.API.Endpoints;
 internal enum FileGrant { Read, Write, Delete }
 
 /// <summary>Ordinary file custody is derived from the live owners in the authenticated installation.</summary>
-internal sealed class OrdinaryFileScope(SelfHostedDbContext db, Guid actor, Guid tenant, bool allVaults)
+internal sealed class OrdinaryFileScope(SelfHostedDbContext db, Guid actor, Guid tenant, bool allVaults, Guid? sandboxVaultId = null)
 {
     public Guid ActorId => actor;
     public IQueryable<Guid> ReadableVaultIds => VaultIds(FileGrant.Read);
@@ -24,7 +24,8 @@ internal sealed class OrdinaryFileScope(SelfHostedDbContext db, Guid actor, Guid
             !await db.Tenants.AnyAsync(t => t.Id == user.Value.TenantId && t.IsActive, ct))
             return null;
         var allVaults = await context.RequestServices.GetRequiredService<IVaultAccessService>().HasAllVaultsAccessAsync(user.Value.Id, ct);
-        return new OrdinaryFileScope(db, user.Value.Id, user.Value.TenantId, allVaults);
+        var sandboxVaultId = context.RequestServices.GetService<IMcpSandboxContext>()?.SandboxVaultId;
+        return new OrdinaryFileScope(db, user.Value.Id, user.Value.TenantId, allVaults, sandboxVaultId);
     }
 
     public static async ValueTask<object?> RequireActor(EndpointFilterInvocationContext invocation, EndpointFilterDelegate next)
@@ -90,7 +91,8 @@ internal sealed class OrdinaryFileScope(SelfHostedDbContext db, Guid actor, Guid
 
     public static OrdinaryFileScope From(HttpContext http) => http.Features.Get<OrdinaryFileScope>()!;
 
-    private IQueryable<Guid> VaultIds(FileGrant grant) => db.Vaults.Where(v => v.TenantId == tenant &&
+    private IQueryable<Guid> VaultIds(FileGrant grant) => db.Vaults.Where(v => v.TenantId == tenant && !v.IsDeleted &&
+        (!sandboxVaultId.HasValue || v.Id == sandboxVaultId.Value) &&
         (allVaults ||
          db.UserVaultAccess.Any(a => a.TenantId == tenant && a.UserId == actor && a.VaultId == v.Id &&
              a.CanRead && (grant != FileGrant.Write || a.CanWrite) && (grant != FileGrant.Delete || a.CanDelete))))
@@ -99,32 +101,37 @@ internal sealed class OrdinaryFileScope(SelfHostedDbContext db, Guid actor, Guid
     private IQueryable<Guid> GrantedKnowledgeIds(FileGrant grant)
     {
         var vaults = VaultIds(grant);
-        var placements = db.KnowledgeVaults.Where(kv => kv.TenantId == tenant);
-        return db.KnowledgeItems.Where(k => k.TenantId == tenant &&
-            placements.Any(p => p.KnowledgeId == k.Id && vaults.Contains(p.VaultId)) &&
-            (grant != FileGrant.Delete || !placements.Any(p => p.KnowledgeId == k.Id && !vaults.Contains(p.VaultId))))
+        var liveVaults = db.Vaults.Where(v => v.TenantId == tenant && !v.IsDeleted).Select(v => v.Id);
+        var livePlacements = db.KnowledgeVaults.Where(kv => kv.TenantId == tenant && liveVaults.Contains(kv.VaultId));
+        var allPlacements = db.KnowledgeVaults.Where(kv => kv.TenantId == tenant);
+        return db.KnowledgeItems.Where(k => k.TenantId == tenant && !k.IsDeleted &&
+            livePlacements.Any(p => p.KnowledgeId == k.Id && vaults.Contains(p.VaultId)) &&
+            (grant == FileGrant.Read || !allPlacements.Any(p => p.KnowledgeId == k.Id && !vaults.Contains(p.VaultId))))
             .Select(k => k.Id);
     }
 
-    private IQueryable<Guid> KnowledgeIds(FileGrant grant)
+    private async Task<IQueryable<Guid>> KnowledgeIdsAsync(FileGrant grant, CancellationToken ct)
     {
         var granted = GrantedKnowledgeIds(grant);
-        var protectedVaults = SelfHostedInlineSyncPolicy.ProtectedVaultIds(db, tenant);
-        return PortableProcessingPolicy.AllowedKnowledge(db).Where(k => k.TenantId == tenant && granted.Contains(k.Id) &&
+        var protectedVaultIds = await SelfHostedInlineSyncPolicy.GetProtectedVaultIdsAsync(db, tenant, ct);
+        var query = PortableProcessingPolicy.AllowedKnowledge(db).Where(k => k.TenantId == tenant && !k.IsDeleted && granted.Contains(k.Id) &&
             k.EncryptedFieldsJson == null &&
-            !db.ShPayloadKeyReferences.Any(r => r.TenantId == tenant && r.OwnerKind == "knowledge" && r.Role == "body" && r.OwnerId == k.Id) &&
-            !db.KnowledgeVaults.Any(p => p.TenantId == tenant && p.KnowledgeId == k.Id && protectedVaults.Contains(p.VaultId)))
-            .Select(k => k.Id);
+            !db.ShPayloadKeyReferences.Any(r => r.TenantId == tenant && !r.IsDeleted && r.OwnerKind == "knowledge" && r.Role == "body" && r.OwnerId == k.Id));
+        if (protectedVaultIds.Count > 0)
+        {
+            query = query.Where(k => !db.KnowledgeVaults.Any(p => p.TenantId == tenant && p.KnowledgeId == k.Id && protectedVaultIds.Contains(p.VaultId)));
+        }
+        return query.Select(k => k.Id);
     }
 
     private IQueryable<KnowledgeComment> Comments(IQueryable<Guid> owners) =>
-        db.Comments.Where(c => c.TenantId == tenant && owners.Contains(c.KnowledgeId) &&
-            !db.ShSealedComments.Any(s => s.Id == c.Id || s.LineageScope == "" &&
-                s.OriginalCommentId == c.Id && s.KnowledgeId == c.KnowledgeId));
+        db.Comments.Where(c => c.TenantId == tenant && !c.IsDeleted && owners.Contains(c.KnowledgeId) &&
+            !db.ShSealedComments.Any(s => s.TenantId == tenant && (s.Id == c.Id || s.LineageScope == "" &&
+                s.OriginalCommentId == c.Id && s.KnowledgeId == c.KnowledgeId)));
 
     public async Task<bool> CanUseOwnerAsync(Guid ownerId, bool comment, FileGrant grant, CancellationToken ct)
     {
-        var owners = KnowledgeIds(grant);
+        var owners = await KnowledgeIdsAsync(grant, ct);
         return comment ? await VisibleCommentAsync(Comments(owners), ownerId, ct) : await owners.ContainsAsync(ownerId, ct);
     }
 
@@ -133,7 +140,7 @@ internal sealed class OrdinaryFileScope(SelfHostedDbContext db, Guid actor, Guid
         // Attaching a verified ordinary source to a destination that has transitioned to
         // protected returns the native custody conflict only after the caller proves its grant.
         var owners = GrantedKnowledgeIds(FileGrant.Write);
-        var comments = db.Comments.Where(c => c.TenantId == tenant && owners.Contains(c.KnowledgeId));
+        var comments = db.Comments.Where(c => c.TenantId == tenant && !c.IsDeleted && owners.Contains(c.KnowledgeId));
         return comment ? await VisibleCommentAsync(comments, ownerId, ct) : await owners.ContainsAsync(ownerId, ct);
     }
 
@@ -145,7 +152,7 @@ internal sealed class OrdinaryFileScope(SelfHostedDbContext db, Guid actor, Guid
 
     public async Task<IQueryable<Guid>> FileIdsAsync(FileGrant grant, CancellationToken ct, Guid[]? requestedIds = null)
     {
-        var owners = KnowledgeIds(grant);
+        var owners = await KnowledgeIdsAsync(grant, ct);
         var links = db.FileAttachments.Where(a => a.TenantId == tenant);
         if (requestedIds != null) links = links.Where(a => requestedIds.Contains(a.FileRecordId));
         var comments = Comments(owners);
@@ -154,23 +161,85 @@ internal sealed class OrdinaryFileScope(SelfHostedDbContext db, Guid actor, Guid
             .Select(c => new { c.Id, c.PlatformData }).ToListAsync(ct);
         var hidden = metadata.Where(c => !OrdinaryCommentVisibility.IsVisible(c.PlatformData)).Select(c => c.Id).ToArray();
         var commentIds = comments.Where(c => !hidden.Contains(c.Id)).Select(c => c.Id);
-        var sealedFiles = FileStorageService.SealedFileHistory(db, tenant);
-        var history = FileStorageService.FileHistory(db, tenant);
-        var foreignPointers = SelfHostedFileObjects.ForeignPointerIds(db, tenant);
+
+        // B1-R11-H1: Pre-materialize all historical custody exclusions in standalone top-level queries
+        // so EF Core 10 never propagates nested IgnoreQueryFilters() onto FileRecords or attachment queries.
+        var sealedFileRows = await FileStorageService.SealedFileHistory(db, tenant)
+            .AsNoTracking()
+            .Select(s => new { s.Id, s.RootFileRecordId, s.BlobStorageId })
+            .ToListAsync(ct);
+        var sealedFileIds = sealedFileRows.Select(s => s.Id).ToHashSet();
+        var sealedRootIds = sealedFileRows
+            .Where(s => s.RootFileRecordId.HasValue)
+            .Select(s => s.RootFileRecordId!.Value)
+            .ToHashSet();
+        var sealedStageBlobIds = await db.ShSealedFileStages
+            .IgnoreQueryFilters()
+            .AsNoTracking()
+            .Where(s => s.TenantId == tenant && s.BlobStorageId.HasValue)
+            .Select(s => s.BlobStorageId!.Value)
+            .ToListAsync(ct);
+        var sealedStorageIds = sealedFileRows
+            .Where(s => s.BlobStorageId.HasValue)
+            .Select(s => s.BlobStorageId!.Value)
+            .Concat(sealedStageBlobIds)
+            .ToHashSet();
+
+        var foreignPointerQuery = SelfHostedFileObjects.ForeignPointerIds(db, tenant);
+        if (requestedIds != null) foreignPointerQuery = foreignPointerQuery.Where(id => requestedIds.Contains(id));
+        var foreignPointerIds = await foreignPointerQuery.Distinct().ToListAsync(ct);
+
+        var collidingHistoryPointerFileIds = await (
+            from p in db.ShFileObjectReferences.IgnoreQueryFilters().AsNoTracking()
+            join other in FileStorageService.FileHistory(db, tenant).AsNoTracking()
+                on p.BlobStorageId equals other.Id
+            where p.TenantId == tenant
+                && (requestedIds == null || requestedIds.Contains(p.FileRecordId))
+                && other.Id != p.FileRecordId
+            select p.FileRecordId)
+            .Distinct()
+            .ToListAsync(ct);
+
+        var sealedAttachmentQuery = db.ShSealedAttachments.IgnoreQueryFilters().AsNoTracking()
+            .Where(a => a.TenantId == tenant);
+        if (requestedIds != null) sealedAttachmentQuery = sealedAttachmentQuery.Where(a => requestedIds.Contains(a.FileRecordId));
+        var sealedAttachmentFileIds = await sealedAttachmentQuery
+            .Select(a => a.FileRecordId)
+            .Distinct()
+            .ToListAsync(ct);
+
+        var keyRefFileQuery = db.ShPayloadKeyReferences.IgnoreQueryFilters().AsNoTracking()
+            .Where(r => r.TenantId == tenant && r.OwnerKind == "file");
+        if (requestedIds != null) keyRefFileQuery = keyRefFileQuery.Where(r => requestedIds.Contains(r.OwnerId));
+        var keyRefFileIds = await keyRefFileQuery
+            .Select(r => r.OwnerId)
+            .Distinct()
+            .ToListAsync(ct);
+
+        var excludedFileIds = new HashSet<Guid>(sealedFileIds);
+        excludedFileIds.UnionWith(sealedStorageIds);
+        excludedFileIds.UnionWith(foreignPointerIds);
+        excludedFileIds.UnionWith(collidingHistoryPointerFileIds);
+        excludedFileIds.UnionWith(sealedAttachmentFileIds);
+        excludedFileIds.UnionWith(keyRefFileIds);
+
         var pointers = db.ShFileObjectReferences.Where(p => p.TenantId == tenant);
-        var sealedStorageIds = sealedFiles.Where(f => f.BlobStorageId.HasValue).Select(f => f.BlobStorageId!.Value)
-            .Concat(db.ShSealedFileStages.Where(s => s.TenantId == tenant && s.BlobStorageId.HasValue).Select(s => s.BlobStorageId!.Value));
-        var files = db.FileRecords.Where(f => f.TenantId == tenant &&
+        var files = db.FileRecords.Where(f => f.TenantId == tenant && !f.IsDeleted &&
             !db.FileAttachments.Any(a => a.FileRecordId == f.Id && a.TenantId != tenant) &&
-            !db.ShPayloadKeyReferences.Any(r => r.TenantId == tenant && r.OwnerKind == "file" && r.OwnerId == f.Id) &&
-            !sealedStorageIds.Contains(f.Id) && !foreignPointers.Contains(f.Id) &&
-            !sealedFiles.Any(s => s.Id == f.Id || s.RootFileRecordId == (f.RootFileRecordId ?? f.Id) || s.Id == f.RootFileRecordId) &&
-            !db.ShSealedAttachments.Any(a => a.TenantId == tenant && a.FileRecordId == f.Id) &&
             !pointers.Any(p => p.FileRecordId != f.Id && p.BlobStorageId == f.Id) &&
             !pointers.Any(p => p.FileRecordId == f.Id &&
-                (p.BlobStorageId == Guid.Empty || sealedStorageIds.Contains(p.BlobStorageId) ||
-                 history.Any(other => other.Id != f.Id && other.Id == p.BlobStorageId) ||
+                (p.BlobStorageId == Guid.Empty ||
                  pointers.Any(other => other.FileRecordId != f.Id && other.BlobStorageId == p.BlobStorageId))));
+
+        if (excludedFileIds.Count > 0)
+            files = files.Where(f => !excludedFileIds.Contains(f.Id));
+        if (sealedFileIds.Count > 0)
+            files = files.Where(f => !f.RootFileRecordId.HasValue || !sealedFileIds.Contains(f.RootFileRecordId.Value));
+        if (sealedRootIds.Count > 0)
+            files = files.Where(f => !sealedRootIds.Contains(f.RootFileRecordId ?? f.Id));
+        if (sealedStorageIds.Count > 0)
+            files = files.Where(f => !pointers.Any(p => p.FileRecordId == f.Id && sealedStorageIds.Contains(p.BlobStorageId)));
+
         if (requestedIds != null) files = files.Where(f => requestedIds.Contains(f.Id));
         files = files.Where(f =>
             (links.Any(a => a.FileRecordId == f.Id) || f.StagedByUserId == actor) &&
@@ -189,9 +258,9 @@ internal sealed class OrdinaryFileScope(SelfHostedDbContext db, Guid actor, Guid
 
     public async Task<bool> CanDeleteCommentTreeAsync(Guid commentId, bool deleteFiles, CancellationToken ct)
     {
-        var commentIds = db.Comments.Where(c => c.TenantId == tenant && (c.Id == commentId || c.ParentCommentId == commentId))
+        var commentIds = db.Comments.Where(c => c.TenantId == tenant && !c.IsDeleted && (c.Id == commentId || c.ParentCommentId == commentId))
             .Select(c => c.Id);
-        var allowedComments = Comments(KnowledgeIds(FileGrant.Write)).Where(c => commentIds.Contains(c.Id));
+        var allowedComments = Comments(await KnowledgeIdsAsync(FileGrant.Write, ct)).Where(c => commentIds.Contains(c.Id));
         var affected = await allowedComments.Select(c => c.PlatformData).ToListAsync(ct);
         if (affected.Count == 0 || affected.Any(data => !OrdinaryCommentVisibility.IsVisible(data)) ||
             affected.Count != await commentIds.CountAsync(ct)) return false;
@@ -207,9 +276,16 @@ internal sealed class OrdinaryFileScope(SelfHostedDbContext db, Guid actor, Guid
         Guid? selected;
         if (string.IsNullOrWhiteSpace(suppliedVault))
         {
-            var candidates = await db.Vaults.Where(v => v.TenantId == tenant).OrderByDescending(v => v.IsDefault)
-                .ThenBy(v => v.Id).Take(2).Select(v => new { v.Id, v.IsDefault }).ToListAsync(ct);
-            selected = candidates.Count == 1 || candidates.Count != 0 && candidates[0].IsDefault ? candidates[0].Id : null;
+            if (sandboxVaultId.HasValue)
+            {
+                selected = sandboxVaultId.Value;
+            }
+            else
+            {
+                var candidates = await db.Vaults.Where(v => v.TenantId == tenant && !v.IsDeleted).OrderByDescending(v => v.IsDefault)
+                    .ThenBy(v => v.Id).Take(2).Select(v => new { v.Id, v.IsDefault }).ToListAsync(ct);
+                selected = candidates.Count == 1 || candidates.Count != 0 && candidates[0].IsDefault ? candidates[0].Id : null;
+            }
         }
         else selected = Guid.TryParse(suppliedVault, out var parsed) ? parsed : null;
         return selected.HasValue && await VaultIds(FileGrant.Write).ContainsAsync(selected.Value, ct) ? selected : null;

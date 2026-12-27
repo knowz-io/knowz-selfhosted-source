@@ -251,9 +251,9 @@ export default function UsersPage() {
                       </span>
                     </td>
                     <td className="px-5 py-3">
-                      {user.apiKey ? (
+                      {user.hasApiKey || user.apiKey ? (
                         <code className="text-xs bg-muted px-1.5 py-0.5 rounded text-muted-foreground">
-                          {user.apiKey.slice(0, 8)}...
+                          {user.apiKeyMask ?? (user.apiKey ? `${user.apiKey.slice(0, 8)}...` : 'Configured')}
                         </code>
                       ) : (
                         <span className="text-xs text-muted-foreground">None</span>

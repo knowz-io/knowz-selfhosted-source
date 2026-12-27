@@ -22,8 +22,6 @@ namespace Knowz.SelfHosted.Tests.GitCommitHistoryTests;
 /// (VERIFY-3.5 is HTTP-level and lives in the endpoint tests — see <c>CommitHistoryEndpointTests</c>
 /// style harness if added).
 ///
-/// WorkGroupID: kc-feat-commit-history-polish-20260411-051000
-/// NodeID: NODE-3 CommitBackfillEndpoint
 /// </summary>
 public class CommitRelinkServiceTests : IDisposable
 {

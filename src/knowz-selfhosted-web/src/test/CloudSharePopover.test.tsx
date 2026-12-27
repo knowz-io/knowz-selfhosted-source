@@ -22,7 +22,7 @@ vi.mock('../lib/api-client', () => ({
   },
 }))
 
-import { api } from '../lib/api-client'
+import { api, ApiError } from '../lib/api-client'
 
 const mockStatus = vi.mocked(api.getCloudShareStatus)
 const mockList = vi.mocked(api.listCloudShares)
@@ -127,11 +127,18 @@ describe('CloudSharePopover', () => {
       expect(mockPull).toHaveBeenCalledWith('live99', 'knowledge-1')
       expect(screen.getByRole('status')).toHaveTextContent(/imported 2 visitor replies/i)
     })
+    mockPull.mockResolvedValueOnce({ importedCount: 0, skippedCount: 0, filesLeftOnRelay: 2 })
+    await user.click(screen.getByRole('button', { name: /sync visitor replies/i }))
+    await waitFor(() => {
+      expect(screen.getByRole('status')).toHaveTextContent('2 visitor files could not be copied. Sync again to retry.')
+    })
 
     // Publish a new snapshot with custom layout + prompt + passcode
     await user.selectOptions(screen.getByLabelText(/layout/i), 'article')
     await user.type(screen.getByLabelText(/host prompt/i), 'What do you think?')
     await user.type(screen.getByLabelText(/passcode/i), 'secret42')
+    expect(screen.getByLabelText(/voice and video/i)).not.toBeChecked()
+    await user.click(screen.getByLabelText(/voice and video/i))
     await user.click(screen.getByRole('button', { name: /publish via knowz cloud/i }))
 
     await waitFor(() => {
@@ -143,15 +150,23 @@ describe('CloudSharePopover', () => {
           hostPrompt: 'What do you think?',
           passcode: 'secret42',
           allowComments: true,
+          allowUploads: true,
           allowReactions: true,
         }),
       )
     })
 
-    // Revoke existing share
+    // Revoke existing share: the first try finds a reply that could not be copied
+    mockRevoke.mockRejectedValueOnce(new ApiError(422, 'waiting'))
     await user.click(screen.getByRole('button', { name: /revoke/i }))
     await waitFor(() => {
-      expect(mockRevoke).toHaveBeenCalledWith('live99', 'knowledge-1')
+      expect(mockRevoke).toHaveBeenCalledWith('live99', 'knowledge-1', false)
+      expect(screen.getByRole('status')).toHaveTextContent(/page is off, but some visitor replies could not be copied/i)
+    })
+    await user.click(screen.getByRole('button', { name: /delete with replies/i }))
+    await waitFor(() => {
+      expect(mockRevoke).toHaveBeenLastCalledWith('live99', 'knowledge-1', true)
+      expect(screen.getByRole('status')).toHaveTextContent(/share link revoked/i)
     })
   })
 

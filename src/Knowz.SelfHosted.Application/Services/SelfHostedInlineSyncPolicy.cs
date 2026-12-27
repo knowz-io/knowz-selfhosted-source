@@ -15,6 +15,19 @@ public static class SelfHostedInlineSyncPolicy
     public static Task<bool> IsProtectedVaultAsync(SelfHostedDbContext db, Guid tenant, Guid vault, CancellationToken ct) =>
         ProtectedVaultIds(db, tenant).ContainsAsync(vault, ct);
 
+    /// <summary>
+    /// Pre-materializes protected vault IDs in a standalone top-level query so EF Core 10
+    /// never propagates nested <c>IgnoreQueryFilters()</c> onto composed outer query trees.
+    /// </summary>
+    public static async Task<HashSet<Guid>> GetProtectedVaultIdsAsync(
+        SelfHostedDbContext db, Guid tenant, CancellationToken ct = default)
+    {
+        var ids = await ProtectedVaultIds(db, tenant)
+            .Distinct()
+            .ToListAsync(ct);
+        return ids.ToHashSet();
+    }
+
     public static IQueryable<Guid> ProtectedVaultIds(SelfHostedDbContext db, Guid tenant)
     {
         // Historical custody remains authoritative after a logical deletion. Every source

@@ -110,11 +110,18 @@ public class AuthService : IAuthService
             throw new UnauthorizedAccessException("Invalid username or password.");
         }
 
+        var (resolved, failure) = await TenantMembershipResolver.ResolveDefaultActiveMembershipAsync(_db, user);
+        if (resolved is null)
+        {
+            _logger.LogWarning("Login rejected for user {Username}: {Failure}", username, failure);
+            throw new UnauthorizedAccessException("User does not have an active membership in an active tenant.");
+        }
+
         // Update last login time
         user.LastLoginAt = DateTime.UtcNow;
         await _db.SaveChangesAsync();
 
-        return GenerateAuthResult(user);
+        return GenerateAuthResultForMembership(user, resolved.TenantId, resolved.TenantName, resolved.Role);
     }
 
     public async Task<AuthResult?> ValidateApiKeyAsync(string apiKey)
@@ -128,7 +135,13 @@ public class AuthService : IAuthService
             return null;
         }
 
-        return GenerateAuthResult(user);
+        var (resolved, _) = await TenantMembershipResolver.ResolveDefaultActiveMembershipAsync(_db, user);
+        if (resolved is null)
+        {
+            return null;
+        }
+
+        return GenerateAuthResultForMembership(user, resolved.TenantId, resolved.TenantName, resolved.Role);
     }
 
     public async Task<UserDto?> GetCurrentUserAsync(Guid userId)
@@ -323,37 +336,24 @@ public class AuthService : IAuthService
             throw new UnauthorizedAccessException("Invalid username or password.");
         }
 
+        // Resolve live active tenant memberships in active tenants (never fall back to revoked/suspended tenants)
+        var (memberships, failure) = await TenantMembershipResolver.ResolveActiveMembershipsAsync(_db, user);
+        if (memberships.Count == 0)
+        {
+            _logger.LogWarning("Multi-tenant login rejected for user {Username}: {Failure}", username, failure);
+            throw new UnauthorizedAccessException("User does not have an active membership in any active tenant.");
+        }
+
         // Update last login time
         user.LastLoginAt = DateTime.UtcNow;
         await _db.SaveChangesAsync();
-
-        // Check tenant memberships
-        var memberships = await _db.UserTenantMemberships
-            .Where(m => m.UserId == user.Id && m.IsActive)
-            .Include(m => m.Tenant)
-            .ToListAsync();
-
-        // 0 memberships (pre-migration legacy user): fall back to User.TenantId + User.Role
-        if (memberships.Count == 0)
-        {
-            _logger.LogInformation("User {Username} has no tenant memberships, using legacy home tenant", username);
-            var authResult = GenerateAuthResult(user);
-            return new MultiTenantLoginResult
-            {
-                Token = authResult.Token,
-                ExpiresAt = authResult.ExpiresAt,
-                User = authResult.User,
-                RequiresTenantSelection = false,
-                UserId = user.Id
-            };
-        }
 
         // 1 active membership: auto-select
         if (memberships.Count == 1)
         {
             var membership = memberships[0];
-            _logger.LogInformation("User {Username} has single tenant membership, auto-selecting tenant {TenantId}", username, membership.TenantId);
-            var authResult = GenerateAuthResultForMembership(user, membership.TenantId, membership.Tenant.Name, membership.Role);
+            _logger.LogInformation("User {Username} has single active tenant membership, auto-selecting tenant {TenantId}", username, membership.TenantId);
+            var authResult = GenerateAuthResultForMembership(user, membership.TenantId, membership.TenantName, membership.Role);
             return new MultiTenantLoginResult
             {
                 Token = authResult.Token,
@@ -365,7 +365,7 @@ public class AuthService : IAuthService
         }
 
         // 2+ active memberships: require tenant selection
-        _logger.LogInformation("User {Username} has {Count} tenant memberships, requiring selection", username, memberships.Count);
+        _logger.LogInformation("User {Username} has {Count} active tenant memberships, requiring selection", username, memberships.Count);
 
         // Issue a short-lived, single-use token to prove this caller authenticated
         var selectionToken = Guid.NewGuid().ToString("N");
@@ -382,10 +382,10 @@ public class AuthService : IAuthService
             AvailableTenants = memberships.Select(m => new TenantMembershipDto
             {
                 TenantId = m.TenantId,
-                TenantName = m.Tenant.Name,
-                TenantSlug = m.Tenant.Slug,
+                TenantName = m.TenantName,
+                TenantSlug = m.TenantSlug,
                 Role = m.Role,
-                IsActive = m.IsActive
+                IsActive = true
             }).ToList()
         };
     }
@@ -407,20 +407,17 @@ public class AuthService : IAuthService
             throw new UnauthorizedAccessException("User not found or inactive.");
         }
 
-        var membership = await _db.UserTenantMemberships
-            .Include(m => m.Tenant)
-            .FirstOrDefaultAsync(m => m.UserId == userId && m.TenantId == tenantId && m.IsActive);
-
-        if (membership is null)
+        var (resolved, _) = await TenantMembershipResolver.ResolveForSpecificTenantAsync(_db, user, tenantId);
+        if (resolved is null)
         {
-            throw new UnauthorizedAccessException($"User does not have an active membership in the requested tenant.");
+            throw new UnauthorizedAccessException("User does not have an active membership in the requested active tenant.");
         }
 
         // Update last login time
         user.LastLoginAt = DateTime.UtcNow;
         await _db.SaveChangesAsync();
 
-        return GenerateAuthResultForMembership(user, membership.TenantId, membership.Tenant.Name, membership.Role);
+        return GenerateAuthResultForMembership(user, resolved.TenantId, resolved.TenantName, resolved.Role);
     }
 
     private static bool ValidateAndConsumeSelectionToken(Guid userId, string? selectionToken)
@@ -448,22 +445,19 @@ public class AuthService : IAuthService
             throw new UnauthorizedAccessException("User not found or inactive.");
         }
 
-        var membership = await _db.UserTenantMemberships
-            .Include(m => m.Tenant)
-            .FirstOrDefaultAsync(m => m.UserId == userId && m.TenantId == newTenantId && m.IsActive);
-
-        if (membership is null)
+        var (resolved, _) = await TenantMembershipResolver.ResolveForSpecificTenantAsync(_db, user, newTenantId);
+        if (resolved is null)
         {
-            throw new UnauthorizedAccessException($"User does not have an active membership in the requested tenant.");
+            throw new UnauthorizedAccessException("User does not have an active membership in the requested active tenant.");
         }
 
-        return GenerateAuthResultForMembership(user, membership.TenantId, membership.Tenant.Name, membership.Role);
+        return GenerateAuthResultForMembership(user, resolved.TenantId, resolved.TenantName, resolved.Role);
     }
 
     public async Task<List<TenantMembershipDto>> GetUserTenantsAsync(Guid userId)
     {
         var memberships = await _db.UserTenantMemberships
-            .Where(m => m.UserId == userId && m.IsActive)
+            .Where(m => m.UserId == userId && m.IsActive && m.Tenant != null && m.Tenant.IsActive)
             .Include(m => m.Tenant)
             .ToListAsync();
 
@@ -518,7 +512,9 @@ public class AuthService : IAuthService
                 TenantName = tenantName,
                 IsActive = user.IsActive,
                 MustChangePassword = user.MustChangePassword,
-                ApiKey = user.ApiKey,
+                ApiKey = null,
+                HasApiKey = !string.IsNullOrEmpty(user.ApiKey),
+                ApiKeyMask = UserMappingExtensions.MaskApiKey(user.ApiKey),
                 CreatedAt = user.CreatedAt,
                 LastLoginAt = user.LastLoginAt,
                 TimeZonePreference = timeZonePreference

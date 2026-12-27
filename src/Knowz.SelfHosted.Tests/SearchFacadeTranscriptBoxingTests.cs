@@ -15,7 +15,6 @@ namespace Knowz.SelfHosted.Tests;
 /// inside SearchFacade.BuildKnowledgeScopedContextAsync so the LLM does not misread
 /// spoken phrases as factual metadata about the attachment.
 ///
-/// WorkGroupID: kc-fix-attach-delete-transcript-20260411-080000
 /// </summary>
 public class SearchFacadeTranscriptBoxingTests : IDisposable
 {

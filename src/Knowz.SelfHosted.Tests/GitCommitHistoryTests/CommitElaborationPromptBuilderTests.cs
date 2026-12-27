@@ -10,8 +10,6 @@ namespace Knowz.SelfHosted.Tests.GitCommitHistoryTests;
 /// Mirror of platform <c>CommitElaborationPromptBuilderTests</c>. Selfhosted has no Service
 /// Bus message; the builder accepts a selfhosted-local <see cref="CommitElaborationRequest"/>.
 ///
-/// WorkGroupID: kc-feat-git-commit-knowledge-sync-20260410
-/// NodeID: SelfHostedCommitHistoryParity (NODE-4)
 /// </summary>
 public class CommitElaborationPromptBuilderTests
 {

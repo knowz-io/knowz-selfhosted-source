@@ -3,8 +3,7 @@
 # Self-hosted enterprise post-deploy smoke: real-enrichment exercise.
 # Invoked by /deploy-selfhosted --enterprise Phase 6.5.
 #
-# Spec: knowzcode/specs/SH_ENTERPRISE_SMOKE_TEST.md
-# NodeID: DEPLOY_SmokeTest
+# Spec: docs/specs/SH_ENTERPRISE_SMOKE_TEST.md
 #
 # Usage:
 #   post-deploy-smoke.sh <api-url> <kv-name> [--keep-data]

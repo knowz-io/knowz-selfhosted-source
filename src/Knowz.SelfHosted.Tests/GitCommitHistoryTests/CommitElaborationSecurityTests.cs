@@ -24,8 +24,6 @@ namespace Knowz.SelfHosted.Tests.GitCommitHistoryTests;
 ///   Vector 8: Idempotency double-process same SHA → one child, no duplicate
 ///   NoOp fallback: Platform AI unavailable → stub content, no LLM call, metadata tagged
 ///
-/// WorkGroupID: kc-feat-git-commit-knowledge-sync-20260410
-/// NodeID: SelfHostedCommitHistoryParity (NODE-4)
 /// </summary>
 public class CommitElaborationSecurityTests : IDisposable
 {

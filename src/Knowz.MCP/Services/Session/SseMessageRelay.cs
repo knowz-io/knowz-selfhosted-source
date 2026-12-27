@@ -13,13 +13,31 @@ namespace Knowz.MCP.Services.Session;
 /// is used. Every registration is bound to its owner (<see cref="SseStreamOwner"/>), so a caller with a
 /// different API key who learns a session id finds no live session and cannot inject into the stream.
 /// </summary>
+/// <summary>
+/// Immutable session security metadata persisted alongside a cross-copy SSE subscription so
+/// any MCP copy receiving <c>POST /message</c> enforces the original <c>?vaultId=</c> sandbox.
+/// </summary>
+public sealed record SseSessionMetadata(string Owner, string? SandboxVaultId);
+
 public interface ISseMessageRelay
 {
     /// <summary>Called by the copy holding the stream; dispose to stop receiving.</summary>
     Task<IAsyncDisposable> SubscribeAsync(string sessionId, string owner, Func<string, string, Task> deliver, CancellationToken cancellationToken);
 
+    /// <summary>Called by the copy holding the stream, persisting immutable sandbox metadata alongside the subscription.</summary>
+    Task<IAsyncDisposable> SubscribeAsync(string sessionId, string owner, string? sandboxVaultId, Func<string, string, Task> deliver, CancellationToken cancellationToken)
+        => SubscribeAsync(sessionId, owner, deliver, cancellationToken);
+
     /// <summary>True when some copy holds a stream for <paramref name="sessionId"/> owned by <paramref name="owner"/>.</summary>
     Task<bool> IsSessionLiveAsync(string sessionId, string owner, CancellationToken cancellationToken);
+
+    /// <summary>Loads persisted session metadata for a remote stream; null if missing or owner does not match.</summary>
+    Task<SseSessionMetadata?> GetSessionMetadataAsync(string sessionId, string owner, CancellationToken cancellationToken)
+        => Task.FromResult<SseSessionMetadata?>(null);
+
+    /// <summary>Refreshes TTL on persisted session metadata while the SSE stream remains open.</summary>
+    Task RefreshSessionMetadataAsync(string sessionId, string owner, string? sandboxVaultId, CancellationToken cancellationToken)
+        => Task.CompletedTask;
 
     /// <summary>Sends a serialized event to the holder; false when no copy holds that owner's stream.</summary>
     Task<bool> PublishAsync(string sessionId, string owner, string eventType, string json, CancellationToken cancellationToken);
@@ -42,24 +60,44 @@ public static class SseStreamOwner
 /// <summary>Single-process relay (no Redis configured, and tests sharing one instance between hosts).</summary>
 public sealed class InProcessSseMessageRelay : ISseMessageRelay
 {
-    private readonly ConcurrentDictionary<string, Func<string, string, Task>> _subscribers = new();
+    private readonly ConcurrentDictionary<string, (Func<string, string, Task> Deliver, SseSessionMetadata Metadata)> _subscribers = new();
 
     private static string Key(string sessionId, string owner) => sessionId + ":" + owner;
 
+    private static string? NormalizeSandbox(string? sandboxVaultId) =>
+        string.IsNullOrWhiteSpace(sandboxVaultId) ? null : sandboxVaultId.Trim();
+
     public Task<IAsyncDisposable> SubscribeAsync(string sessionId, string owner, Func<string, string, Task> deliver, CancellationToken cancellationToken)
+        => SubscribeAsync(sessionId, owner, sandboxVaultId: null, deliver, cancellationToken);
+
+    public Task<IAsyncDisposable> SubscribeAsync(string sessionId, string owner, string? sandboxVaultId, Func<string, string, Task> deliver, CancellationToken cancellationToken)
     {
         var key = Key(sessionId, owner);
-        _subscribers[key] = deliver;
+        _subscribers[key] = (deliver, new SseSessionMetadata(owner, NormalizeSandbox(sandboxVaultId)));
         return Task.FromResult<IAsyncDisposable>(new Subscription(() => _subscribers.TryRemove(key, out _)));
     }
 
     public Task<bool> IsSessionLiveAsync(string sessionId, string owner, CancellationToken cancellationToken) =>
         Task.FromResult(_subscribers.ContainsKey(Key(sessionId, owner)));
 
+    public Task<SseSessionMetadata?> GetSessionMetadataAsync(string sessionId, string owner, CancellationToken cancellationToken)
+    {
+        if (!_subscribers.TryGetValue(Key(sessionId, owner), out var entry)
+            || !SseStreamOwner.Matches(entry.Metadata.Owner, owner))
+        {
+            return Task.FromResult<SseSessionMetadata?>(null);
+        }
+
+        return Task.FromResult<SseSessionMetadata?>(entry.Metadata);
+    }
+
+    public Task RefreshSessionMetadataAsync(string sessionId, string owner, string? sandboxVaultId, CancellationToken cancellationToken)
+        => Task.CompletedTask;
+
     public async Task<bool> PublishAsync(string sessionId, string owner, string eventType, string json, CancellationToken cancellationToken)
     {
-        if (!_subscribers.TryGetValue(Key(sessionId, owner), out var deliver)) return false;
-        await deliver(eventType, json);
+        if (!_subscribers.TryGetValue(Key(sessionId, owner), out var entry)) return false;
+        await entry.Deliver(eventType, json);
         return true;
     }
 
@@ -77,6 +115,9 @@ public sealed class InProcessSseMessageRelay : ISseMessageRelay
 public sealed class RedisSseMessageRelay : ISseMessageRelay
 {
     internal const string ChannelPrefix = "mcp:sse:";
+    internal const string MetadataKeyPrefix = "mcp:sse:meta:";
+    internal static readonly TimeSpan MetadataTtl = TimeSpan.FromMinutes(10);
+
     private readonly IConnectionMultiplexer _redis;
     private readonly ILogger<RedisSseMessageRelay> _logger;
 
@@ -88,11 +129,39 @@ public sealed class RedisSseMessageRelay : ISseMessageRelay
 
     private static string ChannelName(string sessionId, string owner) => ChannelPrefix + sessionId + ":" + owner;
 
+    internal static string MetadataKey(string sessionId) => MetadataKeyPrefix + sessionId;
+
     private static RedisChannel Channel(string sessionId, string owner) => RedisChannel.Literal(ChannelName(sessionId, owner));
 
-    public async Task<IAsyncDisposable> SubscribeAsync(string sessionId, string owner, Func<string, string, Task> deliver, CancellationToken cancellationToken)
+    private static string SerializeMetadata(string owner, string? sandboxVaultId) =>
+        JsonSerializer.Serialize(new SseSessionMetadata(
+            owner,
+            string.IsNullOrWhiteSpace(sandboxVaultId) ? null : sandboxVaultId.Trim()));
+
+    public Task<IAsyncDisposable> SubscribeAsync(string sessionId, string owner, Func<string, string, Task> deliver, CancellationToken cancellationToken)
+        => SubscribeAsync(sessionId, owner, sandboxVaultId: null, deliver, cancellationToken);
+
+    public async Task<IAsyncDisposable> SubscribeAsync(string sessionId, string owner, string? sandboxVaultId, Func<string, string, Task> deliver, CancellationToken cancellationToken)
     {
-        var queue = await _redis.GetSubscriber().SubscribeAsync(Channel(sessionId, owner));
+        var metadataKey = MetadataKey(sessionId);
+        var db = _redis.GetDatabase();
+        var written = await db.StringSetAsync(metadataKey, SerializeMetadata(owner, sandboxVaultId), MetadataTtl);
+        if (!written)
+        {
+            throw new InvalidOperationException("Failed to persist SSE session metadata in Redis.");
+        }
+
+        ChannelMessageQueue queue;
+        try
+        {
+            queue = await _redis.GetSubscriber().SubscribeAsync(Channel(sessionId, owner));
+        }
+        catch
+        {
+            try { await db.KeyDeleteAsync(metadataKey); } catch { /* best effort */ }
+            throw;
+        }
+
         // ChannelMessageQueue delivers sequentially, so message order on the stream is preserved.
         queue.OnMessage(async message =>
         {
@@ -107,7 +176,7 @@ public sealed class RedisSseMessageRelay : ISseMessageRelay
                 _logger.LogWarning(ex, "Failed to deliver relayed SSE message");
             }
         });
-        return new Subscription(queue);
+        return new Subscription(queue, db, metadataKey);
     }
 
     public async Task<bool> IsSessionLiveAsync(string sessionId, string owner, CancellationToken cancellationToken)
@@ -116,6 +185,39 @@ public sealed class RedisSseMessageRelay : ISseMessageRelay
         var result = await _redis.GetDatabase().ExecuteAsync("PUBSUB", "NUMSUB", ChannelName(sessionId, owner));
         var parts = (RedisResult[]?)result;
         return parts is { Length: >= 2 } && (long)parts[1] > 0;
+    }
+
+    public async Task<SseSessionMetadata?> GetSessionMetadataAsync(string sessionId, string owner, CancellationToken cancellationToken)
+    {
+        var raw = await _redis.GetDatabase().StringGetAsync(MetadataKey(sessionId));
+        if (!raw.HasValue || raw.IsNullOrEmpty)
+        {
+            return null;
+        }
+
+        try
+        {
+            var metadata = JsonSerializer.Deserialize<SseSessionMetadata>((string)raw!);
+            if (metadata is null || !SseStreamOwner.Matches(metadata.Owner, owner))
+            {
+                return null;
+            }
+
+            return metadata;
+        }
+        catch (JsonException ex)
+        {
+            _logger.LogWarning(ex, "Corrupt SSE session metadata in Redis; failing closed");
+            return null;
+        }
+    }
+
+    public async Task RefreshSessionMetadataAsync(string sessionId, string owner, string? sandboxVaultId, CancellationToken cancellationToken)
+    {
+        await _redis.GetDatabase().StringSetAsync(
+            MetadataKey(sessionId),
+            SerializeMetadata(owner, sandboxVaultId),
+            MetadataTtl);
     }
 
     public async Task<bool> PublishAsync(string sessionId, string owner, string eventType, string json, CancellationToken cancellationToken)
@@ -131,12 +233,15 @@ public sealed class RedisSseMessageRelay : ISseMessageRelay
         public string D { get; set; } = string.Empty;
     }
 
-    private sealed class Subscription(ChannelMessageQueue queue) : IAsyncDisposable
+    private sealed class Subscription(ChannelMessageQueue queue, IDatabase db, string metadataKey) : IAsyncDisposable
     {
         public async ValueTask DisposeAsync()
         {
             try { await queue.UnsubscribeAsync(); }
             catch (Exception) { /* connection gone; Redis drops the subscription with it */ }
+
+            try { await db.KeyDeleteAsync(metadataKey); }
+            catch (Exception) { /* best-effort cleanup; TTL expires the key */ }
         }
     }
 }

@@ -145,11 +145,15 @@ public class PlatformConnectionMigrationService : IHostedService
                 connection = existing;
             }
 
+#pragma warning disable CS0618 // Clear legacy plaintext credential columns once migrated to PlatformConnection.
             foreach (var link in tenantGroup)
             {
                 link.PlatformConnectionId = connection.Id;
+                link.ApiKeyEncrypted = null!;
+                link.PlatformApiUrl = null!;
                 migratedLinks++;
             }
+#pragma warning restore CS0618
         }
 
         if (createdConnections > 0 || migratedLinks > 0)

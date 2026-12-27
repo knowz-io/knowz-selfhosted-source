@@ -5,7 +5,6 @@ namespace Knowz.SelfHosted.Tests;
 
 /// <summary>
 /// Unit tests for <see cref="SearchResultPolicyProcessor"/>.
-/// WorkGroupID: kc-feat-selfhosted-retrieval-policy-20260413-030000
 /// </summary>
 public class SearchResultPolicyProcessorTests
 {

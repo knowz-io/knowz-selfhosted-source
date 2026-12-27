@@ -211,17 +211,17 @@ public class FileStorageService
             f.Id, ProtectedFileMetadata.FileName(f), f.ContentType, f.SizeBytes, f.BlobUri,
             f.TranscriptionText, f.ExtractedText, f.VisionDescription,
             f.BlobMigrationPending, f.CreatedAt, f.UpdatedAt,
-            f.Attachments.Where(a => a.TenantId == f.TenantId && a.KnowledgeId != null).Select(a => a.KnowledgeId).FirstOrDefault(),
-            f.Attachments.Where(a => a.TenantId == f.TenantId && a.KnowledgeId != null && a.Knowledge != null)
+            f.Attachments.Where(a => a.TenantId == f.TenantId && a.KnowledgeId != null && a.Knowledge != null && a.Knowledge.TenantId == f.TenantId && !a.Knowledge.IsDeleted).Select(a => a.KnowledgeId).FirstOrDefault(),
+            f.Attachments.Where(a => a.TenantId == f.TenantId && a.KnowledgeId != null && a.Knowledge != null && a.Knowledge.TenantId == f.TenantId && !a.Knowledge.IsDeleted)
                 .Select(a => a.Knowledge!.Title).FirstOrDefault(),
-            f.Attachments.Where(a => a.TenantId == f.TenantId && a.KnowledgeId != null && a.Knowledge != null)
+            f.Attachments.Where(a => a.TenantId == f.TenantId && a.KnowledgeId != null && a.Knowledge != null && a.Knowledge.TenantId == f.TenantId && !a.Knowledge.IsDeleted)
                 .SelectMany(a => a.Knowledge!.KnowledgeVaults)
-                .Where(kv => readableVaults.Contains(kv.VaultId))
+                .Where(kv => kv.TenantId == f.TenantId && readableVaults.Contains(kv.VaultId) && !kv.Vault.IsDeleted)
                 .OrderByDescending(kv => kv.IsPrimary).ThenBy(kv => kv.VaultId)
                 .Select(kv => (Guid?)kv.VaultId).FirstOrDefault(),
-            f.Attachments.Where(a => a.TenantId == f.TenantId && a.KnowledgeId != null && a.Knowledge != null)
+            f.Attachments.Where(a => a.TenantId == f.TenantId && a.KnowledgeId != null && a.Knowledge != null && a.Knowledge.TenantId == f.TenantId && !a.Knowledge.IsDeleted)
                 .SelectMany(a => a.Knowledge!.KnowledgeVaults)
-                .Where(kv => readableVaults.Contains(kv.VaultId))
+                .Where(kv => kv.TenantId == f.TenantId && readableVaults.Contains(kv.VaultId) && !kv.Vault.IsDeleted)
                 .OrderByDescending(kv => kv.IsPrimary).ThenBy(kv => kv.VaultId)
                 .Select(kv => kv.Vault.Name).FirstOrDefault(),
             f.VisionTagsJson, f.VisionObjectsJson, f.VisionExtractedText,
@@ -232,10 +232,11 @@ public class FileStorageService
     public async Task<FileMetadataDto?> GetMetadataAsync(Guid fileRecordId, CancellationToken ct = default,
         IQueryable<Guid>? visibleIds = null, IQueryable<Guid>? readableVaults = null)
     {
-        var files = _db.FileRecords.Where(f => f.Id == fileRecordId);
+        var tenantId = _tenantProvider.TenantId;
+        var files = _db.FileRecords.Where(f => f.TenantId == tenantId && !f.IsDeleted && f.Id == fileRecordId);
         if (visibleIds != null) files = files.Where(f => visibleIds.Contains(f.Id));
         return await files
-            .Select(MetadataProjection(readableVaults ?? _db.Vaults.Select(v => v.Id)))
+            .Select(MetadataProjection(readableVaults ?? _db.Vaults.Where(v => v.TenantId == tenantId && !v.IsDeleted).Select(v => v.Id)))
             .FirstOrDefaultAsync(ct)
             .ConfigureAwait(false);
     }
@@ -248,7 +249,8 @@ public class FileStorageService
         if (pageSize < 1) pageSize = 20;
         if (pageSize > 100) pageSize = 100;
 
-        var query = _db.FileRecords.AsQueryable();
+        var tenantId = _tenantProvider.TenantId;
+        var query = _db.FileRecords.Where(f => f.TenantId == tenantId && !f.IsDeleted);
         if (visibleIds != null) query = query.Where(f => visibleIds.Contains(f.Id));
 
         if (!string.IsNullOrWhiteSpace(search))
@@ -268,7 +270,7 @@ public class FileStorageService
         var items = await query
             .Skip((page - 1) * pageSize)
             .Take(pageSize)
-            .Select(MetadataProjection(readableVaults ?? _db.Vaults.Select(v => v.Id)))
+            .Select(MetadataProjection(readableVaults ?? _db.Vaults.Where(v => v.TenantId == tenantId && !v.IsDeleted).Select(v => v.Id)))
             .ToListAsync(ct)
             .ConfigureAwait(false);
 
@@ -457,7 +459,6 @@ public class FileStorageService
     /// <summary>
     /// Detach a file from a knowledge item. Honors the configured <see cref="FileCleanupMode"/>
     /// and an optional per-request <paramref name="deleteFiles"/> override (fail-safe resolution).
-    /// WorkGroupID: kc-feat-file-delete-orphan-policy-20260616-140729 — FEAT_SelfHostedFileCleanupPolicy (N6).
     /// </summary>
     /// <param name="deleteFiles">
     /// null (default) = not supplied. Effective destructive flag is resolved fail-safe:
@@ -627,12 +628,13 @@ public class FileStorageService
     public async Task<List<FileMetadataDto>> GetAttachmentsForKnowledgeAsync(
         Guid knowledgeId, CancellationToken ct = default, IQueryable<Guid>? visibleIds = null)
     {
+        var tenantId = _tenantProvider.TenantId;
         var attachments = _db.FileAttachments
-            .Where(fa => fa.KnowledgeId == knowledgeId);
+            .Where(fa => fa.TenantId == tenantId && fa.KnowledgeId == knowledgeId);
         if (visibleIds != null) attachments = attachments.Where(a => visibleIds.Contains(a.FileRecordId));
         var fileRecords = await attachments
             .Select(fa => fa.FileRecord)
-            .Where(f => !f.IsDeleted)
+            .Where(f => f.TenantId == tenantId && !f.IsDeleted)
             .ToListAsync(ct)
             .ConfigureAwait(false);
 
@@ -643,12 +645,13 @@ public class FileStorageService
         Guid commentId, CancellationToken ct = default, IQueryable<Guid>? visibleIds = null)
     {
         if (!await IsCommentVisibleAsync(commentId, ct)) return [];
+        var tenantId = _tenantProvider.TenantId;
         var attachments = _db.FileAttachments
-            .Where(fa => fa.CommentId == commentId);
+            .Where(fa => fa.TenantId == tenantId && fa.CommentId == commentId);
         if (visibleIds != null) attachments = attachments.Where(a => visibleIds.Contains(a.FileRecordId));
         var fileRecords = await attachments
             .Select(fa => fa.FileRecord)
-            .Where(f => !f.IsDeleted)
+            .Where(f => f.TenantId == tenantId && !f.IsDeleted)
             .ToListAsync(ct)
             .ConfigureAwait(false);
 

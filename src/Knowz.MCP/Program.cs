@@ -134,6 +134,11 @@ builder.Services
             request.JsonRpcRequest.Context?.ProtocolVersion,
             toolsListTtl)));
 
+// One source of tool text (ToolText/mcp-tool-text.json): the code graph tools take their description and
+// parameter text from the embedded file, in the variant MCP:ToolTextVariant names (default: the file's own).
+// Every backend mode; registered before the self-hosted filter, which hides those tools.
+builder.Services.AddMcpToolText(builder.Configuration);
+
 // MCP_SelfHostedToolContract R1/R3: in self-hosted mode the advertised tool list is filtered to
 // what Knowz.SelfHosted.API can actually run, and three descriptions are replaced with SH-true
 // text. Registered AFTER AddMcpServer/WithTools so the SDK's own options setup has already

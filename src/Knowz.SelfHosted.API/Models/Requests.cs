@@ -26,7 +26,8 @@ public record CreateVaultRequest(
 public record AskQuestionRequest(
     string Question,
     string? VaultId = null,
-    bool ResearchMode = false);
+    bool ResearchMode = false,
+    bool? IncludeDescendants = null);
 
 public record UpdateVaultRequest(
     string? Name = null,
@@ -49,7 +50,8 @@ public record ChatRequest(
     string? VaultId = null,
     bool ResearchMode = false,
     int MaxTurns = 10,
-    string? KnowledgeId = null);
+    string? KnowledgeId = null,
+    bool? IncludeDescendants = null);
 
 public record CreateCommentRequest(
     string Body,

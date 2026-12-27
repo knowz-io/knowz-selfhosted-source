@@ -21,6 +21,8 @@ public static class OAuthEndpoints
                 issuer = baseUrl,
                 authorization_endpoint = $"{baseUrl}/oauth/authorize",
                 token_endpoint = $"{baseUrl}/oauth/token",
+                revocation_endpoint = McpDelegatedOAuthClient.IsEnabled(context.RequestServices.GetRequiredService<IConfiguration>())
+                    ? $"{baseUrl}/oauth/revoke" : null,
                 registration_endpoint = $"{baseUrl}/oauth/register",
                 response_types_supported = new[] { "code" },
                 grant_types_supported = new[] { "authorization_code", "client_credentials", "refresh_token" },
@@ -31,6 +33,9 @@ public static class OAuthEndpoints
                 // openid/email are identity scopes served by /oauth/userinfo. The protected-resource
                 // metadata below deliberately stays mcp:* only — those are the RESOURCE's scopes.
                 scopes_supported = new[] { "openid", "email", "mcp:read", "mcp:write" }
+            }, new JsonSerializerOptions(JsonSerializerDefaults.Web)
+            {
+                DefaultIgnoreCondition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull
             });
         });
 
@@ -70,6 +75,8 @@ public static class OAuthEndpoints
                 issuer = baseUrl,
                 authorization_endpoint = $"{baseUrl}/oauth/authorize",
                 token_endpoint = $"{baseUrl}/oauth/token",
+                revocation_endpoint = McpDelegatedOAuthClient.IsEnabled(context.RequestServices.GetRequiredService<IConfiguration>())
+                    ? $"{baseUrl}/oauth/revoke" : null,
                 userinfo_endpoint = $"{baseUrl}/oauth/userinfo",
                 registration_endpoint = $"{baseUrl}/oauth/register",
                 response_types_supported = new[] { "code" },
@@ -80,6 +87,9 @@ public static class OAuthEndpoints
                 code_challenge_methods_supported = new[] { "S256" },
                 authorization_response_iss_parameter_supported = true,
                 token_endpoint_auth_methods_supported = new[] { "client_secret_post", "client_secret_basic", "none" }
+            }, new JsonSerializerOptions(JsonSerializerDefaults.Web)
+            {
+                DefaultIgnoreCondition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull
             });
         });
 
@@ -103,11 +113,50 @@ public static class OAuthEndpoints
                 ? authHeader.Substring(7).Trim()
                 : null;
 
-            if (string.IsNullOrEmpty(token))
-                return InvalidToken("Missing access token. Include Authorization: Bearer <access_token>.");
+            if (string.IsNullOrEmpty(token) || context.Request.Headers.Authorization.Count != 1)
+                return InvalidToken("Missing or ambiguous access token. Include Authorization: Bearer <access_token>.");
+
+            var v2Configuration = context.RequestServices.GetRequiredService<IConfiguration>();
+            if (McpDelegatedOAuthClient.IsEnabled(v2Configuration) && !ApiKeyValidator.IsValidApiKey(token))
+            {
+                var delegated = new McpDelegatedOAuthClient(v2Configuration, httpClientFactory);
+                var authority = await delegated.ValidateAsync(token, context.RequestAborted);
+                if (authority is null) return InvalidToken("Access token is invalid, expired or revoked.");
+                if (authority.IsTenantCredential || authority.UserId is null || string.IsNullOrWhiteSpace(authority.Email))
+                    return Results.Json(new { error = "access_denied" }, statusCode: 403);
+                var scopes = authority.Scope.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+                if (!scopes.Contains("openid", StringComparer.Ordinal) || !scopes.Contains("email", StringComparer.Ordinal))
+                {
+                    context.Response.Headers["WWW-Authenticate"] = "Bearer error=\"insufficient_scope\", scope=\"openid email\"";
+                    return Results.Json(new { error = "insufficient_scope" }, statusCode: 403);
+                }
+                return Results.Json(new { sub = authority.UserId, email = authority.Email, email_verified = true });
+            }
 
             var isRawApiKey = ApiKeyValidator.IsValidApiKey(token);
-            var apiKey = isRawApiKey ? token : sessionStore.GetApiKey(token);
+            string? apiKey;
+            if (isRawApiKey)
+            {
+                apiKey = token;
+            }
+            else
+            {
+                var opaqueEntry = sessionStore.GetOpaqueAccessToken(token);
+                if (opaqueEntry is not null)
+                {
+                    apiKey = opaqueEntry.Kind == McpSessionEntryKind.OAuthOpaqueToken
+                             && string.IsNullOrWhiteSpace(opaqueEntry.SandboxVaultId)
+                        ? opaqueEntry.ApiKey
+                        : null;
+                }
+                else
+                {
+                    apiKey = sessionStore is RedisMcpSessionStore or McpSessionStore
+                        ? null
+                        : sessionStore.GetOpaqueAccessTokenApiKey(token);
+                }
+            }
+
             if (string.IsNullOrWhiteSpace(apiKey))
                 return InvalidToken("Access token is invalid, expired or revoked.");
 
@@ -162,6 +211,11 @@ public static class OAuthEndpoints
         // OAuth2 Token Endpoint
         app.MapPost("/oauth/token", async (HttpContext context, IOAuthService oauthService) =>
         {
+            var configuration = context.RequestServices.GetRequiredService<IConfiguration>();
+            var delegated = McpDelegatedOAuthClient.IsEnabled(configuration)
+                ? new McpDelegatedOAuthClient(configuration, context.RequestServices.GetRequiredService<IHttpClientFactory>())
+                : null;
+
             var contentType = context.Request.ContentType ?? "";
 
             if (!contentType.Contains("application/x-www-form-urlencoded"))
@@ -175,6 +229,9 @@ public static class OAuthEndpoints
 
             var form = await context.Request.ReadFormAsync();
             var grantType = form["grant_type"].FirstOrDefault();
+            if (delegated is not null && !ValidResource(context, form["resource"]))
+                return Results.BadRequest(new { error = "invalid_target" });
+
 
             if (grantType == "authorization_code")
             {
@@ -191,10 +248,15 @@ public static class OAuthEndpoints
                 if (string.IsNullOrEmpty(codeVerifier))
                     return Results.BadRequest(new { error = "invalid_request", error_description = "Missing code_verifier for PKCE" });
 
-                var tokenResult = oauthService.ExchangeCode(code, codeVerifier, redirectUri);
+                var clientId = ReadTokenClientId(context, form["client_id"].FirstOrDefault());
+                var tokenResult = delegated is null
+                    ? oauthService.ExchangeCode(code, codeVerifier, redirectUri)
+                    : string.IsNullOrWhiteSpace(clientId) || !McpDelegatedOAuthClient.HasTokenShape(code, McpDelegatedOAuthClient.CodePrefix)
+                        ? null : await delegated.ExchangeCodeAsync(code, clientId, redirectUri, codeVerifier, context.RequestAborted);
                 if (tokenResult == null)
                     return Results.BadRequest(new { error = "invalid_grant", error_description = "Invalid or expired authorization code" });
 
+                if (delegated is not null) return DelegatedTokenResult(tokenResult);
                 return Results.Json(new
                 {
                     access_token = tokenResult.AccessToken,
@@ -258,6 +320,14 @@ public static class OAuthEndpoints
                     return Results.Unauthorized();
                 }
 
+                if (delegated is not null)
+                {
+                    if (string.IsNullOrWhiteSpace(clientId))
+                        return Results.BadRequest(new { error = "invalid_request", error_description = "Missing client_id" });
+                    var tokens = await delegated.ExplicitKeyTokensAsync(clientSecret, clientId, form["scope"].FirstOrDefault(), context.RequestAborted);
+                    return tokens is null ? Results.Unauthorized() : DelegatedTokenResult(tokens);
+                }
+
                 // Issue an opaque session-store-backed token instead of returning the raw
                 // API key. McpAuthMiddleware maps it back on subsequent requests.
                 var opaqueToken = oauthService.IssueOpaqueAccessToken(clientSecret);
@@ -281,10 +351,14 @@ public static class OAuthEndpoints
                 if (string.IsNullOrEmpty(refreshToken))
                     return Results.BadRequest(new { error = "invalid_request", error_description = "Missing refresh_token" });
 
-                var tokenResult = oauthService.ExchangeRefreshToken(refreshToken);
+                var clientId = ReadTokenClientId(context, form["client_id"].FirstOrDefault());
+                var tokenResult = delegated is null ? oauthService.ExchangeRefreshToken(refreshToken)
+                    : string.IsNullOrWhiteSpace(clientId) || !McpDelegatedOAuthClient.HasTokenShape(refreshToken, McpDelegatedOAuthClient.RefreshPrefix)
+                        ? null : await delegated.RefreshAsync(refreshToken, clientId, context.RequestAborted);
                 if (tokenResult == null)
                     return Results.BadRequest(new { error = "invalid_grant", error_description = "Invalid or expired refresh token" });
 
+                if (delegated is not null) return DelegatedTokenResult(tokenResult);
                 return Results.Json(new
                 {
                     access_token = tokenResult.AccessToken,
@@ -302,9 +376,32 @@ public static class OAuthEndpoints
             });
         });
 
+        app.MapPost("/oauth/revoke", async (HttpContext context, IHttpClientFactory clients) =>
+        {
+            if (!context.Request.HasFormContentType) return Results.BadRequest(new { error = "invalid_request" });
+            var form = await context.Request.ReadFormAsync(context.RequestAborted);
+            var token = form["token"].FirstOrDefault();
+            var clientId = ReadTokenClientId(context, form["client_id"].FirstOrDefault());
+            var configuration = context.RequestServices.GetRequiredService<IConfiguration>();
+            if (McpDelegatedOAuthClient.IsEnabled(configuration))
+            {
+                if (string.IsNullOrWhiteSpace(token) || string.IsNullOrWhiteSpace(clientId))
+                    return Results.BadRequest(new { error = "invalid_request" });
+                if (McpDelegatedOAuthClient.HasTokenShape(token, McpDelegatedOAuthClient.AccessPrefix)
+                    || McpDelegatedOAuthClient.HasTokenShape(token, McpDelegatedOAuthClient.RefreshPrefix))
+                    await new McpDelegatedOAuthClient(configuration, clients).RevokeAsync(token, clientId, context.RequestAborted);
+                return Results.Ok();
+            }
+            return Results.NotFound();
+        });
+
         // OAuth2 Authorization Endpoint - Browser-based flow
         app.MapGet("/oauth/authorize", async (HttpContext context, IOAuthService oauthService, IMcpSSOService mcpSSOService) =>
         {
+            if (McpDelegatedOAuthClient.IsEnabled(context.RequestServices.GetRequiredService<IConfiguration>())
+                && !ValidResource(context, context.Request.Query["resource"]))
+                return Results.BadRequest(new { error = "invalid_target" });
+
             var responseType = context.Request.Query["response_type"].FirstOrDefault();
             var clientId = context.Request.Query["client_id"].FirstOrDefault();
             var redirectUri = context.Request.Query["redirect_uri"].FirstOrDefault();
@@ -386,6 +483,28 @@ public static class OAuthEndpoints
                     backendMode: backendMode,
                     authPageOptions: authPageOptions);
                 return Results.Content(errorHtml, "text/html");
+            }
+
+            if (McpDelegatedOAuthClient.IsEnabled(configuration))
+            {
+                var delegated = new McpDelegatedOAuthClient(configuration, httpClientFactory);
+                McpDelegatedOAuthClient.CodeWire? delegatedCode;
+                try
+                {
+                    if (!string.IsNullOrEmpty(email) && !string.IsNullOrEmpty(password) && authPageOptions.ShowPasswordLogin)
+                        delegatedCode = await delegated.PasswordCodeAsync(authRequest, email, password, context.RequestAborted);
+                    else if (!string.IsNullOrEmpty(apiKey) && authPageOptions.ShowApiKeyLogin && ApiKeyValidator.IsValidApiKey(apiKey))
+                        delegatedCode = await delegated.ExplicitKeyCodeAsync(authRequest, apiKey, context.RequestAborted);
+                    else return RenderError("Sign in with an enabled authentication method.");
+                }
+                catch (HttpRequestException)
+                {
+                    return RenderError("Unable to connect to the authentication service. Please try again.");
+                }
+                if (delegatedCode is null) return RenderError("Unable to authorize this credential. Please check your sign-in and try again.");
+                var delegatedRedirect = OAuthAuthorizationResponse.BuildRedirect(authRequest.RedirectUri, delegatedCode.Code,
+                    authRequest.State, ApiKeyValidator.GetBaseUrl(context));
+                return Results.Redirect(delegatedRedirect);
             }
 
             // Username/password authentication (all modes — platform and self-hosted)
@@ -587,8 +706,18 @@ public static class OAuthEndpoints
             string authCode;
             try
             {
-                authCode = oauthService.CompleteAuthorization(result.RequestId!, result.ApiKey!,
-                    BuildClaims(result.ApiKey!, result.UserId, result.Email, result.EmailVerified));
+                var configuration = context.RequestServices.GetRequiredService<IConfiguration>();
+                if (McpDelegatedOAuthClient.IsEnabled(configuration))
+                {
+                    if (!McpDelegatedOAuthClient.HasTokenShape(result.DelegatedCode, McpDelegatedOAuthClient.CodePrefix))
+                        throw new InvalidOperationException("The delegated authorization is unavailable.");
+                    authCode = result.DelegatedCode!;
+                }
+                else
+                {
+                    authCode = oauthService.CompleteAuthorization(result.RequestId!, result.ApiKey!,
+                        BuildClaims(result.ApiKey!, result.UserId, result.Email, result.EmailVerified));
+                }
             }
             catch (InvalidOperationException)
             {
@@ -626,6 +755,37 @@ public static class OAuthEndpoints
     }
 
     /// <summary>Who a validated API key belongs to, as far as the backend told us.</summary>
+    private static IResult DelegatedTokenResult(TokenResult tokens) => Results.Json(new
+    {
+        access_token = tokens.AccessToken,
+        token_type = tokens.TokenType,
+        expires_in = tokens.ExpiresIn,
+        scope = tokens.Scope,
+        refresh_token = tokens.RefreshToken,
+        refresh_token_expires_in = tokens.RefreshExpiresIn
+    });
+
+    private static bool ValidResource(HttpContext context, Microsoft.Extensions.Primitives.StringValues resource) =>
+        resource.Count == 0 || resource.Count == 1 &&
+            string.Equals(resource[0], ApiKeyValidator.GetBaseUrl(context).TrimEnd('/') + "/mcp", StringComparison.Ordinal);
+
+    private static string? ReadTokenClientId(HttpContext context, string? formClient)
+    {
+        var authorization = context.Request.Headers.Authorization;
+        if (authorization.Count > 1) return null;
+        var header = authorization.FirstOrDefault();
+        if (header is null || !header.StartsWith("Basic ", StringComparison.OrdinalIgnoreCase)) return formClient;
+        try
+        {
+            var decoded = Encoding.UTF8.GetString(Convert.FromBase64String(header[6..].Trim()));
+            var delimiter = decoded.IndexOf(':');
+            if (delimiter <= 0) return null;
+            var basicClient = decoded[..delimiter];
+            return string.IsNullOrEmpty(formClient) || formClient == basicClient ? basicClient : null;
+        }
+        catch (FormatException) { return null; }
+    }
+
     private sealed record ApiKeyOwner(bool IsValid, string? UserId = null, string? Email = null, bool EmailVerified = false);
 
     /// <summary>

@@ -24,8 +24,6 @@ namespace Knowz.SelfHosted.Application.Services.GitCommitHistory;
 /// is not referenced from selfhosted, so the scanner is duplicated. Patterns must be kept
 /// in sync with the platform implementation.
 ///
-/// WorkGroupID: kc-feat-git-commit-knowledge-sync-20260410
-/// NodeID: SelfHostedCommitHistoryParity (NODE-4)
 /// </summary>
 public sealed class CommitSecretScanner : ICommitSecretScanner
 {

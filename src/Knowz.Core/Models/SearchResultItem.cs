@@ -24,8 +24,7 @@ public class SearchResultItem
     /// Knowledge creation date (ingestion timestamp). Default MinValue if the
     /// producing search backend did not populate it. Consumers (e.g. chat
     /// context formatters) should suppress the field when it equals default.
-    /// Added by FEAT_SelfHostedTemporalAwareness (WorkGroup
-    /// kc-feat-selfhosted-temporal-aware-20260410-231702).
+    /// Added by FEAT_SelfHostedTemporalAwareness.
     /// </summary>
     public DateTime CreatedAt { get; set; }
 

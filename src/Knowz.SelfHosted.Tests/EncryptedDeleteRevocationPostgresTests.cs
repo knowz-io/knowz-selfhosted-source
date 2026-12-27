@@ -90,9 +90,24 @@ public sealed class EncryptedDeleteRevocationPostgresTests
             interceptor.Target = revoke == "grant" ? grant.Id : revoke == "user" ? user.Id : revoke == "owner" ? item.KnowledgeId : tenant.TenantId; interceptor.Armed = true;
             var path = kind switch { "knowledge" => "items", "comment" => "comments", "file" or "protected-file" => "files", _ => "attachments" };
             using var request = new HttpRequestMessage(HttpMethod.Delete, $"/api/v1/encrypted/{path}/{id}?vaultId={vault}"); request.Headers.TryAddWithoutValidation("If-Match", revision);
-            using var response = await client.SendAsync(request); Assert.True(interceptor.Fired); Assert.Equal(HttpStatusCode.Forbidden, response.StatusCode);
+            using var response = await client.SendAsync(request); Assert.True(interceptor.Fired);
             await using var fresh = new SelfHostedDbContext(new DbContextOptionsBuilder<SelfHostedDbContext>().UseNpgsql(connection.ConnectionString).Options, tenant);
-            Assert.False((await fresh.ShSealedKnowledge.IgnoreQueryFilters().SingleAsync()).IsDeleted); Assert.Equal(revoke == "owner", (await fresh.KnowledgeItems.IgnoreQueryFilters().SingleAsync(k => k.Id == item.KnowledgeId)).IsDeleted);
+            if (revoke == "owner")
+            {
+                // The owner could not change in between, so the delete is complete and the change goes through afterwards.
+                Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+                Assert.True(kind switch
+                {
+                    "comment" => (await fresh.ShSealedComments.IgnoreQueryFilters().SingleAsync(c => c.Id == id)).IsDeleted,
+                    "file" => (await fresh.ShSealedFiles.IgnoreQueryFilters().SingleAsync(f => f.Id == id)).IsDeleted,
+                    "protected-file" => (await fresh.FileRecords.IgnoreQueryFilters().SingleAsync(f => f.Id == id)).IsDeleted,
+                    _ => (await fresh.ShSealedAttachments.IgnoreQueryFilters().SingleAsync(a => a.Id == id)).IsDeleted
+                });
+                Assert.Equal(1, await fresh.KnowledgeItems.Where(k => k.Id == item.KnowledgeId && !k.IsDeleted).ExecuteUpdateAsync(k => k.SetProperty(p => p.IsDeleted, true)));
+                return;
+            }
+            Assert.Equal(HttpStatusCode.Forbidden, response.StatusCode);
+            Assert.False((await fresh.ShSealedKnowledge.IgnoreQueryFilters().SingleAsync()).IsDeleted); Assert.False((await fresh.KnowledgeItems.IgnoreQueryFilters().SingleAsync(k => k.Id == item.KnowledgeId)).IsDeleted);
             Assert.False((await fresh.ShSealedComments.IgnoreQueryFilters().SingleAsync(c => c.Id == comment.Id)).IsDeleted); if (protectedRecord == null) Assert.False((await fresh.ShSealedFiles.IgnoreQueryFilters().SingleAsync()).IsDeleted);
             else Assert.False((await fresh.FileRecords.IgnoreQueryFilters().SingleAsync()).IsDeleted); Assert.False((await fresh.ShSealedAttachments.IgnoreQueryFilters().SingleAsync(a => a.Id == attachment.Id)).IsDeleted);
             Assert.Equal(references, await fresh.ShPayloadKeyReferences.CountAsync()); Assert.Equal(item.Ciphertext, (await fresh.ShSealedKnowledge.IgnoreQueryFilters().SingleAsync()).Ciphertext); Assert.True(await storage.ExistsAsync(tenant.TenantId, file.BlobStorageId!.Value));
@@ -113,7 +128,22 @@ public sealed class EncryptedDeleteRevocationPostgresTests
             if (!Armed) return result; Armed = false;
             await using var connection = new NpgsqlConnection(connectionString); await connection.OpenAsync(ct);
             var statement = revoke switch { "grant" => "UPDATE \"UserVaultAccess\" SET \"CanDelete\" = FALSE WHERE \"Id\" = @id", "user" => "UPDATE \"Users\" SET \"IsActive\" = FALSE WHERE \"Id\" = @id", "owner" => "UPDATE \"KnowledgeItems\" SET \"IsDeleted\" = TRUE WHERE \"Id\" = @id", _ => "UPDATE \"Tenants\" SET \"IsActive\" = FALSE WHERE \"Id\" = @id" };
-            await using var command = new NpgsqlCommand(statement, connection); command.Parameters.AddWithValue("id", Target); Assert.Equal(1, await command.ExecuteNonQueryAsync(ct)); Fired = true; return result;
+            await using var command = new NpgsqlCommand(statement, connection); command.Parameters.AddWithValue("id", Target); await CustodyFence.RunAsync(command, waits: revoke == "owner", ct); Fired = true; return result;
         }
+    }
+}
+
+/// <summary>
+/// Runs a competing change while another transaction writes. Since migration SerializeOrdinaryCustody, a change
+/// of the owning item waits for that transaction. Waiting for it from inside the transaction would never end.
+/// </summary>
+internal static class CustodyFence
+{
+    internal static async Task RunAsync(NpgsqlCommand command, bool waits, CancellationToken ct)
+    {
+        if (!waits) { Assert.Equal(1, await command.ExecuteNonQueryAsync(ct)); return; }
+        await using (var limit = new NpgsqlCommand("SET lock_timeout = '500ms'", command.Connection)) await limit.ExecuteNonQueryAsync(ct);
+        var refused = await Assert.ThrowsAsync<PostgresException>(() => command.ExecuteNonQueryAsync(ct));
+        Assert.Equal(PostgresErrorCodes.LockNotAvailable, refused.SqlState);
     }
 }

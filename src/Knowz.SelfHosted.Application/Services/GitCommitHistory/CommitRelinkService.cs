@@ -42,8 +42,6 @@ namespace Knowz.SelfHosted.Application.Services.GitCommitHistory;
 /// contains it, but the read-time filter rejects it before any edge is written.
 /// </para>
 ///
-/// WorkGroupID: kc-feat-commit-history-polish-20260411-051000
-/// NodeID: NODE-3 CommitBackfillEndpoint
 /// </summary>
 public sealed class CommitRelinkService
 {
@@ -80,29 +78,79 @@ public sealed class CommitRelinkService
     {
         var tenantId = _tenantProvider.TenantId;
 
-        // IgnoreQueryFilters is safe here because we match TenantId explicitly.
+        // B4-R7-03: Refuse relinking in an inactive tenant before reading or mutating any graph data.
+        if (await _db.Tenants.AsNoTracking().AnyAsync(t => t.Id == tenantId && !t.IsActive, ct))
+        {
+            throw SealedItemLockedException.OrdinaryWriteUnavailable();
+        }
+
+        // IgnoreQueryFilters is safe here because we match TenantId and !IsDeleted explicitly.
         // Mirrors the lookup pattern in GitCommitHistoryService.ProcessCommitsAsync.
         var repo = await _db.GitRepositories
             .IgnoreQueryFilters()
-            .FirstOrDefaultAsync(g => g.Id == repositoryId && g.TenantId == tenantId, ct)
+            .FirstOrDefaultAsync(g => g.Id == repositoryId && g.TenantId == tenantId && !g.IsDeleted, ct)
             ?? throw new InvalidOperationException($"GitRepository {repositoryId} not found");
 
-        // Derive the commit-child Source prefix so we only load rows that belong to this repo.
+        var vaultLive = await _db.Vaults
+            .IgnoreQueryFilters()
+            .AsNoTracking()
+            .AnyAsync(v => v.Id == repo.VaultId && v.TenantId == tenantId && !v.IsDeleted, ct);
+        if (!vaultLive)
+        {
+            throw new InvalidOperationException($"Vault {repo.VaultId} not found");
+        }
+
+        // Pre-materialize protected vaults so we never nest IgnoreQueryFilters() inside outer queries.
+        var protectedVaultSet = (await SelfHostedInlineSyncPolicy.ProtectedVaultIds(_db, tenantId)
+            .Distinct()
+            .ToListAsync(ct)).ToHashSet();
+        if (protectedVaultSet.Contains(repo.VaultId))
+        {
+            throw SealedItemLockedException.OrdinaryWriteUnavailable();
+        }
+
+        // Derive the commit-child Source prefix and join KnowledgeVaults so we ONLY load ordinary
+        // commit rows belonging to THIS repo's vault (never cross-vault or protected/sealed commits).
         // Matches GitCommitHistoryService.BuildChildSource: "{RepoUrl}:{Branch}:commit:{sha}".
         var prefix = $"{repo.RepositoryUrl}:{repo.Branch}:commit:";
 
-        var commits = await _db.KnowledgeItems
-            .IgnoreQueryFilters()
-            .Where(k => k.TenantId == tenantId
+        var candidateCommits = await (
+            from k in _db.KnowledgeItems.IgnoreQueryFilters()
+            join kv in _db.KnowledgeVaults.IgnoreQueryFilters()
+                on k.Id equals kv.KnowledgeId
+            where k.TenantId == tenantId
                 && k.Type == KnowledgeType.Commit
                 && !k.IsDeleted
+                && k.PortableRecoveryState == null
+                && k.EncryptedFieldsJson == null
                 && k.Source != null
-                && k.Source.StartsWith(prefix))
-            .ToListAsync(ct);
+                && k.Source.StartsWith(prefix)
+                && kv.TenantId == tenantId
+                && kv.VaultId == repo.VaultId
+                && !_db.ShSealedKnowledge.IgnoreQueryFilters().Any(s => s.TenantId == tenantId && s.KnowledgeId == k.Id)
+                && !_db.ShPayloadKeyReferences.IgnoreQueryFilters().Any(r =>
+                    r.TenantId == tenantId && !r.IsDeleted && r.OwnerKind == "knowledge" && r.Role == "body" && r.OwnerId == k.Id)
+            select k).ToListAsync(ct);
+
+        var candidateIds = candidateCommits.Select(c => c.Id).Distinct().ToList();
+        var inProtectedVaultIds = (candidateIds.Count == 0 || protectedVaultSet.Count == 0)
+            ? new HashSet<Guid>()
+            : (await _db.KnowledgeVaults.IgnoreQueryFilters().AsNoTracking()
+                .Where(kv => kv.TenantId == tenantId && candidateIds.Contains(kv.KnowledgeId) && protectedVaultSet.Contains(kv.VaultId))
+                .Select(kv => kv.KnowledgeId)
+                .ToListAsync(ct)).ToHashSet();
+        var protectedFileOwnerIds = candidateIds.Count == 0
+            ? new HashSet<Guid>()
+            : await KnowledgeService.ProtectedFileOwnersAsync(_db, candidateIds, ct);
+
+        var commits = candidateCommits
+            .Where(c => !inProtectedVaultIds.Contains(c.Id) && !protectedFileOwnerIds.Contains(c.Id))
+            .ToList();
 
         int processed = 0;
         int linkedTotal = 0;
         int skipped = 0;
+        var mutatedCommitIds = new List<Guid>();
 
         foreach (var commit in commits)
         {
@@ -138,9 +186,10 @@ public sealed class CommitRelinkService
             // to overwrite explicitly: read existing, intersect with new orphans, replace.
             commit.PlatformData = ReplaceUnlinkedFiles(commit.PlatformData, orphans);
             commit.UpdatedAt = DateTime.UtcNow;
+            mutatedCommitIds.Add(commit.Id);
         }
 
-        await _db.SaveChangesAsync(ct);
+        await OrdinaryWriteCustody.SaveAsync(_db, mutatedCommitIds, repo.VaultId, ct);
 
         _logger.LogInformation(
             "CommitRelink completed for repository {RepositoryId}: processed={Processed} linked={Linked} skipped={Skipped}",

@@ -1,3 +1,4 @@
+using Knowz.MCP.Services;
 using System.Text;
 using System.Text.Json;
 using Knowz.MCP.Middleware;
@@ -40,7 +41,7 @@ public static class LegacySseEndpoints
             var connection = new SseConnection
             {
                 ConnectionId = sessionId,
-                ApiKey = apiKey,
+                ApiKey = context.Items[McpDelegatedOAuthClient.BindingItem] as string ?? apiKey,
                 SandboxVaultId = sandboxVaultId,
                 ResponseStream = context.Response.Body,
                 LastActivity = DateTime.UtcNow
@@ -64,11 +65,13 @@ public static class LegacySseEndpoints
 
             try
             {
+                var logger = loggerFactory.CreateLogger(typeof(LegacySseEndpoints));
                 try
                 {
                     subscription = await relay.SubscribeAsync(
                         sessionId,
                         connection.Owner,
+                        sandboxVaultId,
                         (eventType, json) => connectionManager.SendSerializedAsync(sessionId, eventType, json, streamToken),
                         streamToken);
                 }
@@ -76,7 +79,7 @@ public static class LegacySseEndpoints
                 {
                     // Redis unreachable: serve this stream locally only. /message POSTs that land on this
                     // copy still reach it; ones routed to another copy get 404 until Redis is back.
-                    loggerFactory.CreateLogger(typeof(LegacySseEndpoints)).LogWarning(ex,
+                    logger.LogWarning(ex,
                         "Cross-copy SSE relay unavailable for an SSE session; delivering locally only");
                 }
 
@@ -86,6 +89,10 @@ public static class LegacySseEndpoints
                 {
                     await Task.Delay(TimeSpan.FromSeconds(30), streamToken);
                     await connectionManager.SendKeepAliveAsync(sessionId, streamToken);
+                    if (subscription != null)
+                    {
+                        await TryRefreshSessionMetadataAsync(relay, sessionId, connection.Owner, sandboxVaultId, logger, streamToken);
+                    }
                 }
             }
             catch (OperationCanceledException) { }
@@ -121,17 +128,55 @@ public static class LegacySseEndpoints
             // The stream may be held by this copy or (behind the round-robin router) by another one, and
             // only its owner may post to it. A stream owned by another key answers exactly like an unknown
             // session (404), so session ids cannot be probed. Checked BEFORE the tool call runs.
-            var owner = SseStreamOwner.For(apiKey);
+            var owner = SseStreamOwner.For(context.Items[McpDelegatedOAuthClient.BindingItem] as string ?? apiKey);
             var localConnection = connectionManager.GetConnection(sessionId);
             bool HeldLocally() => SseStreamOwner.Matches(localConnection?.Owner, owner);
-            if (!HeldLocally() && !await IsLiveOnAnyCopyAsync(relay, sessionId, owner, logger, context.RequestAborted))
-            {
-                return Results.NotFound(new { error = "Session not found or expired" });
-            }
+            var requestSandboxVaultId = context.GetSandboxVaultId();
 
-            if (HeldLocally() && !string.IsNullOrWhiteSpace(localConnection?.SandboxVaultId))
+            if (HeldLocally())
             {
-                context.Items["SandboxVaultId"] = localConnection!.SandboxVaultId;
+                var sessionSandboxVaultId = localConnection?.SandboxVaultId;
+                if (!string.IsNullOrWhiteSpace(sessionSandboxVaultId))
+                {
+                    if (!string.IsNullOrWhiteSpace(requestSandboxVaultId)
+                        && !string.Equals(requestSandboxVaultId.Trim(), sessionSandboxVaultId.Trim(), StringComparison.OrdinalIgnoreCase))
+                    {
+                        return Results.Json(
+                            new { error = "Conflicting vaultId for sandboxed SSE session", code = "sandbox_vault_violation" },
+                            statusCode: StatusCodes.Status403Forbidden);
+                    }
+
+                    context.Items["SandboxVaultId"] = sessionSandboxVaultId.Trim();
+                }
+            }
+            else
+            {
+                if (!await IsLiveOnAnyCopyAsync(relay, sessionId, owner, logger, context.RequestAborted))
+                {
+                    return Results.NotFound(new { error = "Session not found or expired" });
+                }
+
+                var (metadataLoaded, metadata) = await TryGetRemoteSessionMetadataAsync(
+                    relay, sessionId, owner, logger, context.RequestAborted);
+                if (!metadataLoaded || metadata is null)
+                {
+                    return Results.Json(
+                        new { error = "Session sandbox metadata unavailable", code = "sandbox_metadata_unavailable" },
+                        statusCode: StatusCodes.Status503ServiceUnavailable);
+                }
+
+                if (!string.IsNullOrWhiteSpace(metadata.SandboxVaultId))
+                {
+                    if (!string.IsNullOrWhiteSpace(requestSandboxVaultId)
+                        && !string.Equals(requestSandboxVaultId.Trim(), metadata.SandboxVaultId.Trim(), StringComparison.OrdinalIgnoreCase))
+                    {
+                        return Results.Json(
+                            new { error = "Conflicting vaultId for sandboxed SSE session", code = "sandbox_vault_violation" },
+                            statusCode: StatusCodes.Status403Forbidden);
+                    }
+
+                    context.Items["SandboxVaultId"] = metadata.SandboxVaultId.Trim();
+                }
             }
 
             JsonElement? request;
@@ -154,6 +199,23 @@ public static class LegacySseEndpoints
             var method = methodElement.GetString();
             var requestParams = request?.TryGetProperty("params", out var p) == true ? p : (JsonElement?)null;
 
+            // B4-R3-02: Enforce strict MCP JSON-RPC method allowlist before accepting notifications or
+            // forwarding to upstream proxy (prevents ../ path traversal and arbitrary API invocation).
+            if (!McpApiProxyService.IsAllowedLegacySseMethod(method))
+            {
+                return Results.Json(
+                    new
+                    {
+                        jsonrpc = "2.0",
+                        error = new
+                        {
+                            code = -32601,
+                            message = "Method not found"
+                        }
+                    },
+                    statusCode: StatusCodes.Status400BadRequest);
+            }
+
             // MCP_Protocol_2026_07_28 R7: a notification (no id: notifications/initialized, notifications/cancelled,
             // ...) gets no response and is not forwarded. The API has no route for them, so forwarding produced a
             // 404 upstream and a stray `id: null` message on the client's stream.
@@ -167,6 +229,24 @@ public static class LegacySseEndpoints
             if (idElement.ValueKind is not (JsonValueKind.String or JsonValueKind.Number or JsonValueKind.Null))
             {
                 return Results.BadRequest(new { error = "Invalid JSON-RPC id" });
+            }
+
+            // Non-ping requests with an id must be on the upstream proxy method allowlist (rejects e.g. notifications/* sent with an id).
+            if (!string.Equals(method, "ping", StringComparison.Ordinal) &&
+                !McpApiProxyService.IsAllowedProxyMethod(method))
+            {
+                return Results.Json(
+                    new
+                    {
+                        jsonrpc = "2.0",
+                        id = idElement.Clone(),
+                        error = new
+                        {
+                            code = -32601,
+                            message = "Method not found"
+                        }
+                    },
+                    statusCode: StatusCodes.Status400BadRequest);
             }
 
             // ping is part of every handshake-era revision and needs no backend: answer it here.
@@ -279,6 +359,34 @@ public static class LegacySseEndpoints
         {
             logger.LogWarning(ex, "Cross-copy SSE relay unavailable checking an SSE session; local streams only");
             return false;
+        }
+    }
+
+    private static async Task<(bool Loaded, SseSessionMetadata? Metadata)> TryGetRemoteSessionMetadataAsync(
+        ISseMessageRelay relay, string sessionId, string owner, ILogger logger, CancellationToken cancellationToken)
+    {
+        try
+        {
+            var metadata = await relay.GetSessionMetadataAsync(sessionId, owner, cancellationToken);
+            return (true, metadata);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            logger.LogWarning(ex, "Cross-copy SSE session metadata unavailable; failing closed");
+            return (false, null);
+        }
+    }
+
+    private static async Task TryRefreshSessionMetadataAsync(
+        ISseMessageRelay relay, string sessionId, string owner, string? sandboxVaultId, ILogger logger, CancellationToken cancellationToken)
+    {
+        try
+        {
+            await relay.RefreshSessionMetadataAsync(sessionId, owner, sandboxVaultId, cancellationToken);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            logger.LogWarning(ex, "Failed to refresh cross-copy SSE session metadata TTL");
         }
     }
 

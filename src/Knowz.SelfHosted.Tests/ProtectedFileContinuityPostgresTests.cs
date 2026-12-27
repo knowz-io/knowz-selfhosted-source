@@ -107,7 +107,8 @@ public sealed class ProtectedFileContinuityPostgresTests
             if (kind == "metadata") request.Content = JsonContent.Create(new ProtectedFileWrite { VaultId = vault, Record = projection, PayloadKeyReferences = refs }, options: json);
             else { var form = new MultipartFormDataContent(); form.Add(new StringContent(vault.ToString()), "vaultId"); form.Add(new StringContent(JsonSerializer.Serialize(projection, json)), "record"); form.Add(new StringContent(JsonSerializer.Serialize(refs, json)), "payloadKeyReferences"); form.Add(new ByteArrayContent(replacement), "binary", "ordinary.bin"); request.Content = form; }
             using var response = await client.SendAsync(request);
-            var success = mode is "success" or "retired" or "role";
+            // The owning item cannot change during the write, so that write completes.
+            var success = mode is "success" or "retired" or "role" or "owner";
             if (mode is not ("success" or "retired")) Assert.True(fault.Fired);
             Assert.True(response.StatusCode == (success ? HttpStatusCode.OK : mode is "storage-revision" or "late-inactive" ? HttpStatusCode.Conflict : HttpStatusCode.Forbidden), $"{kind}/{mode}: HTTP {(int)response.StatusCode}: {await response.Content.ReadAsStringAsync()}");
             await using var fresh = new SelfHostedDbContext(new DbContextOptionsBuilder<SelfHostedDbContext>().UseNpgsql(connection.ConnectionString).Options, tenant, actor);
@@ -174,7 +175,7 @@ public sealed class ProtectedFileContinuityPostgresTests
             if (!Armed) return; Armed = false;
             await using var connection = new NpgsqlConnection(connectionString); await connection.OpenAsync(ct);
             var statement = mode switch { "grant" or "storage-grant" => "UPDATE \"UserVaultAccess\" SET \"CanWrite\" = FALSE WHERE \"Id\" = @id", "user" => "UPDATE \"Users\" SET \"IsActive\" = FALSE WHERE \"Id\" = @id", "owner" => "UPDATE \"KnowledgeItems\" SET \"IsDeleted\" = TRUE WHERE \"Id\" = @id", "membership" => "UPDATE \"UserTenantMemberships\" SET \"IsActive\" = FALSE WHERE \"Id\" = @id", "role" => "UPDATE \"UserTenantMemberships\" SET \"Role\" = 0 WHERE \"Id\" = @id", "storage-revision" => "UPDATE \"FileRecords\" SET \"UpdatedAt\" = NOW() WHERE \"Id\" = @id", _ => "UPDATE \"Tenants\" SET \"IsActive\" = FALSE WHERE \"Id\" = @id" };
-            await using var command = new NpgsqlCommand(statement, connection); command.Parameters.AddWithValue("id", Target); Assert.Equal(1, await command.ExecuteNonQueryAsync(ct)); Fired = true;
+            await using var command = new NpgsqlCommand(statement, connection); command.Parameters.AddWithValue("id", Target); await CustodyFence.RunAsync(command, waits: mode == "owner", ct); Fired = true;
         }
     }
     private sealed class AfterUpload(IFileStorageProvider inner, ProtectedFileFault fault) : IFileStorageProvider

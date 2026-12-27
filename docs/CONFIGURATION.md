@@ -118,7 +118,7 @@ allowlist. HTTPS and public-address checks apply by default. An operator can exp
 RFC1918 or IPv6 unique-local addresses and HTTP. Built-in Knowz Cloud hosts still require HTTPS,
 and link-local/cloud metadata addresses remain refused. Keep the default `false` for deployments
 that do not need private peers. In Docker, loopback refers to that container, so use a reachable
-peer hostname/address and list it explicitly. See `knowzcode/specs/ADR_G6_Allowlisted_Peer_Destinations.md`.
+peer hostname/address and list it explicitly. See `docs/specs/ADR_G6_Allowlisted_Peer_Destinations.md`.
 
 | Variable | Config Key | Description | Example |
 |----------|-----------|-------------|---------|

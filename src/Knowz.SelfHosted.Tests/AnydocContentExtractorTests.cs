@@ -38,7 +38,6 @@ public sealed class PosixShellTheoryAttribute : TheoryAttribute
 /// (argv, stdin, exit codes, timeout kill) are exercised without any dependency on a bundled binary.
 /// Host-incompatible cases are skipped EXPLICITLY (never silently).
 ///
-/// WorkGroupID: kc-feat-anydoc-portable-tools-20260913-152433 — NodeID SH_AnydocContentExtractor.
 /// </summary>
 public sealed class AnydocContentExtractorTests : IDisposable
 {

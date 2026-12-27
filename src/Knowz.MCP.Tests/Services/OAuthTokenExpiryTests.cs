@@ -63,7 +63,7 @@ public class OAuthTokenExpiryTests
 
         result.Should().NotBeNull();
         result!.AccessToken.Should().NotBe(apiKey, "the raw API key must never be returned as access_token");
-        _sessionStore.GetApiKey(result.AccessToken).Should().Be(apiKey);
+        _sessionStore.GetOpaqueAccessTokenApiKey(result.AccessToken).Should().Be(apiKey);
     }
 
     private static Mock<IDistributedCache> CreateWorkingCacheMock()

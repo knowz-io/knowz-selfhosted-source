@@ -40,24 +40,42 @@ public class UserManagementService : IUserManagementService
         if (tenantId.HasValue)
             query = query.Where(u => u.TenantId == tenantId.Value);
 
-        return await query
+        var rows = await query
             .OrderBy(u => u.Username)
-            .Select(u => new UserDto
+            .Select(u => new
             {
-                Id = u.Id,
-                Username = u.Username,
-                Email = u.Email,
-                DisplayName = u.DisplayName,
-                Role = u.Role,
-                TenantId = u.TenantId,
-                TenantName = u.Tenant.Name,
-                IsActive = u.IsActive,
-                MustChangePassword = u.MustChangePassword,
-                ApiKey = u.ApiKey,
-                CreatedAt = u.CreatedAt,
-                LastLoginAt = u.LastLoginAt
+                u.Id,
+                u.Username,
+                u.Email,
+                u.DisplayName,
+                u.Role,
+                u.TenantId,
+                TenantName = u.Tenant != null ? u.Tenant.Name : null,
+                u.IsActive,
+                u.MustChangePassword,
+                RawApiKey = u.ApiKey,
+                u.CreatedAt,
+                u.LastLoginAt
             })
             .ToListAsync();
+
+        return rows.Select(u => new UserDto
+        {
+            Id = u.Id,
+            Username = u.Username,
+            Email = u.Email,
+            DisplayName = u.DisplayName,
+            Role = u.Role,
+            TenantId = u.TenantId,
+            TenantName = u.TenantName,
+            IsActive = u.IsActive,
+            MustChangePassword = u.MustChangePassword,
+            ApiKey = null,
+            HasApiKey = !string.IsNullOrEmpty(u.RawApiKey),
+            ApiKeyMask = UserMappingExtensions.MaskApiKey(u.RawApiKey),
+            CreatedAt = u.CreatedAt,
+            LastLoginAt = u.LastLoginAt
+        }).ToList();
     }
 
     public async Task<UserDto?> GetUserAsync(Guid id)
@@ -136,7 +154,16 @@ public class UserManagementService : IUserManagementService
             user.DisplayName = request.DisplayName;
 
         if (request.Role.HasValue)
+        {
             user.Role = request.Role.Value;
+            var homeMembership = await _db.UserTenantMemberships
+                .FirstOrDefaultAsync(m => m.UserId == user.Id && m.TenantId == user.TenantId);
+            if (homeMembership is not null)
+            {
+                homeMembership.Role = request.Role.Value;
+                homeMembership.UpdatedAt = DateTime.UtcNow;
+            }
+        }
 
         if (request.IsActive.HasValue)
             user.IsActive = request.IsActive.Value;
@@ -261,6 +288,58 @@ public class UserManagementService : IUserManagementService
             throw new KeyNotFoundException($"Membership not found for user '{userId}' in tenant '{tenantId}'.");
 
         _db.UserTenantMemberships.Remove(membership);
+
+        var user = await _db.Users.FirstOrDefaultAsync(u => u.Id == userId);
+        if (user is not null)
+        {
+            var remainingMemberships = await _db.UserTenantMemberships
+                .Include(m => m.Tenant)
+                .Where(m => m.UserId == userId && m.TenantId != tenantId)
+                .ToListAsync();
+
+            var nextActive = remainingMemberships
+                .Where(m => m.IsActive && m.Tenant != null && m.Tenant.IsActive)
+                .OrderBy(m => TenantMembershipResolver.GetRolePrivilegeOrder(m.Role))
+                .ThenBy(m => m.JoinedAt)
+                .ThenBy(m => m.Id)
+                .FirstOrDefault();
+
+            if (nextActive is not null)
+            {
+                var currentHomeActive = remainingMemberships.FirstOrDefault(
+                    m => m.TenantId == user.TenantId && m.IsActive && m.Tenant != null && m.Tenant.IsActive);
+
+                if (user.TenantId == tenantId || currentHomeActive is null)
+                {
+                    user.TenantId = nextActive.TenantId;
+                    user.Role = nextActive.Role;
+                }
+                else
+                {
+                    user.Role = currentHomeActive.Role;
+                }
+            }
+            else
+            {
+                // No active membership remains in any active tenant: strip privileges, revoke API key, and deactivate.
+                var anyRemaining = remainingMemberships
+                    .OrderBy(m => TenantMembershipResolver.GetRolePrivilegeOrder(m.Role))
+                    .ThenBy(m => m.JoinedAt)
+                    .ThenBy(m => m.Id)
+                    .FirstOrDefault();
+                if (user.TenantId == tenantId && anyRemaining is not null)
+                {
+                    user.TenantId = anyRemaining.TenantId;
+                }
+
+                user.Role = UserRole.User;
+                user.IsActive = false;
+                user.ApiKey = null;
+            }
+
+            user.UpdatedAt = DateTime.UtcNow;
+        }
+
         await _db.SaveChangesAsync();
 
         _logger.LogInformation("Removed user {UserId} from tenant {TenantId}", userId, tenantId);
@@ -277,6 +356,14 @@ public class UserManagementService : IUserManagementService
 
         membership.Role = role;
         membership.UpdatedAt = DateTime.UtcNow;
+
+        var user = await _db.Users.FirstOrDefaultAsync(u => u.Id == userId);
+        if (user is not null && user.TenantId == tenantId)
+        {
+            user.Role = role;
+            user.UpdatedAt = DateTime.UtcNow;
+        }
+
         await _db.SaveChangesAsync();
 
         _logger.LogInformation("Updated role for user {UserId} in tenant {TenantId} to {Role}", userId, tenantId, role);

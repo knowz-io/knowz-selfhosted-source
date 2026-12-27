@@ -17,7 +17,7 @@ namespace Knowz.SelfHosted.Infrastructure.Data.Migrations
         {
 #pragma warning disable 612, 618
             modelBuilder
-                .HasAnnotation("ProductVersion", "10.0.12")
+                .HasAnnotation("ProductVersion", "10.0.15")
                 .HasAnnotation("Relational:MaxIdentifierLength", 63);
 
             NpgsqlModelBuilderExtensions.UseIdentityByDefaultColumns(modelBuilder);
@@ -2603,7 +2603,9 @@ namespace Knowz.SelfHosted.Infrastructure.Data.Migrations
 
                     b.HasIndex("TenantId");
 
-                    b.HasIndex("UserId")
+                    b.HasIndex("UserId");
+
+                    b.HasIndex("TenantId", "UserId")
                         .IsUnique();
 
                     b.ToTable("UserPermissions");
@@ -3066,8 +3068,8 @@ namespace Knowz.SelfHosted.Infrastructure.Data.Migrations
             modelBuilder.Entity("Knowz.SelfHosted.Infrastructure.Data.Entities.UserPermissions", b =>
                 {
                     b.HasOne("Knowz.Core.Entities.User", "User")
-                        .WithOne()
-                        .HasForeignKey("Knowz.SelfHosted.Infrastructure.Data.Entities.UserPermissions", "UserId")
+                        .WithMany()
+                        .HasForeignKey("UserId")
                         .OnDelete(DeleteBehavior.Cascade)
                         .IsRequired();
 

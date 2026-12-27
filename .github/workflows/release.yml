@@ -42,6 +42,13 @@ jobs:
       - &buildx
         name: Set up Docker Buildx
         uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+        with:
+          # Keep every layer the preflight checked, so the upload steps reuse it. In the v0.20.0 run the
+          # compiled arm64 API layer was gone by the upload step (most likely builder cleanup) and was compiled
+          # again; that run was stopped before any image was uploaded.
+          buildkitd-config-inline: |
+            [worker.oci]
+              gc = false
 
       # Gate every final filesystem before any of the three semver tags becomes public.
       # The subsequent build-push actions reuse this builder's local layer cache.
@@ -52,6 +59,9 @@ jobs:
           docker buildx build --output=type=cacheonly --platform "$platforms" -f src/Knowz.SelfHosted.API/Dockerfile .
           docker buildx build --output=type=cacheonly --platform "$platforms" -f src/Knowz.MCP/Dockerfile .
           docker buildx build --output=type=cacheonly --platform "$platforms" --build-arg "VITE_APP_VERSION=${GITHUB_REF_NAME#v}" src/knowz-selfhosted-web
+          # Cleanup is off, so show how much room the kept layers leave for the uploads.
+          docker buildx du | tail -4
+          df -h /
 
       - name: Login to GHCR
         uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0

@@ -17,7 +17,6 @@ namespace Knowz.SelfHosted.Tests.GitCommitHistoryTests;
 /// Covers VERIFY-A.1 through VERIFY-A.7 from the SVC_CommitHistoryIngestion.md
 /// "SelfHosted NODE-3 parity" subsection.
 ///
-/// WorkGroupID: kc-feat-commit-knowledge-link-20260410-230500
 /// </summary>
 public class CommitKnowledgeLinkageTests : IDisposable
 {
@@ -369,5 +368,5 @@ public class CommitKnowledgeLinkageTests : IDisposable
     // ─── VERIFY-A.7: helper extraction regression guard ─────────────────────
     // This VERIFY is covered by running the FULL Knowz.SelfHosted.Tests suite
     // post-extraction. The proof is "zero failures in the suite" — no dedicated
-    // test code. See the WorkGroup progress log for the evidence.
+    // test code. See the change's progress notes for the evidence.
 }

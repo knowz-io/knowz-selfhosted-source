@@ -11,7 +11,6 @@
  * where `vaultId` is the lowercase 36-char hyphenated form (verbatim string — NEVER a byte layout,
  * which would break C#↔TS parity).
  *
- * WorkGroupID: kc-feat-vault-encryption-e2e-20260703-135844 (N3 DATA_PortableEncryptedMessageEnvelope)
  */
 
 import { EncryptedEnvelope, decryptEnvelopeToBytes } from './vault-crypto'
