@@ -15,7 +15,6 @@
  *   3. DEK = AES-256-GCM-Decrypt(wrapping_key, dek_nonce, wrapped_dek)
  *   4. plaintext = AES-256-GCM-Decrypt(DEK, content_nonce, ciphertext)
  *
- * WorkGroupID: kc-feat-mnemonic-key-recovery-20260316-120000
  */
 
 import { generateMnemonic as bip39Generate, validateMnemonic as bip39Validate, mnemonicToSeedSync } from '@scure/bip39'

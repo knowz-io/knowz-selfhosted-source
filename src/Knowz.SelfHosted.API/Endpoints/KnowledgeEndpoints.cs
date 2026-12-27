@@ -1,6 +1,7 @@
 using Knowz.Core.Entities;
 using Knowz.Core.Enums;
 using Knowz.Core.Interfaces;
+using Knowz.SelfHosted.API.Helpers;
 using Knowz.SelfHosted.API.Models;
 using Knowz.SelfHosted.Application.DTOs;
 using Knowz.SelfHosted.Application.Interfaces;
@@ -40,22 +41,43 @@ public static class KnowledgeEndpoints
             pageSize = Math.Clamp(pageSize, 1, 100);
             page = Math.Max(page, 1);
 
+            var sandboxVaultId = VaultEndpoints.GetSandboxVaultId(context);
             var accessibleVaultIds = await VaultEndpoints.ResolveAccessibleVaultIdsAsync(context, vaultAccessService, ct);
 
-            Guid? filterVaultId = !string.IsNullOrEmpty(vaultId) && Guid.TryParse(vaultId, out var vid) ? vid : null;
+            Guid? filterVaultId = null;
+            if (!string.IsNullOrWhiteSpace(vaultId))
+            {
+                if (Guid.TryParse(vaultId, out var vid))
+                    filterVaultId = vid;
+                else if (sandboxVaultId.HasValue)
+                    return Results.Json(new { error = "Access denied to this vault." }, statusCode: 403);
+            }
+
+            if (sandboxVaultId.HasValue)
+            {
+                if (filterVaultId.HasValue && filterVaultId.Value != sandboxVaultId.Value)
+                    return Results.Json(new { error = "Access denied to this vault." }, statusCode: 403);
+                filterVaultId = sandboxVaultId.Value;
+            }
+
             Guid? filterCreatedByUserId = !string.IsNullOrEmpty(createdByUserId) && Guid.TryParse(createdByUserId, out var cid) ? cid : null;
 
             var result = await svc.ListKnowledgeItemsAsync(
                 page, pageSize, sort, sortDir, type, title, fileName, startDate, endDate, ct,
-                accessibleVaultIds, filterVaultId, filterCreatedByUserId, tag);
+                accessibleVaultIds, filterVaultId, filterCreatedByUserId, tag,
+                strictVaultScope: sandboxVaultId.HasValue);
             return Results.Ok(result);
         }).Produces<KnowledgeListResponse>();
 
         group.MapGet("/creators", async (
             KnowledgeService svc,
+            IVaultAccessService vaultAccessService,
+            HttpContext context,
             CancellationToken ct) =>
         {
-            var creators = await svc.GetKnowledgeCreatorsAsync(ct);
+            var sandboxVaultId = VaultEndpoints.GetSandboxVaultId(context);
+            var accessibleVaultIds = await VaultEndpoints.ResolveAccessibleVaultIdsAsync(context, vaultAccessService, ct);
+            var creators = await svc.GetKnowledgeCreatorsAsync(ct, accessibleVaultIds, strictVaultScope: sandboxVaultId.HasValue);
             return Results.Ok(creators);
         }).Produces<List<CreatorRef>>();
 
@@ -67,18 +89,24 @@ public static class KnowledgeEndpoints
             CancellationToken ct) =>
         {
             // Check if user has access to this knowledge item's vaults
+            var sandboxVaultId = VaultEndpoints.GetSandboxVaultId(context);
             var accessibleVaultIds = await VaultEndpoints.ResolveAccessibleVaultIdsAsync(context, vaultAccessService, ct);
             if (accessibleVaultIds != null)
             {
                 var vaultIds = await svc.GetKnowledgeVaultIdsAsync(id, ct);
-                if (vaultIds.Count > 0 && !vaultIds.Any(v => accessibleVaultIds.Contains(v)))
+                if ((vaultIds.Count == 0 && sandboxVaultId.HasValue)
+                    || (vaultIds.Count > 0 && !vaultIds.Any(v => accessibleVaultIds.Contains(v))))
                     return Results.Json(new { error = "Access denied to this knowledge item." }, statusCode: 403);
             }
 
             var result = await svc.GetKnowledgeItemAsync(id, ct);
-            return result is null
-                ? Results.NotFound(new { error = "Knowledge item not found" })
-                : Results.Ok(result);
+            if (result is null)
+                return Results.NotFound(new { error = "Knowledge item not found" });
+
+            if (accessibleVaultIds != null)
+                result = result with { Vaults = result.Vaults.Where(v => accessibleVaultIds.Contains(v.Id)).ToList() };
+
+            return Results.Ok(result);
         }).Produces<KnowledgeItemResponse>().Produces(404);
 
         group.MapPost("/", async (
@@ -95,13 +123,44 @@ public static class KnowledgeEndpoints
             if (req.Content.Length > 1_048_576)
                 return Results.BadRequest(new { error = "Content exceeds maximum allowed size of 1MB" });
 
-            // Check write access to target vault
-            if (!string.IsNullOrWhiteSpace(req.VaultId) && Guid.TryParse(req.VaultId, out var targetVaultId))
+            var sandboxVaultId = VaultEndpoints.GetSandboxVaultId(context);
+            var effectiveVaultId = req.VaultId;
+            if (!string.IsNullOrWhiteSpace(effectiveVaultId) && !Guid.TryParse(effectiveVaultId, out _))
             {
+                return sandboxVaultId.HasValue
+                    ? Results.Json(new { error = "Access denied to the target vault." }, statusCode: 403)
+                    : Results.BadRequest(new { error = "vaultId must be a valid GUID" });
+            }
+
+            if (sandboxVaultId.HasValue)
+            {
+                if (string.IsNullOrWhiteSpace(effectiveVaultId))
+                {
+                    effectiveVaultId = sandboxVaultId.Value.ToString("D");
+                }
+                else if (!Guid.TryParse(effectiveVaultId, out var parsedSandboxTarget) || parsedSandboxTarget != sandboxVaultId.Value)
+                {
+                    return Results.Json(new { error = "Access denied to the target vault." }, statusCode: 403);
+                }
+            }
+
+            // Resolve the final target vault (including IsDefault / sole-vault fallback) BEFORE checking write access
+            var resolvedTargetVaultId = await svc.ResolveCreateTargetVaultIdAsync(effectiveVaultId, ct);
+            if (resolvedTargetVaultId.HasValue)
+            {
+                if (sandboxVaultId.HasValue && resolvedTargetVaultId.Value != sandboxVaultId.Value)
+                    return Results.Json(new { error = "Access denied to the target vault." }, statusCode: 403);
+
                 var hasAccess = await VaultEndpoints.HasVaultAccessAsync(
-                    context, vaultAccessService, targetVaultId, requireWrite: true, ct: ct);
+                    context, vaultAccessService, resolvedTargetVaultId.Value, requireWrite: true, ct: ct);
                 if (!hasAccess)
                     return Results.Json(new { error = "Access denied to the target vault." }, statusCode: 403);
+
+                effectiveVaultId = resolvedTargetVaultId.Value.ToString("D");
+            }
+            else if (sandboxVaultId.HasValue || !await HasAllVaultsAccessForContextAsync(context, vaultAccessService, ct))
+            {
+                return Results.Json(new { error = "Access denied: a writable vaultId is required." }, statusCode: 403);
             }
 
             var userId = VaultEndpoints.GetUserIdFromContext(context);
@@ -121,13 +180,13 @@ public static class KnowledgeEndpoints
 
             if (attachmentIds.Length == 0)
             {
-                var result = await CreateAsync(req.VaultId);
+                var result = await CreateAsync(effectiveVaultId);
                 return Results.Created($"/api/v1/knowledge/{result.Id}", result);
             }
 
             return await OrdinaryFileScope.RunAsync(context, async custody =>
             {
-                var vault = await custody.AttachmentDestinationAsync(req.VaultId, ct);
+                var vault = await custody.AttachmentDestinationAsync(effectiveVaultId, ct);
                 if (!vault.HasValue) return Results.NotFound();
                 var writable = await custody.FileIdsAsync(FileGrant.Write, ct, attachmentIds);
                 if (await writable.CountAsync(ct) != attachmentIds.Length) return Results.NotFound();
@@ -149,29 +208,27 @@ public static class KnowledgeEndpoints
             if (req.Content is not null && req.Content.Length > 1_048_576)
                 return Results.BadRequest(new { error = "Content exceeds maximum allowed size of 1MB" });
 
-            // Check write access to this knowledge item's vaults
+            // Check write access across ALL of this knowledge item's vaults (and deny unvaulted for restricted/sandboxed callers)
+            var sandboxVaultId = VaultEndpoints.GetSandboxVaultId(context);
             var vaultIds = await svc.GetKnowledgeVaultIdsAsync(id, ct);
-            if (vaultIds.Count > 0)
-            {
-                var hasWriteAccess = false;
-                foreach (var vaultId in vaultIds)
-                {
-                    if (await VaultEndpoints.HasVaultAccessAsync(context, vaultAccessService, vaultId, requireWrite: true, ct: ct))
-                    {
-                        hasWriteAccess = true;
-                        break;
-                    }
-                }
-                if (!hasWriteAccess)
-                    return Results.Json(new { error = "Access denied. Write permission required." }, statusCode: 403);
-            }
+            if (!await HasFullKnowledgeAccessAsync(context, vaultAccessService, vaultIds, requireWrite: true, ct: ct))
+                return Results.Json(new { error = "Access denied. Write permission required." }, statusCode: 403);
 
             // Check write access to destination vault if moving to a different vault
-            if (!string.IsNullOrWhiteSpace(req.VaultId) && Guid.TryParse(req.VaultId, out var destVaultId))
+            if (!string.IsNullOrWhiteSpace(req.VaultId))
             {
-                var hasDestAccess = await VaultEndpoints.HasVaultAccessAsync(context, vaultAccessService, destVaultId, requireWrite: true, ct: ct);
-                if (!hasDestAccess)
-                    return Results.Json(new { error = "Access denied: no write permission to destination vault" }, statusCode: StatusCodes.Status403Forbidden);
+                if (Guid.TryParse(req.VaultId, out var destVaultId))
+                {
+                    var hasDestAccess = await VaultEndpoints.HasVaultAccessAsync(context, vaultAccessService, destVaultId, requireWrite: true, ct: ct);
+                    if (!hasDestAccess)
+                        return Results.Json(new { error = "Access denied: no write permission to destination vault" }, statusCode: StatusCodes.Status403Forbidden);
+                }
+                else
+                {
+                    return sandboxVaultId.HasValue
+                        ? Results.Json(new { error = "Access denied: no write permission to destination vault" }, statusCode: StatusCodes.Status403Forbidden)
+                        : Results.BadRequest(new { error = "vaultId must be a valid GUID" });
+                }
             }
 
             try
@@ -201,22 +258,10 @@ public static class KnowledgeEndpoints
             if (string.IsNullOrWhiteSpace(req.Instruction))
                 return Results.BadRequest(new { error = "instruction is required" });
 
-            // Check write access to this knowledge item's vaults
+            // Check write access across ALL of this knowledge item's vaults (and deny unvaulted for restricted/sandboxed callers)
             var vaultIds = await svc.GetKnowledgeVaultIdsAsync(id, ct);
-            if (vaultIds.Count > 0)
-            {
-                var hasWriteAccess = false;
-                foreach (var vaultId in vaultIds)
-                {
-                    if (await VaultEndpoints.HasVaultAccessAsync(context, vaultAccessService, vaultId, requireWrite: true, ct: ct))
-                    {
-                        hasWriteAccess = true;
-                        break;
-                    }
-                }
-                if (!hasWriteAccess)
-                    return Results.Json(new { error = "Access denied. Write permission required." }, statusCode: 403);
-            }
+            if (!await HasFullKnowledgeAccessAsync(context, vaultAccessService, vaultIds, requireWrite: true, ct: ct))
+                return Results.Json(new { error = "Access denied. Write permission required." }, statusCode: 403);
 
             // Get the existing knowledge item
             var item = await svc.GetKnowledgeItemAsync(id, ct);
@@ -256,22 +301,10 @@ public static class KnowledgeEndpoints
             Guid id,
             CancellationToken ct) =>
         {
-            // Check delete access to this knowledge item's vaults
+            // Check delete access across ALL of this knowledge item's vaults (and deny unvaulted for restricted/sandboxed callers)
             var vaultIds = await svc.GetKnowledgeVaultIdsAsync(id, ct);
-            if (vaultIds.Count > 0)
-            {
-                var hasDeleteAccess = false;
-                foreach (var vaultId in vaultIds)
-                {
-                    if (await VaultEndpoints.HasVaultAccessAsync(context, vaultAccessService, vaultId, requireDelete: true, ct: ct))
-                    {
-                        hasDeleteAccess = true;
-                        break;
-                    }
-                }
-                if (!hasDeleteAccess)
-                    return Results.Json(new { error = "Access denied. Delete permission required." }, statusCode: 403);
-            }
+            if (!await HasFullKnowledgeAccessAsync(context, vaultAccessService, vaultIds, requireDelete: true, ct: ct))
+                return Results.Json(new { error = "Access denied. Delete permission required." }, statusCode: 403);
 
             try
             {
@@ -297,18 +330,31 @@ public static class KnowledgeEndpoints
             if (req.KnowledgeIds == null || req.KnowledgeIds.Count == 0)
                 return Results.BadRequest(new { error = "knowledgeIds is required and must not be empty" });
 
+            var sandboxVaultId = VaultEndpoints.GetSandboxVaultId(context);
+            var hasAllVaultsAccess = await HasAllVaultsAccessForContextAsync(context, vaultAccessService, ct);
+
             // Require write access to the target vault
             var hasAccess = await VaultEndpoints.HasVaultAccessAsync(
                 context, vaultAccessService, req.TargetVaultId, requireWrite: true, ct: ct);
             if (!hasAccess)
                 return Results.Json(new { error = "Access denied to the target vault." }, statusCode: 403);
 
-            // Require write access to all source vaults containing the knowledge items
+            // Require write access to ALL source vaults containing the knowledge items,
+            // and deny unvaulted items whenever sandboxed or lacking all-vaults access.
             var sourceVaultIds = new HashSet<Guid>();
             foreach (var knowledgeId in req.KnowledgeIds)
             {
                 var knowledgeVaultIds = await svc.GetKnowledgeVaultIdsAsync(knowledgeId, ct);
-                if (knowledgeVaultIds is { Count: > 0 })
+                if (knowledgeVaultIds.Count == 0)
+                {
+                    if (sandboxVaultId.HasValue || !hasAllVaultsAccess)
+                    {
+                        return Results.Json(
+                            new { error = "Access denied to one or more source knowledge items." },
+                            statusCode: 403);
+                    }
+                }
+                else
                 {
                     foreach (var vaultId in knowledgeVaultIds)
                     {
@@ -317,18 +363,15 @@ public static class KnowledgeEndpoints
                 }
             }
 
-            if (sourceVaultIds.Count > 0)
+            foreach (var vaultId in sourceVaultIds)
             {
-                foreach (var vaultId in sourceVaultIds)
+                var hasSourceAccess = await VaultEndpoints.HasVaultAccessAsync(
+                    context, vaultAccessService, vaultId, requireWrite: true, ct: ct);
+                if (!hasSourceAccess)
                 {
-                    var hasSourceAccess = await VaultEndpoints.HasVaultAccessAsync(
-                        context, vaultAccessService, vaultId, requireWrite: true, ct: ct);
-                    if (!hasSourceAccess)
-                    {
-                        return Results.Json(
-                            new { error = "Access denied to one or more source vaults." },
-                            statusCode: 403);
-                    }
+                    return Results.Json(
+                        new { error = "Access denied to one or more source vaults." },
+                        statusCode: 403);
                 }
             }
 
@@ -350,14 +393,11 @@ public static class KnowledgeEndpoints
             Guid id,
             CancellationToken ct) =>
         {
-            // Check access to this knowledge item's vaults
-            var accessibleVaultIds = await VaultEndpoints.ResolveAccessibleVaultIdsAsync(context, vaultAccessService, ct);
-            if (accessibleVaultIds != null)
-            {
-                var vaultIds = await svc.GetKnowledgeVaultIdsAsync(id, ct);
-                if (vaultIds.Count > 0 && !vaultIds.Any(v => accessibleVaultIds.Contains(v)))
-                    return Results.Json(new { error = "Access denied to this knowledge item." }, statusCode: 403);
-            }
+            // B4-R6-03: Check write access across ALL of this knowledge item's vaults
+            // (blocking read-only, multi-vault .Any, unvaulted, and sandbox bypasses).
+            var vaultIds = await svc.GetKnowledgeVaultIdsAsync(id, ct);
+            if (!await HasFullKnowledgeAccessAsync(context, vaultAccessService, vaultIds, requireWrite: true, ct: ct))
+                return Results.Json(new { error = "Access denied. Write permission required." }, statusCode: 403);
 
             try
             {
@@ -376,10 +416,24 @@ public static class KnowledgeEndpoints
             KnowledgeService svc,
             IVaultAccessService vaultAccessService,
             HttpContext context,
-            CancellationToken ct) =>
+            Guid? vaultId = null,
+            CancellationToken ct = default) =>
         {
+            var sandboxVaultId = VaultEndpoints.GetSandboxVaultId(context);
+            if (sandboxVaultId.HasValue)
+            {
+                if (vaultId.HasValue && vaultId.Value != sandboxVaultId.Value)
+                    return Results.Json(new { error = "Access denied to this vault." }, statusCode: 403);
+                vaultId = sandboxVaultId.Value;
+            }
+            else if (vaultId.HasValue)
+            {
+                if (!await VaultEndpoints.HasVaultAccessAsync(context, vaultAccessService, vaultId.Value, ct: ct))
+                    return Results.Json(new { error = "Access denied to this vault." }, statusCode: 403);
+            }
+
             var accessibleVaultIds = await VaultEndpoints.ResolveAccessibleVaultIdsAsync(context, vaultAccessService, ct);
-            return Results.Ok(await svc.GetStatisticsAsync(ct, accessibleVaultIds));
+            return Results.Ok(await svc.GetStatisticsAsync(ct, accessibleVaultIds, vaultId, strictVaultScope: sandboxVaultId.HasValue));
         }).Produces<KnowledgeStatsResponse>();
 
         // CLI-compatible statistics endpoint: returns shape expected by KnowzApiClient
@@ -388,16 +442,32 @@ public static class KnowledgeEndpoints
             VaultService vaultSvc,
             IVaultAccessService vaultAccessService,
             HttpContext context,
-            CancellationToken ct) =>
+            Guid? vaultId = null,
+            CancellationToken ct = default) =>
         {
+            var sandboxVaultId = VaultEndpoints.GetSandboxVaultId(context);
+            if (sandboxVaultId.HasValue)
+            {
+                if (vaultId.HasValue && vaultId.Value != sandboxVaultId.Value)
+                    return Results.Json(new { error = "Access denied to this vault." }, statusCode: 403);
+                vaultId = sandboxVaultId.Value;
+            }
+            else if (vaultId.HasValue)
+            {
+                if (!await VaultEndpoints.HasVaultAccessAsync(context, vaultAccessService, vaultId.Value, ct: ct))
+                    return Results.Json(new { error = "Access denied to this vault." }, statusCode: 403);
+            }
+
             var accessibleVaultIds = await VaultEndpoints.ResolveAccessibleVaultIdsAsync(context, vaultAccessService, ct);
-            var stats = await svc.GetStatisticsAsync(ct, accessibleVaultIds);
+            var stats = await svc.GetStatisticsAsync(ct, accessibleVaultIds, vaultId, strictVaultScope: sandboxVaultId.HasValue);
             var vaults = await vaultSvc.ListVaultsAsync(false, ct);
 
             // Return in the shape the CLI's KnowzApiClient expects (wrapped in ApiResponse)
-            var totalVaults = accessibleVaultIds != null
-                ? vaults.Vaults.Count(v => accessibleVaultIds.Contains(v.Id))
-                : vaults.Vaults.Count;
+            var totalVaults = vaultId.HasValue
+                ? vaults.Vaults.Count(v => v.Id == vaultId.Value && (accessibleVaultIds == null || accessibleVaultIds.Contains(v.Id)))
+                : accessibleVaultIds != null
+                    ? vaults.Vaults.Count(v => accessibleVaultIds.Contains(v.Id))
+                    : vaults.Vaults.Count;
 
             var typeCounts = stats.ByType.ToDictionary(t => t.Type, t => t.Count);
 
@@ -431,13 +501,40 @@ public static class KnowledgeEndpoints
             if (req.Content.Length > 1_048_576)
                 return Results.BadRequest(new { error = "Content exceeds maximum allowed size of 1MB" });
 
-            // Check write access to target vault
-            if (!string.IsNullOrWhiteSpace(req.VaultId) && Guid.TryParse(req.VaultId, out var targetVaultId))
+            var sandboxVaultId = VaultEndpoints.GetSandboxVaultId(context);
+            var effectiveVaultId = req.VaultId;
+            if (!string.IsNullOrWhiteSpace(effectiveVaultId) && !Guid.TryParse(effectiveVaultId, out _))
             {
+                return sandboxVaultId.HasValue
+                    ? Results.Json(new { error = "Access denied to the target vault." }, statusCode: 403)
+                    : Results.BadRequest(new { error = "vaultId must be a valid GUID" });
+            }
+
+            if (sandboxVaultId.HasValue)
+            {
+                if (string.IsNullOrWhiteSpace(effectiveVaultId))
+                    effectiveVaultId = sandboxVaultId.Value.ToString("D");
+                else if (!Guid.TryParse(effectiveVaultId, out var parsedSandboxTarget) || parsedSandboxTarget != sandboxVaultId.Value)
+                    return Results.Json(new { error = "Access denied to the target vault." }, statusCode: 403);
+            }
+
+            // Resolve the final target vault (including IsDefault / sole-vault fallback) BEFORE checking write access
+            var resolvedTargetVaultId = await svc.ResolveCreateTargetVaultIdAsync(effectiveVaultId, ct);
+            if (resolvedTargetVaultId.HasValue)
+            {
+                if (sandboxVaultId.HasValue && resolvedTargetVaultId.Value != sandboxVaultId.Value)
+                    return Results.Json(new { error = "Access denied to the target vault." }, statusCode: 403);
+
                 var hasAccess = await VaultEndpoints.HasVaultAccessAsync(
-                    context, vaultAccessService, targetVaultId, requireWrite: true, ct: ct);
+                    context, vaultAccessService, resolvedTargetVaultId.Value, requireWrite: true, ct: ct);
                 if (!hasAccess)
                     return Results.Json(new { error = "Access denied to the target vault." }, statusCode: 403);
+
+                effectiveVaultId = resolvedTargetVaultId.Value.ToString("D");
+            }
+            else if (sandboxVaultId.HasValue || !await HasAllVaultsAccessForContextAsync(context, vaultAccessService, ct))
+            {
+                return Results.Json(new { error = "Access denied: a writable vaultId is required." }, statusCode: 403);
             }
 
             var userId = VaultEndpoints.GetUserIdFromContext(context);
@@ -450,7 +547,7 @@ public static class KnowledgeEndpoints
                 req.Content,
                 title,
                 req.Type ?? "Note",
-                req.VaultId,
+                effectiveVaultId,
                 req.Tags ?? new List<string>(),
                 req.Source,
                 ct,
@@ -477,6 +574,8 @@ public static class KnowledgeEndpoints
         group.MapGet("/{id:guid}/enrichment-status", async (
             SelfHostedDbContext db,
             ITenantProvider tenantProvider,
+            IVaultAccessService vaultAccessService,
+            HttpContext context,
             Guid id,
             CancellationToken ct) =>
         {
@@ -491,6 +590,24 @@ public static class KnowledgeEndpoints
 
             if (knowledge == null)
                 return Results.NotFound(new { error = "Knowledge item not found" });
+
+            var vaultIds = await db.KnowledgeVaults
+                .AsNoTracking()
+                .Where(kv => kv.KnowledgeId == id)
+                .Select(kv => kv.VaultId)
+                .ToListAsync(ct);
+
+            var sandboxVaultId = VaultEndpoints.GetSandboxVaultId(context);
+            var accessibleVaultIds = await VaultEndpoints.ResolveAccessibleVaultIdsAsync(context, vaultAccessService, ct);
+            if (accessibleVaultIds != null)
+            {
+                if ((vaultIds.Count == 0 && sandboxVaultId.HasValue)
+                    || (vaultIds.Count > 0 && !vaultIds.Any(v => accessibleVaultIds.Contains(v))))
+                    return Results.Json(new { error = "Access denied to this knowledge item." }, statusCode: 403);
+            }
+
+            if (!await (await KnowledgeService.OrdinaryKnowledgeAsync(db, ct)).AnyAsync(k => k.Id == id, ct))
+                return Results.Json(new { error = PortableProcessingPolicy.BlockedMessage }, statusCode: StatusCodes.Status409Conflict);
 
             // Check enrichment outbox for the latest status (no query filter — scope by tenant explicitly)
             var outboxItem = await db.EnrichmentOutbox
@@ -526,11 +643,12 @@ public static class KnowledgeEndpoints
         }).Produces<object>().Produces(404);
 
         // Re-enrich a single knowledge item (triggers re-summarization, re-indexing, BriefSummary generation)
-        // WorkGroupID: kc-feat-selfhosted-retrieval-policy-20260413-030000
         group.MapPost("/{id:guid}/re-enrich", async (
             SelfHostedDbContext db,
             ITenantProvider tenantProvider,
             IEnrichmentOutboxWriter enrichmentWriter,
+            IVaultAccessService vaultAccessService,
+            HttpContext context,
             Guid id,
             CancellationToken ct) =>
         {
@@ -542,7 +660,17 @@ public static class KnowledgeEndpoints
             if (knowledge == null)
                 return Results.NotFound(new { error = "Knowledge item not found" });
 
-            if (await PortableProcessingPolicy.IsProtectedAsync(db, id, ct))
+            var vaultIds = await db.KnowledgeVaults
+                .AsNoTracking()
+                .Where(kv => kv.KnowledgeId == id)
+                .Select(kv => kv.VaultId)
+                .ToListAsync(ct);
+
+            if (!await HasFullKnowledgeAccessAsync(context, vaultAccessService, vaultIds, requireWrite: true, ct: ct))
+                return Results.Json(new { error = "Access denied. Write permission required." }, statusCode: 403);
+
+            if (await PortableProcessingPolicy.IsProtectedAsync(db, id, ct)
+                || !await (await KnowledgeService.OrdinaryKnowledgeAsync(db, ct)).AnyAsync(k => k.Id == id, ct))
                 return Results.Json(new { error = PortableProcessingPolicy.BlockedMessage }, statusCode: StatusCodes.Status409Conflict);
 
             await enrichmentWriter.EnqueueAsync(knowledge.Id, knowledge.TenantId, ct);
@@ -550,15 +678,33 @@ public static class KnowledgeEndpoints
         }).Produces<object>(202).Produces(404).Produces(409);
 
         // Bulk re-enrich all items missing BriefSummary or that haven't been indexed
-        // WorkGroupID: kc-feat-selfhosted-retrieval-policy-20260413-030000
         group.MapPost("/re-enrich-all", async (
             SelfHostedDbContext db,
             ITenantProvider tenantProvider,
             IEnrichmentOutboxWriter enrichmentWriter,
+            IVaultAccessService vaultAccessService,
+            HttpContext context,
             CancellationToken ct) =>
         {
-            // Report only eligible work; inactive recovery records and sealed rows stay locked.
-            var itemsToReEnrich = await PortableProcessingPolicy.AllowedKnowledge(db)
+            if (VaultEndpoints.GetSandboxVaultId(context).HasValue)
+                return AuthorizationHelpers.Forbidden("Bulk re-enrichment is not permitted in a sandboxed vault session.");
+
+            if (!AuthorizationHelpers.IsAdminOrAbove(context))
+                return AuthorizationHelpers.Forbidden("Admin access required.");
+
+            var callerTenantId = AuthorizationHelpers.GetCallerTenantId(context) ?? db.CurrentTenantId;
+            if (!await TenantMembershipResolver.IsTenantActiveStrictAsync(db, callerTenantId, ct))
+                return AuthorizationHelpers.Forbidden("Tenant is inactive.");
+
+            if (!AuthorizationHelpers.IsSuperAdmin(context))
+            {
+                var callerId = AuthorizationHelpers.GetCallerId(context);
+                if (!callerId.HasValue || !await vaultAccessService.HasAllVaultsAccessAsync(callerId.Value, ct))
+                    return AuthorizationHelpers.Forbidden("Vault-restricted administrators cannot trigger tenant-wide bulk re-enrichment.");
+            }
+
+            // Report only eligible work; inactive recovery records and protected rows stay locked.
+            var itemsToReEnrich = await (await KnowledgeService.OrdinaryKnowledgeAsync(db, ct))
                 .Where(k => k.BriefSummary == null || !k.IsIndexed)
                 .Select(k => new { k.Id, k.TenantId })
                 .Take(200) // Safety cap
@@ -583,6 +729,8 @@ public static class KnowledgeEndpoints
 
         group.MapGet("/{id:guid}/relationships", async (
             SelfHostedDbContext db,
+            IVaultAccessService vaultAccessService,
+            HttpContext context,
             Guid id,
             CancellationToken ct) =>
         {
@@ -591,9 +739,45 @@ public static class KnowledgeEndpoints
             if (!exists)
                 return Results.NotFound(new { error = "Knowledge item not found" });
 
+            var sandboxVaultId = VaultEndpoints.GetSandboxVaultId(context);
+            var accessibleVaultIds = await VaultEndpoints.ResolveAccessibleVaultIdsAsync(context, vaultAccessService, ct);
+            var vaultIds = await db.KnowledgeVaults
+                .AsNoTracking()
+                .Where(kv => kv.KnowledgeId == id)
+                .Select(kv => kv.VaultId)
+                .ToListAsync(ct);
+
+            if (accessibleVaultIds != null)
+            {
+                if ((vaultIds.Count == 0 && sandboxVaultId.HasValue)
+                    || (vaultIds.Count > 0 && !vaultIds.Any(v => accessibleVaultIds.Contains(v))))
+                    return Results.Json(new { error = "Access denied to this knowledge item." }, statusCode: 403);
+            }
+
+            var tenantId = db.CurrentTenantId;
+            var protectedVaultIds = await SelfHostedInlineSyncPolicy.GetProtectedVaultIdsAsync(db, tenantId, ct);
+            if (!await KnowledgeService.OrdinaryKnowledge(db, protectedVaultIds).AnyAsync(k => k.Id == id, ct))
+                return Results.Json(new { error = PortableProcessingPolicy.BlockedMessage }, statusCode: StatusCodes.Status409Conflict);
+
+            var allowedRelatedQuery = KnowledgeService.OrdinaryKnowledge(db, protectedVaultIds);
+            if (accessibleVaultIds != null)
+            {
+                allowedRelatedQuery = sandboxVaultId.HasValue
+                    ? allowedRelatedQuery.Where(k =>
+                        db.KnowledgeVaults.Any(kv => kv.TenantId == tenantId && kv.KnowledgeId == k.Id && accessibleVaultIds.Contains(kv.VaultId)))
+                    : allowedRelatedQuery.Where(k =>
+                        db.KnowledgeVaults.Any(kv => kv.TenantId == tenantId && kv.KnowledgeId == k.Id && accessibleVaultIds.Contains(kv.VaultId))
+                        || !db.KnowledgeVaults.Any(kv => kv.TenantId == tenantId && kv.KnowledgeId == k.Id));
+            }
+            var allowedRelatedIds = allowedRelatedQuery.Select(k => k.Id);
+
             var relationships = await db.KnowledgeRelationships
                 .AsNoTracking()
-                .Where(r => r.SourceKnowledgeId == id || r.TargetKnowledgeId == id)
+                .Where(r => r.TenantId == tenantId
+                    && !r.IsDeleted
+                    && (r.SourceKnowledgeId == id || r.TargetKnowledgeId == id)
+                    && allowedRelatedIds.Contains(r.SourceKnowledgeId)
+                    && allowedRelatedIds.Contains(r.TargetKnowledgeId))
                 .Select(r => new
                 {
                     r.Id,
@@ -619,6 +803,8 @@ public static class KnowledgeEndpoints
         group.MapPost("/{id:guid}/relationships", async (
             SelfHostedDbContext db,
             ITenantProvider tenantProvider,
+            IVaultAccessService vaultAccessService,
+            HttpContext context,
             Guid id,
             CreateRelationshipRequest req,
             CancellationToken ct) =>
@@ -635,6 +821,30 @@ public static class KnowledgeEndpoints
 
             if (id == req.TargetKnowledgeId)
                 return Results.BadRequest(new { error = "Cannot create a relationship to itself" });
+
+            // Enforce write RBAC across ALL containing vaults + sandbox on BOTH source and target
+            var sourceVaultIds = await db.KnowledgeVaults
+                .AsNoTracking()
+                .Where(kv => kv.KnowledgeId == id)
+                .Select(kv => kv.VaultId)
+                .ToListAsync(ct);
+            var targetVaultIds = await db.KnowledgeVaults
+                .AsNoTracking()
+                .Where(kv => kv.KnowledgeId == req.TargetKnowledgeId)
+                .Select(kv => kv.VaultId)
+                .ToListAsync(ct);
+
+            if (!await HasFullKnowledgeAccessAsync(context, vaultAccessService, sourceVaultIds, requireWrite: true, ct: ct)
+                || !await HasFullKnowledgeAccessAsync(context, vaultAccessService, targetVaultIds, requireWrite: true, ct: ct))
+            {
+                return Results.Json(new { error = "Access denied. Write permission required on both source and target items." }, statusCode: 403);
+            }
+
+            // Enforce ordinary custody on BOTH source and target
+            var ordinaryCount = await (await KnowledgeService.OrdinaryKnowledgeAsync(db, ct))
+                .CountAsync(k => k.Id == id || k.Id == req.TargetKnowledgeId, ct);
+            if (ordinaryCount != 2)
+                return Results.Json(new { error = PortableProcessingPolicy.BlockedMessage }, statusCode: StatusCodes.Status409Conflict);
 
             // Parse relationship type
             var relType = KnowledgeRelationshipType.RelatedTo;
@@ -717,6 +927,8 @@ public static class KnowledgeEndpoints
 
         group.MapDelete("/relationships/{relationshipId:guid}", async (
             SelfHostedDbContext db,
+            IVaultAccessService vaultAccessService,
+            HttpContext context,
             Guid relationshipId,
             CancellationToken ct) =>
         {
@@ -725,6 +937,29 @@ public static class KnowledgeEndpoints
 
             if (relationship is null)
                 return Results.NotFound(new { error = "Relationship not found" });
+
+            var sourceVaultIds = await db.KnowledgeVaults
+                .AsNoTracking()
+                .Where(kv => kv.KnowledgeId == relationship.SourceKnowledgeId)
+                .Select(kv => kv.VaultId)
+                .ToListAsync(ct);
+            var targetVaultIds = await db.KnowledgeVaults
+                .AsNoTracking()
+                .Where(kv => kv.KnowledgeId == relationship.TargetKnowledgeId)
+                .Select(kv => kv.VaultId)
+                .ToListAsync(ct);
+
+            if (!await HasFullKnowledgeAccessAsync(context, vaultAccessService, sourceVaultIds, requireWrite: true, ct: ct)
+                || !await HasFullKnowledgeAccessAsync(context, vaultAccessService, targetVaultIds, requireWrite: true, ct: ct))
+            {
+                return Results.Json(new { error = "Access denied. Write permission required on both source and target items." }, statusCode: 403);
+            }
+
+            var expectedEndpoints = relationship.SourceKnowledgeId == relationship.TargetKnowledgeId ? 1 : 2;
+            var ordinaryCount = await (await KnowledgeService.OrdinaryKnowledgeAsync(db, ct))
+                .CountAsync(k => k.Id == relationship.SourceKnowledgeId || k.Id == relationship.TargetKnowledgeId, ct);
+            if (ordinaryCount != expectedEndpoints)
+                return Results.Json(new { error = PortableProcessingPolicy.BlockedMessage }, statusCode: StatusCodes.Status409Conflict);
 
             relationship.IsDeleted = true;
             relationship.UpdatedAt = DateTime.UtcNow;
@@ -758,8 +993,6 @@ public static class KnowledgeEndpoints
     ///
     /// Route: GET /api/v1/vaults/{vaultId:guid}/knowledge/{knowledgeId:guid}/commit-history
     ///
-    /// WorkGroupID: kc-feat-commit-knowledge-link-20260410-230500
-    /// NodeID: SelfHostedKnowledgeCommitHistoryQuery
     /// </summary>
     public static void MapVaultKnowledgeCommitHistoryEndpoints(this WebApplication app)
     {
@@ -768,6 +1001,7 @@ public static class KnowledgeEndpoints
         group.MapGet("/{vaultId:guid}/knowledge/{knowledgeId:guid}/commit-history", async (
             KnowledgeService svc,
             IVaultAccessService vaultAccessService,
+            SelfHostedDbContext db,
             HttpContext context,
             Guid vaultId,
             Guid knowledgeId,
@@ -778,11 +1012,28 @@ public static class KnowledgeEndpoints
             page = Math.Max(page, 1);
             pageSize = Math.Clamp(pageSize, 1, 100);
 
-            // Auth step 1: caller must have access to the vault in the URL path.
+            var tenantId = db.CurrentTenantId;
+            if (await db.Tenants.AsNoTracking().AnyAsync(t => t.Id == tenantId && !t.IsActive, ct))
+            {
+                return AuthorizationHelpers.Forbidden("Tenant is suspended or inactive.");
+            }
+
+            // Auth step 1: enforce sandbox containment and caller access to the vault in the URL path.
+            var sandboxVaultId = VaultEndpoints.GetSandboxVaultId(context);
+            if (sandboxVaultId.HasValue && vaultId != sandboxVaultId.Value)
+            {
+                return Results.Json(new { error = "Access denied to this vault." }, statusCode: 403);
+            }
+
             var accessibleVaultIds = await VaultEndpoints.ResolveAccessibleVaultIdsAsync(context, vaultAccessService, ct);
             if (accessibleVaultIds != null && !accessibleVaultIds.Contains(vaultId))
             {
                 return Results.Json(new { error = "Access denied to this vault." }, statusCode: 403);
+            }
+
+            if (!await db.Vaults.AsNoTracking().AnyAsync(v => v.Id == vaultId && v.TenantId == tenantId && !v.IsDeleted, ct))
+            {
+                return Results.NotFound(new { error = "Vault not found." });
             }
 
             // Auth step 2: knowledge item must belong to the vault in the URL path.
@@ -792,8 +1043,122 @@ public static class KnowledgeEndpoints
                 return Results.NotFound(new { error = "Knowledge item not found in this vault." });
             }
 
-            var (items, total) = await svc.GetCommitHistoryForItemAsync(knowledgeId, page, pageSize, ct);
+            // B4-R8-02: Reject protected vaults and non-ordinary target items with 409 Conflict.
+            var protectedVaultIds = await SelfHostedInlineSyncPolicy.GetProtectedVaultIdsAsync(db, tenantId, ct);
+            if (protectedVaultIds.Contains(vaultId)
+                || !await KnowledgeService.OrdinaryKnowledge(db, protectedVaultIds).AnyAsync(k => k.Id == knowledgeId, ct))
+            {
+                return Results.Json(new { error = PortableProcessingPolicy.BlockedMessage }, statusCode: StatusCodes.Status409Conflict);
+            }
+
+            var (items, total) = await svc.GetCommitHistoryForItemAsync(
+                knowledgeId, page, pageSize, ct, vaultId: vaultId, accessibleVaultIds: accessibleVaultIds);
             return Results.Ok(new CommitHistoryResponse(items, total, page, pageSize));
-        }).Produces<CommitHistoryResponse>().Produces(403).Produces(404);
+        }).Produces<CommitHistoryResponse>().Produces(403).Produces(404).Produces(409);
+    }
+
+    /// <summary>
+    /// Returns true only when the caller is NOT sandboxed and either has no user ID (legacy API key)
+    /// or has unrestricted all-vaults access.
+    /// </summary>
+    internal static async Task<bool> HasAllVaultsAccessForContextAsync(
+        HttpContext context,
+        IVaultAccessService vaultAccessService,
+        CancellationToken ct = default)
+    {
+        if (VaultEndpoints.GetSandboxVaultId(context).HasValue)
+            return false;
+
+        var userId = VaultEndpoints.GetUserIdFromContext(context);
+        if (!userId.HasValue)
+            return true;
+
+        return await vaultAccessService.HasAllVaultsAccessAsync(userId.Value, ct);
+    }
+
+    /// <summary>
+    /// Enforces B4-R5-04 multi-vault .All(CanRead &amp;&amp; CanWrite/CanDelete) and unvaulted-item denial
+    /// across self-hosted mutation/delete endpoints:
+    /// - Unvaulted items (vaultIds.Count == 0): denied whenever sandboxed or lacking HasAllVaultsAccess.
+    /// - Vaulted items: EVERY containing vault must satisfy HasVaultAccessAsync (including sandbox match).
+    /// </summary>
+    internal static async Task<bool> HasFullKnowledgeAccessAsync(
+        HttpContext context,
+        IVaultAccessService vaultAccessService,
+        IReadOnlyCollection<Guid> vaultIds,
+        bool requireWrite = false,
+        bool requireDelete = false,
+        CancellationToken ct = default)
+    {
+        var sandboxVaultId = VaultEndpoints.GetSandboxVaultId(context);
+        if (vaultIds.Count == 0)
+        {
+            if (sandboxVaultId.HasValue)
+                return false;
+
+            if (requireWrite || requireDelete)
+                return await HasAllVaultsAccessForContextAsync(context, vaultAccessService, ct);
+
+            return true;
+        }
+
+        foreach (var vaultId in vaultIds.Distinct())
+        {
+            if (!await VaultEndpoints.HasVaultAccessAsync(
+                context, vaultAccessService, vaultId,
+                requireWrite: requireWrite, requireDelete: requireDelete, ct: ct))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    /// Enforces B4-R5-05 write/admin RBAC and sandbox gate for tenant-global entity/tag mutations.
+    /// </summary>
+    internal static async Task<bool> CanMutateGlobalCatalogAsync(
+        HttpContext context,
+        IVaultAccessService vaultAccessService,
+        bool requireAllVaultsOrAdmin,
+        CancellationToken ct = default)
+    {
+        if (VaultEndpoints.GetSandboxVaultId(context).HasValue)
+            return false;
+
+        if (context.User.IsInRole("Viewer"))
+            return false;
+
+        var db = context.RequestServices?.GetService<SelfHostedDbContext>();
+        if (db is not null)
+        {
+            var tenantIdForCheck = VaultEndpoints.GetTenantIdFromContext(context) ?? db.CurrentTenantId;
+            if (tenantIdForCheck != Guid.Empty &&
+                !await TenantMembershipResolver.IsTenantNotSuspendedAsync(db, tenantIdForCheck, ct))
+            {
+                return false;
+            }
+        }
+
+        if (AuthorizationHelpers.IsSuperAdmin(context))
+            return true;
+
+        var userId = VaultEndpoints.GetUserIdFromContext(context);
+        if (!userId.HasValue)
+            return true; // Legacy API key (non-sandboxed, non-suspended tenant)
+
+        if (await vaultAccessService.HasAllVaultsAccessAsync(userId.Value, ct))
+            return true;
+
+        if (requireAllVaultsOrAdmin)
+            return false;
+
+        var tenantId = VaultEndpoints.GetTenantIdFromContext(context);
+        if (!tenantId.HasValue)
+            return false;
+
+        var grants = await vaultAccessService.GetUserVaultAccessAsync(userId.Value, tenantId.Value, ct);
+        return grants.Any(g => g.CanRead && g.CanWrite);
     }
 }

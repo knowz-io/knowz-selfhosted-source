@@ -1,5 +1,4 @@
-# anydoc CLI (local document -> GFM conversion). WorkGroupID: kc-feat-anydoc-portable-tools-20260913-152433,
-# NodeID: INFRA_AnydocImageBundling (R2/R3/R4). The version pin is deliberate and must stay
+# anydoc CLI (local document -> GFM conversion).
 # character-identical to ANYDOC_VERSION in scripts/portable/ensure-host-tools.{sh,ps1} so the container
 # path and the host path resolve the same tool; floating ranges (^, ~, latest) are forbidden.
 # The final API carries this maintained Node LTS binary for native document conversion.
@@ -14,7 +13,9 @@ FROM mcr.microsoft.com/dotnet/aspnet:10.0.16@sha256:e4f02c02f087efd118ac2d279306
 WORKDIR /app
 
 # Build stage: .NET SDK for compilation
-FROM mcr.microsoft.com/dotnet/sdk:10.0.405@sha256:aff8e56307cc2389d1b07d60a2d9512402361d445be6e24630e1edf89ae50bcd AS build
+# Compiles on the build machine's own processor type. The output is the same for amd64 and arm64
+# (UseAppHost=false, no runtime identifier), and compiling arm64 under emulation takes ten times longer.
+FROM --platform=$BUILDPLATFORM mcr.microsoft.com/dotnet/sdk:10.0.405@sha256:aff8e56307cc2389d1b07d60a2d9512402361d445be6e24630e1edf89ae50bcd AS build
 WORKDIR /source
 
 # The reviewed public export contains source projects, not private package binaries.

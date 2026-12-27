@@ -1,6 +1,6 @@
 # Knowz Self-Hosted
 
-Install commands in this revision target the 0.5.15 security candidate. Check your release channel for availability.
+Install commands in this revision target the 0.5.27 release. Check your release channel for availability.
 
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 
@@ -8,16 +8,16 @@ Knowz Self-Hosted runs the Knowz knowledge model on your own host: your database
 
 ## Install (customers)
 
-These instructions target **Knowz CLI 0.5.15**, which installs Self-Hosted **0.19.0** by default. The CLI version and selfhosted image version are separate. `knowz up` opens local browser setup, pulls published GHCR **release images**, and starts the web UI. No source checkout or build is required.
+These instructions target **Knowz CLI 0.5.27**, which installs Self-Hosted **0.19.1** by default. The CLI version and selfhosted image version are separate. `knowz up` opens local browser setup, pulls published GHCR **release images**, and starts the web UI. No source checkout or build is required.
 
 ```bash
-npx @knowzai/cli@0.5.15 up
+npx @knowzai/cli@0.5.27 up
 ```
 
 Or install once, then run:
 
 ```bash
-npm i -g @knowzai/cli@0.5.15
+npm i -g @knowzai/cli@0.5.27
 knowz up
 ```
 
@@ -479,7 +479,7 @@ docker compose up --build
 
 | Document | Description |
 |----------|-------------|
-| [Quickstart Guide](docs/QUICKSTART.md) | Customer install via `npx @knowzai/cli@0.5.15 up` / `knowz up` (release images, no source) |
+| [Quickstart Guide](docs/QUICKSTART.md) | Customer install via `npx @knowzai/cli@0.5.27 up` / `knowz up` (release images, no source) |
 | [Configuration Reference](docs/CONFIGURATION.md) | All environment variables and settings |
 | [Architecture Overview](docs/ARCHITECTURE.md) | System design, service diagram, data flow |
 | [Contributing](CONTRIBUTING.md) | Development setup, PR process, coding standards |

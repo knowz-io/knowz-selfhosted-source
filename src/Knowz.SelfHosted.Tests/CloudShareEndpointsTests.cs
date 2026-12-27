@@ -6,11 +6,13 @@ using System.Security.Claims;
 using System.Text;
 using System.Text.Json;
 using Knowz.Core.Entities;
+using Knowz.Core.Enums;
 using Knowz.Core.Interfaces;
 using Knowz.SelfHosted.Application.DTOs;
 using Knowz.SelfHosted.Application.Interfaces;
 using Knowz.SelfHosted.Infrastructure.Data;
 using Knowz.SelfHosted.Infrastructure.Data.Entities;
+using Knowz.SelfHosted.Infrastructure.Interfaces;
 using Microsoft.AspNetCore.DataProtection;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
@@ -27,7 +29,6 @@ namespace Knowz.SelfHosted.Tests;
 /// (<c>/api/v1/cloud-shares*</c>), covering authentication (zero anonymous routes), live
 /// vault ACLs, encrypted/sealed item rejection, SSRF URL validation, Mothership relay wire
 /// contract, revoke, and contribution pull-back via <see cref="ICommentService"/>.
-/// WorkGroupID: kc-feat-knowledge-share-overhaul-20261203-192000 (FEAT_MothershipShareRelayAndVerificationBroker R4).
 /// </summary>
 public class CloudShareEndpointsTests : IAsyncLifetime
 {
@@ -41,6 +42,7 @@ public class CloudShareEndpointsTests : IAsyncLifetime
     private readonly WebApplicationFactory<Program> _factory;
     private readonly string _dbName = $"CloudShareEndpointsTests-{Guid.NewGuid():N}";
     private readonly RecordingRelayHandler _relayHandler = new();
+    private readonly string _storageRoot = Path.Combine(Path.GetTempPath(), $"CloudShareEndpointsTests-{Guid.NewGuid():N}");
 
     public CloudShareEndpointsTests()
     {
@@ -57,6 +59,7 @@ public class CloudShareEndpointsTests : IAsyncLifetime
                 builder.UseSetting("Database:AutoMigrate", "false");
                 builder.UseSetting("AzureKeyVault:Enabled", "false");
                 builder.UseSetting("Knowz:StrictDIValidation", "false");
+                builder.UseSetting("Storage:Local:RootPath", _storageRoot);
 
                 builder.ConfigureServices(services =>
                 {
@@ -110,6 +113,7 @@ public class CloudShareEndpointsTests : IAsyncLifetime
     public async Task DisposeAsync()
     {
         await _factory.DisposeAsync();
+        if (Directory.Exists(_storageRoot)) Directory.Delete(_storageRoot, recursive: true);
     }
 
     private sealed class TestDbContextFactory(DbContextOptions<SelfHostedDbContext> options, ITenantProvider tenantProvider)
@@ -159,10 +163,49 @@ public class CloudShareEndpointsTests : IAsyncLifetime
 
     private HttpClient UserClient(Guid userId, string role = "User", string displayName = "Alex Tester")
     {
+        EnsureSeededUser(userId, role, displayName);
         var client = _factory.CreateClient();
         client.DefaultRequestHeaders.Authorization =
             new AuthenticationHeaderValue("Bearer", BuildJwt(userId, TestTenantId, role, displayName));
         return client;
+    }
+
+    private void EnsureSeededUser(Guid userId, string role, string displayName)
+    {
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<SelfHostedDbContext>();
+        if (!db.Tenants.Any(t => t.Id == TestTenantId))
+        {
+            db.Tenants.Add(new Tenant { Id = TestTenantId, Name = "Cloud Share Test", Slug = "cloud-share-test", IsActive = true });
+        }
+
+        var parsedRole = Enum.TryParse<UserRole>(role, ignoreCase: true, out var r) ? r : UserRole.User;
+        if (!db.Users.Any(u => u.Id == userId))
+        {
+            db.Users.Add(new User
+            {
+                Id = userId,
+                TenantId = TestTenantId,
+                Username = $"u-{userId:N}",
+                DisplayName = displayName,
+                PasswordHash = "unused",
+                Role = parsedRole,
+                IsActive = true
+            });
+        }
+
+        if (!db.UserTenantMemberships.Any(m => m.UserId == userId && m.TenantId == TestTenantId))
+        {
+            db.UserTenantMemberships.Add(new UserTenantMembership
+            {
+                UserId = userId,
+                TenantId = TestTenantId,
+                Role = parsedRole,
+                IsActive = true
+            });
+        }
+
+        db.SaveChanges();
     }
 
     private static string BuildJwt(Guid userId, Guid tenantId, string role, string displayName)
@@ -620,6 +663,14 @@ public class CloudShareEndpointsTests : IAsyncLifetime
                 return new HttpResponseMessage(HttpStatusCode.NoContent);
             }
 
+            if (req.Method == HttpMethod.Patch || req.RequestUri!.AbsolutePath.EndsWith("/sourdough99/contributions", StringComparison.Ordinal))
+            {
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent("""{"success":true,"data":[]}""", Encoding.UTF8, "application/json")
+                };
+            }
+
             return new HttpResponseMessage(HttpStatusCode.NotFound);
         };
 
@@ -632,7 +683,7 @@ public class CloudShareEndpointsTests : IAsyncLifetime
             PageLayout: "article",
             PagePalette: "paper",
             AllowComments: true,
-            AllowUploads: false,
+            AllowUploads: true,
             HostPrompt: "Share your favorite crust tips!",
             RequireApproval: true,
             AllowReactions: true,
@@ -663,7 +714,7 @@ public class CloudShareEndpointsTests : IAsyncLifetime
             Assert.Equal("paper", root.GetProperty("pagePalette").GetString());
             Assert.Equal("Public", root.GetProperty("accessLevel").GetString());
             Assert.True(root.GetProperty("allowComments").GetBoolean());
-            Assert.False(root.GetProperty("allowUploads").GetBoolean());
+            Assert.True(root.GetProperty("allowUploads").GetBoolean());
             Assert.Equal(knowledgeId, root.GetProperty("sourceItemId").GetGuid());
 
             var exp = root.GetProperty("experience");
@@ -698,6 +749,13 @@ public class CloudShareEndpointsTests : IAsyncLifetime
     {
         await SeedPlatformConnectionAsync();
         var (_, knowledgeId) = await SeedKnowledgeInVaultAsync(title: "Trip Plan", content: "Kyoto itinerary");
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<SelfHostedDbContext>();
+            var entity = await db.KnowledgeItems.SingleAsync(k => k.Id == knowledgeId);
+            entity.PlatformData = Knowz.SelfHosted.Application.Services.CloudShareMetadata.AddShortCode(entity.PlatformData, "trip2026");
+            await db.SaveChangesAsync();
+        }
 
         var ackPayloads = new List<string>();
         _relayHandler.Responder = (req, body) =>
@@ -755,7 +813,7 @@ public class CloudShareEndpointsTests : IAsyncLifetime
 
         using var client = UserClient(Guid.NewGuid());
 
-        // First pull: imports contrib-1, skips contrib-2 (reaction), acks ["contrib-1"]
+        // First pull: imports contrib-1 and acks both. Knowz Cloud counts reactions itself; left waiting, they fill the inbox.
         var pull1 = await client.PostAsJsonAsync(
             "/api/v1/cloud-shares/trip2026/pull-contributions",
             new PullCloudShareContributionsRequest(knowledgeId));
@@ -770,7 +828,7 @@ public class CloudShareEndpointsTests : IAsyncLifetime
         using (var ackDoc = JsonDocument.Parse(ackPayloads[0]))
         {
             var ids = ackDoc.RootElement.GetProperty("contributionIds").EnumerateArray().Select(e => e.GetString()).ToList();
-            Assert.Equal(new[] { "contrib-1" }, ids);
+            Assert.Equal(new[] { "contrib-1", "contrib-2" }, ids);
         }
 
         // Verify imported comment is visible via GET /api/v1/knowledge/{id}/comments with clear source attribution
@@ -798,6 +856,145 @@ public class CloudShareEndpointsTests : IAsyncLifetime
         var commentsAfter = await (await client.GetAsync($"/api/v1/knowledge/{knowledgeId}/comments"))
             .Content.ReadFromJsonAsync<List<CommentResponse>>();
         Assert.Single(commentsAfter!);
+    }
+
+    [Fact]
+    public async Task PullContributions_StoresAVisitorFileOnce_AndConfirmsItOnlyThen()
+    {
+        await SeedPlatformConnectionAsync();
+        var (_, knowledgeId) = await SeedSharedItemAsync("files2026");
+        var fileId = Guid.NewGuid();
+        byte[] bytes = [0x89, 0x50, 0x4E, 0x47, 1, 2, 3];
+        var relayHasFile = false;
+        var ackAnswer = HttpStatusCode.OK;
+        var acks = new List<(string[] All, string[] Files)>();
+        _relayHandler.Responder = (req, body) =>
+        {
+            var path = req.RequestUri!.AbsolutePath;
+            if (path.EndsWith("/contributions/ack", StringComparison.Ordinal))
+            {
+                using var ack = JsonDocument.Parse(body!);
+                string[] Ids(string name) => ack.RootElement.GetProperty(name).EnumerateArray().Select(e => e.GetString()!).ToArray();
+                acks.Add((Ids("contributionIds"), Ids("storedFileIds")));
+                return new HttpResponseMessage(ackAnswer) { Content = new StringContent("""{"success":true}""", Encoding.UTF8, "application/json") };
+            }
+            if (path == $"/api/v1/cloud-relay/shares/files2026/contributions/{fileId}/file")
+            {
+                if (!relayHasFile) return new HttpResponseMessage(HttpStatusCode.NotFound);
+                var answer = new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(bytes) };
+                answer.Headers.Add("X-Knowz-Contribution-File", fileId.ToString("N"));
+                return answer;
+            }
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = JsonContent.Create(new
+                {
+                    success = true,
+                    data = new object[]
+                    {
+                        new
+                        {
+                            id = fileId, shortCode = "files2026", kind = "file", authorName = "Maya Lin", content = "Our garden",
+                            fileName = "../garden.png", contentType = "image/png", status = "Pending", createdAt = DateTime.UtcNow
+                        }
+                    }
+                })
+            };
+        };
+        using var client = UserClient(Guid.NewGuid());
+        async Task<PullCloudShareContributionsResponse> PullAsync(HttpStatusCode expected = HttpStatusCode.OK)
+        {
+            var response = await client.PostAsJsonAsync("/api/v1/cloud-shares/files2026/pull-contributions", new PullCloudShareContributionsRequest(knowledgeId));
+            Assert.Equal(expected, response.StatusCode);
+            return expected == HttpStatusCode.OK ? (await response.Content.ReadFromJsonAsync<PullCloudShareContributionsResponse>())! : new(0, 0);
+        }
+
+        // The relay cannot hand the file over yet, so nothing is stored and nothing confirmed.
+        Assert.Equal(new PullCloudShareContributionsResponse(0, 0, 1), await PullAsync());
+        Assert.Empty(acks);
+
+        // Stored, but the confirmation is lost. The next pull confirms again and stores nothing more.
+        relayHasFile = true;
+        ackAnswer = HttpStatusCode.ServiceUnavailable;
+        await PullAsync(HttpStatusCode.BadGateway);
+        ackAnswer = HttpStatusCode.OK;
+        Assert.Equal(new PullCloudShareContributionsResponse(0, 1, 0), await PullAsync());
+        Assert.All(acks, ack => { Assert.Equal([fileId.ToString()], ack.All); Assert.Equal([fileId.ToString()], ack.Files); });
+        Assert.Equal(2, acks.Count);
+
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<SelfHostedDbContext>();
+        var comment = await db.Comments.SingleAsync(c => c.KnowledgeId == knowledgeId);
+        Assert.Equal("Our garden", comment.Body);
+        Assert.Contains("Maya Lin", comment.AuthorName);
+        Assert.Contains("\"cloudShareStatus\":\"Pending\"", comment.PlatformData);
+        var attachment = await db.FileAttachments.Include(a => a.FileRecord).SingleAsync(a => a.CommentId == comment.Id);
+        Assert.Equal("garden.png", attachment.FileRecord.FileName);
+        Assert.Equal("image/png", attachment.FileRecord.ContentType);
+        Assert.Equal(bytes.Length, attachment.FileRecord.SizeBytes);
+        var stored = await scope.ServiceProvider.GetRequiredService<IFileStorageProvider>().DownloadAsync(TestTenantId, attachment.FileRecordId);
+        await using var content = stored.stream;
+        var copy = new MemoryStream();
+        await content.CopyToAsync(copy);
+        Assert.Equal(bytes, copy.ToArray());
+
+        // Deleting the comment here does not bring the file back.
+        comment.IsDeleted = true;
+        await db.SaveChangesAsync();
+        Assert.Equal(0, (await PullAsync()).ImportedCount);
+    }
+
+    [Fact]
+    public async Task DeleteShare_CollectsWhatWaits_AndKeepsTheShareWhileSomethingCannotBeStored()
+    {
+        await SeedPlatformConnectionAsync();
+        var (_, knowledgeId) = await SeedSharedItemAsync("last2026");
+        var (fileId, commentId) = (Guid.NewGuid(), Guid.NewGuid());
+        _relayHandler.Responder = (req, _) =>
+        {
+            var path = req.RequestUri!.AbsolutePath;
+            if (path.EndsWith("/file", StringComparison.Ordinal)) return new HttpResponseMessage(HttpStatusCode.ServiceUnavailable);
+            if (req.Method == HttpMethod.Delete) return new HttpResponseMessage(HttpStatusCode.NoContent);
+            object data = path.EndsWith("/contributions", StringComparison.Ordinal)
+                ? new object[]
+                {
+                    new { id = fileId, kind = "file", authorName = "Maya", fileName = "garden.png", contentType = "image/png", status = "Approved", createdAt = DateTime.UtcNow },
+                    new { id = commentId, kind = "comment", authorName = "Maya", content = "Lovely", status = "Approved", createdAt = DateTime.UtcNow }
+                }
+                : new { };
+            return new HttpResponseMessage(HttpStatusCode.OK) { Content = JsonContent.Create(new { success = true, data }) };
+        };
+        using var client = UserClient(Guid.NewGuid());
+
+        var refused = await client.DeleteAsync($"/api/v1/cloud-shares/last2026?knowledgeId={knowledgeId}");
+
+        Assert.Equal(HttpStatusCode.UnprocessableEntity, refused.StatusCode);
+        Assert.Equal(1, JsonDocument.Parse(await refused.Content.ReadAsStringAsync()).RootElement.GetProperty("waiting").GetInt32());
+        Assert.DoesNotContain(_relayHandler.Requests, r => r.Method == HttpMethod.Delete);
+        var off = _relayHandler.Requests[0];
+        Assert.Equal(HttpMethod.Patch, off.Method);
+        Assert.Contains("\"isActive\":false", off.Body);
+        using (var scope = _factory.Services.CreateScope())
+            Assert.Equal("Lovely", (await scope.ServiceProvider.GetRequiredService<SelfHostedDbContext>().Comments.SingleAsync()).Body);
+
+        // The owner may still decide to lose the rest.
+        var deleted = await client.DeleteAsync($"/api/v1/cloud-shares/last2026?knowledgeId={knowledgeId}&discardWaiting=true");
+        Assert.Equal(HttpStatusCode.NoContent, deleted.StatusCode);
+        Assert.Contains(_relayHandler.Requests, r => r.Method == HttpMethod.Delete);
+        using var after = _factory.Services.CreateScope();
+        var item = await after.ServiceProvider.GetRequiredService<SelfHostedDbContext>().KnowledgeItems.SingleAsync(k => k.Id == knowledgeId);
+        Assert.DoesNotContain("last2026", item.PlatformData ?? string.Empty);
+    }
+
+    private async Task<(Guid VaultId, Guid KnowledgeId)> SeedSharedItemAsync(string shortCode)
+    {
+        var seeded = await SeedKnowledgeInVaultAsync(title: "Garden", content: "Plan");
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<SelfHostedDbContext>();
+        var entity = await db.KnowledgeItems.SingleAsync(k => k.Id == seeded.KnowledgeId);
+        entity.PlatformData = Knowz.SelfHosted.Application.Services.CloudShareMetadata.AddShortCode(entity.PlatformData, shortCode);
+        await db.SaveChangesAsync();
+        return seeded;
     }
 
     // =========================================================================
@@ -943,6 +1140,11 @@ public class CloudShareEndpointsTests : IAsyncLifetime
                         "application/json")
                 };
             }
+            if (req.Method == HttpMethod.Get)
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent("""{"success":true,"data":[]}""", Encoding.UTF8, "application/json")
+                };
             return new HttpResponseMessage(HttpStatusCode.NoContent);
         };
 

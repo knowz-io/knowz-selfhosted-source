@@ -13,7 +13,7 @@ using NSubstitute;
 namespace Knowz.SelfHosted.Tests;
 
 /// <summary>
-/// Tests for NodeID PlatformSyncItemOps — single-item pull/push, rate limiting,
+/// Tests for NodeID PlatformSyncItemOps — single-item pull/push, rate limiting
 /// and the 100-item bulk cap (V-SEC-09, V-SEC-11, V-SEC-12).
 /// </summary>
 public class PlatformSyncItemOpsTests : IDisposable

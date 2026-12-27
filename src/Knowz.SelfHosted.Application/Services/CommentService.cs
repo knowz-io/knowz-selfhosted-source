@@ -1,3 +1,5 @@
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using Knowz.SelfHosted.Infrastructure.Services;
 using Knowz.Core.Entities;
@@ -84,7 +86,9 @@ public class CommentService : ICommentService
         string authorName,
         string? authorContact,
         DateTime? createdAt,
-        CancellationToken ct)
+        CancellationToken ct,
+        CloudContributionFile? file = null,
+        string? relayStatus = null)
     {
         var knowledge = await _db.KnowledgeItems
             .FirstOrDefaultAsync(k => k.Id == knowledgeId, ct);
@@ -98,17 +102,8 @@ public class CommentService : ICommentService
             throw new SealedItemLockedException();
 
         var normalizedId = contributionId.Trim();
-        var existingMetadata = await _db.Comments
-            .AsNoTracking()
-            .Where(c => c.KnowledgeId == knowledgeId && c.PlatformData != null)
-            .Select(c => c.PlatformData)
-            .ToListAsync(ct);
-
-        foreach (var rawMeta in existingMetadata)
-        {
-            if (MatchesContributionId(rawMeta, normalizedId))
-                return new CloudContributionImportResult(Imported: false, AlreadyExists: true, Comment: null);
-        }
+        if (await IsCloudContributionImportedAsync(knowledgeId, normalizedId, ct))
+            return new CloudContributionImportResult(Imported: false, AlreadyExists: true, Comment: null);
 
         var cleanAuthor = string.IsNullOrWhiteSpace(authorName) ? "Visitor" : authorName.Trim();
         if (cleanAuthor.Length > 120)
@@ -128,6 +123,9 @@ public class CommentService : ICommentService
             ["cloudShareContributionId"] = normalizedId,
             ["cloudShareShortCode"] = shortCode.Trim()
         };
+        // There is no approval step here: whoever may edit the item pulls the reply in. Keep what the relay said about it.
+        if (!string.IsNullOrWhiteSpace(relayStatus))
+            metadata["cloudShareStatus"] = relayStatus.Trim();
         if (!string.IsNullOrWhiteSpace(authorContact))
         {
             var trimmedContact = authorContact.Trim();
@@ -143,6 +141,8 @@ public class CommentService : ICommentService
         var tenantId = _tenantProvider.TenantId;
         var comment = new KnowledgeComment
         {
+            // Two pulls at once make the same id, so the database lets only one of them in.
+            Id = CloudContributionRowId(tenantId, knowledgeId, normalizedId, "comment"),
             TenantId = tenantId,
             KnowledgeId = knowledgeId,
             ParentCommentId = null,
@@ -154,15 +154,96 @@ public class CommentService : ICommentService
         };
 
         _db.Comments.Add(comment);
-        await OrdinaryWriteCustody.SaveAsync(_db, [knowledgeId], null, ct);
+        try
+        {
+            if (file is not null)
+                await AddCloudContributionFileAsync(comment, normalizedId, file, ct);
+            await OrdinaryWriteCustody.SaveAsync(_db, [knowledgeId], null, ct);
+        }
+        catch (Exception ex)
+        {
+            // The caller goes on with the next contribution on this context.
+            _db.ChangeTracker.Clear();
+            if (ex is DbUpdateException && await IsCloudContributionImportedAsync(knowledgeId, normalizedId, ct))
+                return new CloudContributionImportResult(Imported: false, AlreadyExists: true, Comment: null);
+            throw;
+        }
 
         await TriggerEnrichmentAsync(knowledgeId, tenantId, ct);
 
         return new CloudContributionImportResult(
             Imported: true,
             AlreadyExists: false,
-            Comment: MapToResponse(comment, new List<CommentResponse>(), 0));
+            Comment: MapToResponse(comment, new List<CommentResponse>(), file is null ? 0 : 1));
     }
+
+    public async Task<bool> IsCloudContributionImportedAsync(Guid knowledgeId, string contributionId, CancellationToken ct)
+    {
+        var tenantId = _tenantProvider.TenantId;
+        var normalizedId = contributionId.Trim();
+        var commentId = CloudContributionRowId(tenantId, knowledgeId, normalizedId, "comment");
+        // Deleted comments count too: the owner does not want them back.
+        if (await _db.Comments.IgnoreQueryFilters().AnyAsync(c => c.Id == commentId && c.TenantId == tenantId, ct))
+            return true;
+
+        // Earlier versions gave imported comments a random id.
+        var existingMetadata = await _db.Comments
+            .AsNoTracking()
+            .Where(c => c.KnowledgeId == knowledgeId && c.PlatformData != null)
+            .Select(c => c.PlatformData)
+            .ToListAsync(ct);
+        return existingMetadata.Any(raw => MatchesContributionId(raw, normalizedId));
+    }
+
+    /// <summary>
+    /// Stores the bytes before the rows that point at them. If the rows then fail, the next pull writes the same object again.
+    /// </summary>
+    private async Task AddCloudContributionFileAsync(
+        KnowledgeComment comment, string contributionId, CloudContributionFile file, CancellationToken ct)
+    {
+        var fileId = CloudContributionRowId(comment.TenantId, comment.KnowledgeId, contributionId, "file");
+        var contentType = file.ContentType?.Trim().ToLowerInvariant();
+        // Files are served with their stored type, so take only the types that a share accepts. Anything else is a plain download.
+        if (contentType is null || !CloudShareUploadTypes.Contains(contentType)) contentType = "application/octet-stream";
+
+        var size = file.Content.Length;
+        var blobUri = await _storage.UploadAsync(comment.TenantId, fileId, file.Content, contentType, ct);
+        _db.FileRecords.Add(new FileRecord
+        {
+            Id = fileId,
+            TenantId = comment.TenantId,
+            FileName = CloudContributionFileName(file.FileName),
+            ContentType = contentType,
+            SizeBytes = size,
+            BlobUri = blobUri
+        });
+        _db.FileAttachments.Add(new FileAttachment
+        {
+            Id = CloudContributionRowId(comment.TenantId, comment.KnowledgeId, contributionId, "attachment"),
+            FileRecordId = fileId,
+            CommentId = comment.Id,
+            TenantId = comment.TenantId
+        });
+    }
+
+    private static readonly HashSet<string> CloudShareUploadTypes = new(StringComparer.Ordinal)
+    {
+        "image/jpeg", "image/png", "image/webp", "video/webm", "video/mp4",
+        "audio/webm", "audio/ogg", "audio/mpeg", "audio/mp3", "audio/mp4", "audio/m4a", "audio/x-m4a",
+        "audio/wav", "audio/x-wav", "audio/aac", "audio/flac"
+    };
+
+    internal static string CloudContributionFileName(string? raw)
+    {
+        var name = Path.GetFileName((raw ?? string.Empty).Replace('\\', '/'));
+        name = new string(name.Where(c => !char.IsControl(c)).ToArray()).Trim();
+        if (name.Length == 0) return "contribution";
+        return name.Length <= 180 ? name : name[..180];
+    }
+
+    private static Guid CloudContributionRowId(Guid tenantId, Guid knowledgeId, string contributionId, string row) =>
+        new(SHA256.HashData(Encoding.UTF8.GetBytes(
+            $"cloud-share-contribution|{tenantId:N}|{knowledgeId:N}|{contributionId}|{row}")).AsSpan(0, 16));
 
     private static bool MatchesContributionId(string? platformData, string contributionId)
     {
@@ -271,7 +352,6 @@ public class CommentService : ICommentService
     /// <summary>
     /// Delete a comment and cascade to replies. Controls whether attached files are preserved
     /// or permanently deleted via the <paramref name="deleteFiles"/> flag.
-    /// WorkGroupID: kc-fix-attach-delete-transcript-20260411-080000 — FEAT_CommentDeleteAttachmentChoice.
     /// </summary>
     /// <param name="deleteFiles">
     /// When false (default, safer): junction rows are hard-deleted but the FileRecord and blob are preserved.

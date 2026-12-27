@@ -5,23 +5,27 @@ description: "Research, search, ask questions, and browse vaults across a self-h
 
 # Knowz Vault Research (Self-Hosted)
 
-Use this playbook to query vaults accurately, scope searches cleanly, and treat retrieved knowledge with proper freshness and safety discipline.
+**Protect credentials before continuing.** Never send secret values, private keys, passphrases
+or sensitive messages to Knowledge, search, model tools, logs or an offline queue. Have the
+owner use encrypted **Secrets** privately. Resume only with sanitized text and an authorized
+reference. Never expand a reference to plaintext.
+
+Use this playbook to query Knowz vaults accurately, scope searches cleanly, and treat retrieved knowledge with proper freshness and safety discipline.
 
 ## Coexistence With Local Knowz Tooling
 
 - If the user has a local project `knowz-vaults.md` file, read it first to get vault IDs and routing rules before calling `list_vaults`.
 - If a local Knowz plugin or CLI is installed and the user explicitly invokes local setup, offline queueing, or local indexing workflows, defer those local workflows to the local plugin or CLI.
-- Call the bare Knowz MCP tool names provided by the active Knowz connection (do not assume the server alias is literally `knowz`).
+- Call the bare Knowz MCP tool names provided by the active Knowz connection (do not assume the server alias is literally `knowz`; a user may connect multiple Knowz servers under custom names).
 
 ## Workflow
 
 ### 1. Establish Vault Scope First
 
-Never query across all vaults blindly when the task belongs to a specific project or domain — unscoped queries blend unrelated projects.
-
-1. Check `knowz-vaults.md` in the workspace if accessible, OR call `list_vaults(includeStats: true)` to discover available vaults and their IDs/descriptions.
-2. Match the user's question to the relevant vault(s).
-3. Pass `vaultId` on every scoped search, Q&A, or browse call.
+1. Honor explicit identity and vault restrictions, trusted project routing, privacy, offline and agent consent settings. Never switch account or bypass a denial, private miss or unavailable index through MCP. If policy is unclear, clarify first.
+2. For authorized general or cross-product research without a project binding, call `search_knowledge` directly with short, non-sensitive terms and no `vaultId`. No setup or vault list is required. The active tenant's accessible scope may be narrowed by server defaults or a sandbox. Never send source code or private prompts without permission.
+3. For a single vault use its ID (self-hosted Q&A requires an ID for scoped answers). Pass `vaultId` and `includeChildVaults: false`. Use only matching routes, parallelize independent reads where useful, and focus follow-ups on the source vaults. Use `list_vaults` only to resolve unknown IDs or browse. Verify scope on returned items. Read permission never grants write access.
+4. Report when Knowz contributed, including scope, source vaults, count and latency when useful. Zero matches can warrant rephrasing within scope. For expired access ask the user to reconnect the same account, for denial request access, and for network errors check connectivity.
 
 ### 2. Pick the Right Read Tool
 

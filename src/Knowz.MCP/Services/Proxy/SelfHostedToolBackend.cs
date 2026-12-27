@@ -1,8 +1,10 @@
 using System.Collections.Concurrent;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Web;
 using Knowz.MCP.Config;
+using Knowz.MCP.Middleware;
 
 namespace Knowz.MCP.Services.Proxy;
 
@@ -33,10 +35,10 @@ public class SelfHostedToolBackend : IToolBackend
             new[] { "id" }, null, null),
 
         ["list_topics"] = new(HttpMethod.Get, "/api/v1/topics", null,
-            new[] { "limit" }, null),
+            new[] { "limit", "vaultId" }, null),
 
         ["get_topic_details"] = new(HttpMethod.Get, "/api/v1/topics/{id}",
-            new[] { "id" }, null, null),
+            new[] { "id" }, new[] { "vaultId" }, null),
 
         ["list_vaults"] = new(HttpMethod.Get, "/api/v1/vaults", null,
             new[] { "includeStats", "includeSharedVaults" }, null),
@@ -47,11 +49,12 @@ public class SelfHostedToolBackend : IToolBackend
             new Dictionary<string, string> { ["includeChildVaults"] = "includeChildren" }),
 
         ["find_entities"] = new(HttpMethod.Get, "/api/v1/entities", null,
-            new[] { "entityType", "query", "limit" },
+            new[] { "entityType", "query", "limit", "vaultId" },
             new Dictionary<string, string> { ["entityType"] = "type", ["query"] = "q" }),
 
         ["ask_question"] = new(HttpMethod.Post, "/api/v1/ask", null, null,
-            null, new[] { "question", "vaultId", "researchMode", "includeSharedVaults" }),
+            new Dictionary<string, string> { ["includeChildVaults"] = "includeDescendants" },
+            new[] { "question", "vaultId", "researchMode", "includeSharedVaults", "includeChildVaults", "includeDescendants" }),
 
         ["create_knowledge"] = new(HttpMethod.Post, "/api/v1/knowledge", null, null,
             new Dictionary<string, string> { ["knowledgeType"] = "type" },
@@ -71,7 +74,8 @@ public class SelfHostedToolBackend : IToolBackend
         // question got a tenant-wide total (the wrong-answer defect). It is a special-case branch
         // over GET /api/v1/knowledge?pageSize=1 reading totalItems. Spec: MCP_SelfHostedToolContract R10.
 
-        ["get_statistics"] = new(HttpMethod.Get, "/api/v1/knowledge/stats", null, null, null),
+        ["get_statistics"] = new(HttpMethod.Get, "/api/v1/knowledge/stats", null,
+            new[] { "vaultId" }, null),
 
         ["list_knowledge_items"] = new(HttpMethod.Get, "/api/v1/knowledge", null,
             // "vaultId" is forwarded so list_matching_items(vaultId) keeps its vault scope (R11).
@@ -84,11 +88,11 @@ public class SelfHostedToolBackend : IToolBackend
             }),
 
         ["search_by_file_pattern"] = new(HttpMethod.Get, "/api/v1/knowledge", null,
-            new[] { "pattern", "limit" },
+            new[] { "pattern", "limit", "vaultId" },
             new Dictionary<string, string> { ["pattern"] = "fileName", ["limit"] = "pageSize" }),
 
         ["search_by_title_pattern"] = new(HttpMethod.Get, "/api/v1/knowledge", null,
-            new[] { "pattern", "limit" },
+            new[] { "pattern", "limit", "vaultId" },
             new Dictionary<string, string> { ["pattern"] = "title", ["limit"] = "pageSize" }),
 
         ["add_comment"] = new(HttpMethod.Post, "/api/v1/knowledge/{knowledgeItemId}/comments",
@@ -150,7 +154,7 @@ public class SelfHostedToolBackend : IToolBackend
             templates[toolName] = new[] { mapping.PathTemplate };
 
         templates["bulk_get_knowledge_items"] = new[] { "/api/v1/knowledge/{id}" };
-        templates["attach_files"] = new[] { "/api/v1/knowledge/{knowledgeId}/attachments" };
+        templates["attach_files"] = new[] { "/api/v1/knowledge/{id}", "/api/v1/files/{id}", "/api/v1/knowledge/{knowledgeId}/attachments" };
         templates["upload_file"] = new[] { "/api/v1/files/upload", "/api/v1/knowledge/{knowledgeId}/attachments" };
         templates["count_knowledge"] = new[] { "/api/v1/knowledge" };
         templates["list_matching_items"] = new[] { "/api/v1/knowledge", "/api/v1/search" };
@@ -189,10 +193,23 @@ public class SelfHostedToolBackend : IToolBackend
             });
         }
 
+        // Central ?vaultId= sandbox enforcement for self-hosted mode (B4-05).
+        var (sandboxVaultId, effectiveArgs, sandboxError) = ValidateAndPrepareSandbox(toolName, arguments);
+        if (sandboxError != null)
+            return sandboxError;
+
+        // The REST endpoint accepts only vault IDs. Dropping a requested name would widen the query.
+        if (toolName == "ask_question" && effectiveArgs.ContainsKey("vaultName"))
+            return JsonSerializer.Serialize(new
+            {
+                error = "Resolve the vault name and pass vaultId for self-hosted Q&A.",
+                code = "invalid_arguments"
+            });
+
         // The standalone API has a separate enrichment engine and cannot honor stage selection.
         // Reject before saving rather than silently running the LLM work the caller disabled.
         if (toolName is "create_knowledge" or "update_knowledge"
-            && arguments.TryGetValue("enrichment", out var enrichment)
+            && effectiveArgs.TryGetValue("enrichment", out var enrichment)
             && (enrichment is false || enrichment is JsonElement { ValueKind: JsonValueKind.False }))
         {
             return JsonSerializer.Serialize(new
@@ -206,22 +223,22 @@ public class SelfHostedToolBackend : IToolBackend
 
         // Handle special-case tools that require custom logic (SpecialCaseToolNames mirrors this chain)
         if (toolName == "bulk_get_knowledge_items")
-            return await ExecuteBulkGetAsync(arguments, cancellationToken);
+            return await ExecuteBulkGetAsync(effectiveArgs, sandboxVaultId, cancellationToken);
 
         if (toolName == "attach_files")
-            return await ExecuteAttachFilesAsync(arguments, cancellationToken);
+            return await ExecuteAttachFilesAsync(effectiveArgs, sandboxVaultId, cancellationToken);
 
         if (toolName == "upload_file")
-            return await ExecuteUploadFileAsync(arguments, cancellationToken);
+            return await ExecuteUploadFileAsync(effectiveArgs, sandboxVaultId, cancellationToken);
 
         if (toolName == "count_knowledge")
-            return await ExecuteCountKnowledgeAsync(arguments, cancellationToken);
+            return await ExecuteCountKnowledgeAsync(effectiveArgs, sandboxVaultId, cancellationToken);
 
         if (toolName == "list_matching_items")
         {
             return await ExecuteToolAsync(
-                arguments.ContainsKey("query") ? "advanced_search" : "list_knowledge_items",
-                arguments,
+                effectiveArgs.ContainsKey("query") ? "advanced_search" : "list_knowledge_items",
+                effectiveArgs,
                 cancellationToken);
         }
 
@@ -237,6 +254,17 @@ public class SelfHostedToolBackend : IToolBackend
             ?? throw new InvalidOperationException("Knowz:BaseUrl is not configured");
 
         var client = _httpClientFactory.CreateClient("McpApiClient");
+        if (sandboxVaultId.HasValue && TryGetPreflightKnowledgeItemId(toolName, effectiveArgs, out var preflightItemId, out var requireAllVaults))
+        {
+            if (string.IsNullOrWhiteSpace(preflightItemId)
+                || !await VerifyKnowledgeItemInSandboxAsync(client, baseUrl.TrimEnd('/'), apiKey, preflightItemId, sandboxVaultId.Value, cancellationToken, requireAllVaults))
+            {
+                return SandboxViolation(
+                    "Requested knowledge item is outside the sandboxed vault scope.",
+                    sandboxVaultId.Value);
+            }
+        }
+
         using var searchLease = IsSearchTool(toolName)
             ? await TryAcquireSearchLeaseAsync(apiKey, cancellationToken)
             : null;
@@ -262,7 +290,7 @@ public class SelfHostedToolBackend : IToolBackend
         {
             foreach (var param in mapping.PathParams)
             {
-                if (arguments.TryGetValue(param, out var value))
+                if (effectiveArgs.TryGetValue(param, out var value))
                     path = path.Replace($"{{{param}}}", Uri.EscapeDataString(value?.ToString() ?? ""));
             }
         }
@@ -275,7 +303,7 @@ public class SelfHostedToolBackend : IToolBackend
             var queryParts = new List<string>();
             foreach (var param in mapping.QueryParams)
             {
-                if (arguments.TryGetValue(param, out var value) && value != null)
+                if (effectiveArgs.TryGetValue(param, out var value) && value != null)
                 {
                     var queryName = mapping.ArgRenames?.GetValueOrDefault(param) ?? param;
                     var stringValue = value is JsonElement je ? je.ToString() : value.ToString();
@@ -288,7 +316,7 @@ public class SelfHostedToolBackend : IToolBackend
         }
 
         var request = new HttpRequestMessage(mapping.Method, url);
-        request.Headers.Add("X-Api-Key", apiKey);
+        ApplyCommonHeaders(request, apiKey, sandboxVaultId);
 
         // Build JSON body for POST/PUT requests
         if (mapping.Method != HttpMethod.Get && mapping.BodyParams != null)
@@ -296,7 +324,7 @@ public class SelfHostedToolBackend : IToolBackend
             var body = new Dictionary<string, object>();
             foreach (var param in mapping.BodyParams)
             {
-                if (arguments.TryGetValue(param, out var value) && value != null)
+                if (effectiveArgs.TryGetValue(param, out var value) && value != null)
                 {
                     var bodyName = mapping.ArgRenames?.GetValueOrDefault(param) ?? param;
                     body[bodyName] = value;
@@ -308,8 +336,8 @@ public class SelfHostedToolBackend : IToolBackend
                 "application/json");
         }
 
-        _logger.LogInformation("SelfHostedToolBackend: {Method} {Url} for tool {ToolName}",
-            mapping.Method, url, toolName);
+        _logger.LogInformation("SelfHostedToolBackend: {Method} {Route} for tool {ToolName}",
+            mapping.Method, mapping.PathTemplate, toolName);
 
         try
         {
@@ -333,6 +361,22 @@ public class SelfHostedToolBackend : IToolBackend
                     retryAfterSeconds,
                     details = responseBody
                 });
+            }
+
+            if (sandboxVaultId.HasValue)
+            {
+                if (toolName == "list_vaults")
+                    return FilterListVaultsResponseForSandbox(responseBody, sandboxVaultId.Value);
+
+                if (toolName == "get_knowledge_item")
+                {
+                    if (!TrySanitizeKnowledgeItemForSandbox(responseBody, sandboxVaultId.Value, out var sanitized))
+                        return SandboxViolation("Requested knowledge item is outside the sandboxed vault scope.", sandboxVaultId.Value);
+                    return sanitized;
+                }
+
+                if (toolName == "get_topic_details")
+                    return FilterTopicDetailsResponseForSandbox(responseBody, sandboxVaultId.Value);
             }
 
             return string.IsNullOrWhiteSpace(responseBody) ? "{}" : responseBody;
@@ -398,6 +442,7 @@ public class SelfHostedToolBackend : IToolBackend
 
     private async Task<string> ExecuteBulkGetAsync(
         Dictionary<string, object> arguments,
+        Guid? sandboxVaultId,
         CancellationToken cancellationToken)
     {
         var context = _httpContextAccessor.HttpContext
@@ -440,14 +485,31 @@ public class SelfHostedToolBackend : IToolBackend
             {
                 var request = new HttpRequestMessage(HttpMethod.Get,
                     $"{baseUrl}/api/v1/knowledge/{Uri.EscapeDataString(id)}");
-                request.Headers.Add("X-Api-Key", apiKey);
+                ApplyCommonHeaders(request, apiKey, sandboxVaultId);
 
                 try
                 {
                     var response = await client.SendAsync(request, cancellationToken);
                     var body = await response.Content.ReadAsStringAsync(cancellationToken);
                     if (response.IsSuccessStatusCode && !string.IsNullOrWhiteSpace(body))
+                    {
+                        if (sandboxVaultId.HasValue)
+                        {
+                            if (!TrySanitizeKnowledgeItemForSandbox(body, sandboxVaultId.Value, out var sanitized))
+                            {
+                                return (object)new
+                                {
+                                    id,
+                                    error = "Requested knowledge item is outside the sandboxed vault scope.",
+                                    code = "sandbox_vault_violation"
+                                };
+                            }
+
+                            return JsonSerializer.Deserialize<object>(sanitized);
+                        }
+
                         return JsonSerializer.Deserialize<object>(body);
+                    }
                     return (object)new { id, error = $"HTTP {(int)response.StatusCode}" };
                 }
                 catch (Exception ex)
@@ -465,6 +527,7 @@ public class SelfHostedToolBackend : IToolBackend
 
     private async Task<string> ExecuteUploadFileAsync(
         Dictionary<string, object> arguments,
+        Guid? sandboxVaultId,
         CancellationToken cancellationToken)
     {
         var fileName = GetStringArgument(arguments, "fileName");
@@ -539,6 +602,12 @@ public class SelfHostedToolBackend : IToolBackend
             ?? throw new InvalidOperationException("Knowz:BaseUrl is not configured")).TrimEnd('/');
         var client = _httpClientFactory.CreateClient("McpApiClient");
 
+        if (sandboxVaultId.HasValue && target == "knowledge")
+        {
+            if (!await VerifyKnowledgeItemInSandboxAsync(client, baseUrl, apiKey, targetId!, sandboxVaultId.Value, cancellationToken, requireAllVaults: true))
+                return SandboxViolation("Requested knowledge item is outside the sandboxed vault scope.", sandboxVaultId.Value);
+        }
+
         // MCP_SelfHostedUploadBackend R5-SH: the self-hosted API has exactly ONE upload route —
         // multipart POST /api/v1/files/upload, whose minimal-API handler binds `IFormFile file` BY
         // NAME. The chunked initialize -> streaming -> complete trio this branch used to call has
@@ -550,7 +619,7 @@ public class SelfHostedToolBackend : IToolBackend
         uploadContent.Add(fileContent, "file", fileName);
 
         using var uploadRequest = new HttpRequestMessage(HttpMethod.Post, $"{baseUrl}/api/v1/files/upload");
-        uploadRequest.Headers.Add("X-Api-Key", apiKey);
+        ApplyCommonHeaders(uploadRequest, apiKey, sandboxVaultId);
         uploadRequest.Content = uploadContent;
 
         using var uploadResponse = await client.SendAsync(uploadRequest, cancellationToken);
@@ -586,7 +655,8 @@ public class SelfHostedToolBackend : IToolBackend
                 HttpMethod.Post,
                 $"{baseUrl}/api/v1/knowledge/{Uri.EscapeDataString(targetId!)}/attachments",
                 apiKey,
-                attachBody);
+                attachBody,
+                sandboxVaultId);
             using var attachResponse = await client.SendAsync(attachRequest, cancellationToken);
             var attachResponseBody = await attachResponse.Content.ReadAsStringAsync(cancellationToken);
             if (attachResponse.IsSuccessStatusCode)
@@ -702,6 +772,7 @@ public class SelfHostedToolBackend : IToolBackend
     /// </summary>
     private async Task<string> ExecuteCountKnowledgeAsync(
         Dictionary<string, object> arguments,
+        Guid? sandboxVaultId,
         CancellationToken cancellationToken)
     {
         var context = _httpContextAccessor.HttpContext
@@ -738,7 +809,7 @@ public class SelfHostedToolBackend : IToolBackend
 
         var url = $"{baseUrl}/api/v1/knowledge?{string.Join("&", queryParts)}";
         using var request = new HttpRequestMessage(HttpMethod.Get, url);
-        request.Headers.Add("X-Api-Key", apiKey);
+        ApplyCommonHeaders(request, apiKey, sandboxVaultId);
 
         var client = _httpClientFactory.CreateClient("McpApiClient");
         using var response = await client.SendAsync(request, cancellationToken);
@@ -767,16 +838,485 @@ public class SelfHostedToolBackend : IToolBackend
     // R12 is inert on self-hosted: a single-call multipart upload has no session to release, so
     // the best-effort DELETE /api/v1/files/upload/{uploadId} cleanup has no counterpart here.
 
-    private static HttpRequestMessage CreateJsonRequest(
+    private void ApplyCommonHeaders(HttpRequestMessage request, string apiKey, Guid? sandboxVaultId)
+    {
+        request.Headers.Add("X-Api-Key", apiKey);
+        if (sandboxVaultId.HasValue)
+        {
+            request.Headers.TryAddWithoutValidation(
+                McpApiProxyService.SandboxVaultIdHeaderName,
+                sandboxVaultId.Value.ToString("D"));
+
+            var serviceKey = _configuration["MCP:ServiceKey"];
+            if (!string.IsNullOrWhiteSpace(serviceKey))
+            {
+                request.Headers.TryAddWithoutValidation("X-Service-Key", serviceKey);
+            }
+        }
+    }
+
+    private HttpRequestMessage CreateJsonRequest(
         HttpMethod method,
         string url,
         string apiKey,
-        object body)
+        object body,
+        Guid? sandboxVaultId = null)
     {
         var request = new HttpRequestMessage(method, url);
-        request.Headers.Add("X-Api-Key", apiKey);
+        ApplyCommonHeaders(request, apiKey, sandboxVaultId);
         request.Content = new StringContent(JsonSerializer.Serialize(body), Encoding.UTF8, "application/json");
         return request;
+    }
+
+    private static string SandboxViolation(string message, Guid pinnedVaultId) =>
+        JsonSerializer.Serialize(new
+        {
+            success = false,
+            error = message,
+            code = "sandbox_vault_violation",
+            sandboxVaultId = pinnedVaultId
+        });
+
+    private static bool HasCaseCollidingKeys(Dictionary<string, object> arguments)
+    {
+        if (arguments.Count <= 1 || arguments.Comparer.Equals(StringComparer.OrdinalIgnoreCase))
+            return false;
+
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var key in arguments.Keys)
+        {
+            if (!seen.Add(key))
+                return true;
+        }
+
+        return false;
+    }
+
+    private (Guid? SandboxVaultId, Dictionary<string, object> Arguments, string? ErrorJson) ValidateAndPrepareSandbox(
+        string toolName,
+        Dictionary<string, object> arguments)
+    {
+        var rawSandbox = _httpContextAccessor.HttpContext?.GetSandboxVaultId();
+        if (string.IsNullOrWhiteSpace(rawSandbox))
+            return (null, arguments, null);
+
+        if (!Guid.TryParse(rawSandbox.Trim(), out var sandboxVaultId) || sandboxVaultId == Guid.Empty)
+        {
+            return (null, arguments, SandboxViolation("Invalid sandboxed vault scope.", Guid.Empty));
+        }
+
+        if (HasCaseCollidingKeys(arguments))
+        {
+            return (sandboxVaultId, arguments, SandboxViolation(
+                "Duplicate arguments differing only by case are not permitted on a vault-sandboxed MCP connection.",
+                sandboxVaultId));
+        }
+
+        var normalized = new Dictionary<string, object>(arguments.Count, StringComparer.OrdinalIgnoreCase);
+        foreach (var kvp in arguments)
+        {
+            normalized[kvp.Key] = kvp.Value;
+        }
+
+        foreach (var key in new[] { "vaultId", "parentVaultId", "targetVaultId", "destinationVaultId" })
+        {
+            var rawVal = GetStringArgument(normalized, key);
+            if (string.IsNullOrWhiteSpace(rawVal))
+                continue;
+
+            if (!Guid.TryParse(rawVal.Trim(), out var parsed) || parsed == Guid.Empty || parsed != sandboxVaultId)
+            {
+                return (sandboxVaultId, normalized, SandboxViolation(
+                    $"Argument '{key}' ('{rawVal}') is outside the sandboxed vault scope ({sandboxVaultId:D}).",
+                    sandboxVaultId));
+            }
+        }
+
+        if (toolName == "create_inbox_item")
+        {
+            return (sandboxVaultId, normalized, SandboxViolation(
+                "create_inbox_item is not permitted on a vault-sandboxed MCP connection.",
+                sandboxVaultId));
+        }
+
+        if (toolName == "create_vault")
+        {
+            var parentRaw = GetStringArgument(normalized, "parentVaultId");
+            if (string.IsNullOrWhiteSpace(parentRaw))
+            {
+                return (sandboxVaultId, normalized, SandboxViolation(
+                    $"create_vault requires parentVaultId matching the sandboxed vault ({sandboxVaultId:D}).",
+                    sandboxVaultId));
+            }
+        }
+
+        if (toolName == "upload_file")
+        {
+            var target = GetStringArgument(normalized, "target")?.Trim().ToLowerInvariant();
+            if (target is "inbox" or "standalone")
+            {
+                return (sandboxVaultId, normalized, SandboxViolation(
+                    $"upload_file target '{target}' is not permitted on a vault-sandboxed MCP connection.",
+                    sandboxVaultId));
+            }
+
+            if (target == "new-knowledge")
+            {
+                normalized["vaultId"] = sandboxVaultId.ToString("D");
+            }
+        }
+
+        if (toolName == "attach_files")
+        {
+            var targetType = GetStringArgument(normalized, "targetType")?.Trim();
+            if (string.Equals(targetType, "inbox", StringComparison.OrdinalIgnoreCase))
+            {
+                return (sandboxVaultId, normalized, SandboxViolation(
+                    "Attaching files to inbox is not permitted on a vault-sandboxed MCP connection.",
+                    sandboxVaultId));
+            }
+        }
+
+        var sandboxStr = sandboxVaultId.ToString("D");
+        if (toolName is "search_knowledge" or "advanced_search" or "list_knowledge_items"
+            or "create_knowledge" or "list_topics" or "get_topic_details" or "get_statistics"
+            or "count_knowledge" or "search_by_file_pattern" or "search_by_title_pattern"
+            or "ask_question" or "list_vault_contents" or "find_entities")
+        {
+            normalized["vaultId"] = sandboxStr;
+        }
+
+        if (toolName is "search_knowledge" or "advanced_search" or "list_vault_contents")
+        {
+            normalized["includeChildVaults"] = false;
+        }
+
+        if (toolName == "ask_question")
+        {
+            normalized["includeDescendants"] = false;
+        }
+
+        if (toolName is "search_knowledge" or "advanced_search" or "list_vaults" or "ask_question")
+        {
+            normalized["includeSharedVaults"] = false;
+        }
+
+        return (sandboxVaultId, normalized, null);
+    }
+
+    private static bool TryGetPreflightKnowledgeItemId(
+        string toolName,
+        Dictionary<string, object> arguments,
+        out string? itemId,
+        out bool requireAllVaults)
+    {
+        var (paramName, isWrite) = toolName switch
+        {
+            "update_knowledge" => ("id", true),
+            "amend_knowledge" => ("id", true),
+            "add_comment" => ("knowledgeItemId", true),
+            "list_comments" => ("knowledgeItemId", false),
+            "get_version_history" => ("knowledgeId", false),
+            _ => ((string?)null, false)
+        };
+
+        if (paramName is null)
+        {
+            itemId = null;
+            requireAllVaults = false;
+            return false;
+        }
+
+        itemId = GetStringArgument(arguments, paramName);
+        requireAllVaults = isWrite;
+        return true;
+    }
+
+    private async Task<bool> VerifyKnowledgeItemInSandboxAsync(
+        HttpClient client,
+        string baseUrl,
+        string apiKey,
+        string itemId,
+        Guid sandboxVaultId,
+        CancellationToken cancellationToken,
+        bool requireAllVaults = false)
+    {
+        using var verifyRequest = new HttpRequestMessage(
+            HttpMethod.Get,
+            $"{baseUrl}/api/v1/knowledge/{Uri.EscapeDataString(itemId)}");
+        ApplyCommonHeaders(verifyRequest, apiKey, sandboxVaultId);
+
+        try
+        {
+            using var response = await client.SendAsync(verifyRequest, cancellationToken);
+            if (!response.IsSuccessStatusCode)
+                return false;
+
+            var body = await response.Content.ReadAsStringAsync(cancellationToken);
+            return TrySanitizeKnowledgeItemForSandbox(body, sandboxVaultId, out _, requireAllVaults);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private async Task<bool> VerifyFileRecordInSandboxAsync(
+        HttpClient client,
+        string baseUrl,
+        string apiKey,
+        string fileRecordId,
+        Guid sandboxVaultId,
+        CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(fileRecordId) || !Guid.TryParse(fileRecordId.Trim(), out var parsedId) || parsedId == Guid.Empty)
+            return false;
+
+        using var verifyRequest = new HttpRequestMessage(
+            HttpMethod.Get,
+            $"{baseUrl}/api/v1/files/{Uri.EscapeDataString(parsedId.ToString("D"))}");
+        ApplyCommonHeaders(verifyRequest, apiKey, sandboxVaultId);
+
+        try
+        {
+            using var response = await client.SendAsync(verifyRequest, cancellationToken);
+            if (!response.IsSuccessStatusCode)
+                return false;
+
+            var body = await response.Content.ReadAsStringAsync(cancellationToken);
+            if (string.IsNullOrWhiteSpace(body))
+                return false;
+
+            var node = JsonNode.Parse(body);
+            if (node is not JsonObject obj)
+                return false;
+
+            if (TryGetPropertyCaseInsensitive(obj, "vaultId", out _, out var vaultNode) && vaultNode is not null)
+            {
+                return TryReadGuidProperty(obj, "vaultId", out var fileVaultId) && fileVaultId == sandboxVaultId;
+            }
+
+            // No vaultId is permitted ONLY for an unattached caller upload (no knowledgeId and no foreign vault links);
+            // GET /api/v1/files/{id} has already verified caller staging custody via OrdinaryFileScope.
+            if (TryGetPropertyCaseInsensitive(obj, "knowledgeId", out _, out var knowledgeNode) && knowledgeNode is not null)
+                return false;
+
+            if (TryGetPropertyCaseInsensitive(obj, "vaults", out _, out var vaultsNode) && vaultsNode is JsonArray vaultsArray && vaultsArray.Count > 0)
+            {
+                return vaultsArray.All(entry => entry is JsonObject vObj && TryReadGuidProperty(vObj, "id", out var vid) && vid == sandboxVaultId);
+            }
+
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static bool TrySanitizeKnowledgeItemForSandbox(
+        string responseBody,
+        Guid sandboxVaultId,
+        out string sanitizedJson,
+        bool requireAllVaults = false)
+    {
+        sanitizedJson = string.Empty;
+        if (string.IsNullOrWhiteSpace(responseBody))
+            return false;
+
+        try
+        {
+            var node = JsonNode.Parse(responseBody);
+            if (node is not JsonObject obj)
+                return false;
+
+            if (!IsJsonObjectInSandboxVault(obj, sandboxVaultId, requireAllVaults))
+                return false;
+
+            // Strip any foreign vault entries from multi-vault projections before returning.
+            if (TryGetPropertyCaseInsensitive(obj, "vaults", out var vaultsKey, out var vaultsNode)
+                && vaultsNode is JsonArray vaultsArray)
+            {
+                var filtered = new JsonArray();
+                foreach (var entry in vaultsArray)
+                {
+                    if (entry is JsonObject vObj && TryReadGuidProperty(vObj, "id", out var vid) && vid == sandboxVaultId)
+                    {
+                        filtered.Add(vObj.DeepClone());
+                    }
+                }
+                obj[vaultsKey!] = filtered;
+            }
+
+            sanitizedJson = obj.ToJsonString();
+            return true;
+        }
+        catch (JsonException)
+        {
+            return false;
+        }
+    }
+
+    private static bool IsJsonObjectInSandboxVault(JsonObject obj, Guid sandboxVaultId, bool requireAllVaults = false)
+    {
+        if (TryGetPropertyCaseInsensitive(obj, "vaults", out _, out var vaultsNode) && vaultsNode is JsonArray vaultsArray)
+        {
+            if (vaultsArray.Count == 0)
+                return false;
+
+            if (requireAllVaults)
+            {
+                return vaultsArray.All(entry =>
+                    entry is JsonObject vObj && TryReadGuidProperty(vObj, "id", out var vid) && vid == sandboxVaultId);
+            }
+
+            foreach (var entry in vaultsArray)
+            {
+                if (entry is JsonObject vObj && TryReadGuidProperty(vObj, "id", out var vid) && vid == sandboxVaultId)
+                    return true;
+            }
+            return false;
+        }
+
+        if (TryReadGuidProperty(obj, "vaultId", out var directVaultId))
+            return directVaultId == sandboxVaultId;
+
+        if (TryGetPropertyCaseInsensitive(obj, "vault", out _, out var vaultNode)
+            && vaultNode is JsonObject vaultObj
+            && TryReadGuidProperty(vaultObj, "id", out var nestedVaultId))
+        {
+            return nestedVaultId == sandboxVaultId;
+        }
+
+        // Fail closed when item carries no verifiable vault membership.
+        return false;
+    }
+
+    private static string FilterListVaultsResponseForSandbox(string responseBody, Guid sandboxVaultId)
+    {
+        try
+        {
+            var node = JsonNode.Parse(responseBody);
+            if (node is JsonObject obj && TryGetPropertyCaseInsensitive(obj, "vaults", out var vaultsKey, out var vaultsNode) && vaultsNode is JsonArray arr)
+            {
+                obj[vaultsKey!] = FilterVaultArray(arr, sandboxVaultId);
+                return obj.ToJsonString();
+            }
+
+            if (node is JsonArray rawArr)
+            {
+                return FilterVaultArray(rawArr, sandboxVaultId).ToJsonString();
+            }
+        }
+        catch (JsonException)
+        {
+            // Fall through to fail-closed empty list.
+        }
+
+        return JsonSerializer.Serialize(new { vaults = Array.Empty<object>() });
+    }
+
+    private static JsonArray FilterVaultArray(JsonArray arr, Guid sandboxVaultId)
+    {
+        var filtered = new JsonArray();
+        foreach (var entry in arr)
+        {
+            if (entry is not JsonObject vObj || !TryReadGuidProperty(vObj, "id", out var vid) || vid != sandboxVaultId)
+                continue;
+
+            var clone = (JsonObject)vObj.DeepClone();
+            if (TryGetPropertyCaseInsensitive(clone, "parentVaultId", out var parentKey, out _))
+                clone[parentKey!] = null;
+            if (TryGetPropertyCaseInsensitive(clone, "parentVaultName", out var parentNameKey, out _))
+                clone[parentNameKey!] = null;
+            if (TryGetPropertyCaseInsensitive(clone, "hasChildren", out var hasChildrenKey, out _))
+                clone[hasChildrenKey!] = false;
+            filtered.Add(clone);
+        }
+
+        return filtered;
+    }
+
+    private static string FilterTopicDetailsResponseForSandbox(string responseBody, Guid sandboxVaultId)
+    {
+        try
+        {
+            var node = JsonNode.Parse(responseBody);
+            if (node is not JsonObject obj)
+                return SandboxViolation("Requested topic is outside the sandboxed vault scope.", sandboxVaultId);
+
+            var hasTopicVaultId = TryReadGuidProperty(obj, "vaultId", out var topicVaultId);
+            if (hasTopicVaultId && topicVaultId != sandboxVaultId)
+                return SandboxViolation("Requested topic is outside the sandboxed vault scope.", sandboxVaultId);
+
+            string? itemsKey = null;
+            JsonArray? itemsArr = null;
+            if (TryGetPropertyCaseInsensitive(obj, "knowledgeItems", out var kiKey, out var kiNode) && kiNode is JsonArray kiArr)
+            {
+                itemsKey = kiKey;
+                itemsArr = kiArr;
+            }
+            else if (TryGetPropertyCaseInsensitive(obj, "items", out var itKey, out var itNode) && itNode is JsonArray itArr)
+            {
+                itemsKey = itKey;
+                itemsArr = itArr;
+            }
+
+            if (itemsArr is null || itemsKey is null)
+            {
+                return hasTopicVaultId
+                    ? obj.ToJsonString()
+                    : SandboxViolation("Requested topic is outside the sandboxed vault scope.", sandboxVaultId);
+            }
+
+            var filtered = new JsonArray();
+            foreach (var entry in itemsArr)
+            {
+                if (entry is JsonObject itemObj && IsJsonObjectInSandboxVault(itemObj, sandboxVaultId))
+                    filtered.Add(itemObj.DeepClone());
+            }
+
+            if ((itemsArr.Count > 0 && filtered.Count == 0) || (filtered.Count == 0 && !hasTopicVaultId))
+                return SandboxViolation("Requested topic is outside the sandboxed vault scope.", sandboxVaultId);
+
+            obj[itemsKey] = filtered;
+            return obj.ToJsonString();
+        }
+        catch (JsonException)
+        {
+            return SandboxViolation("Requested topic is outside the sandboxed vault scope.", sandboxVaultId);
+        }
+    }
+
+    private static bool TryGetPropertyCaseInsensitive(
+        JsonObject obj,
+        string name,
+        out string? matchedKey,
+        out JsonNode? value)
+    {
+        foreach (var kvp in obj)
+        {
+            if (string.Equals(kvp.Key, name, StringComparison.OrdinalIgnoreCase))
+            {
+                matchedKey = kvp.Key;
+                value = kvp.Value;
+                return true;
+            }
+        }
+
+        matchedKey = null;
+        value = null;
+        return false;
+    }
+
+    private static bool TryReadGuidProperty(JsonObject obj, string name, out Guid parsed)
+    {
+        parsed = Guid.Empty;
+        if (!TryGetPropertyCaseInsensitive(obj, name, out _, out var node) || node is null)
+            return false;
+
+        var raw = node.GetValueKind() == JsonValueKind.String ? node.GetValue<string>() : node.ToJsonString().Trim('"');
+        return Guid.TryParse(raw, out parsed) && parsed != Guid.Empty;
     }
 
     private static string? GetStringArgument(Dictionary<string, object> arguments, string name)
@@ -887,6 +1427,7 @@ public class SelfHostedToolBackend : IToolBackend
 
     private async Task<string> ExecuteAttachFilesAsync(
         Dictionary<string, object> arguments,
+        Guid? sandboxVaultId,
         CancellationToken cancellationToken)
     {
         var context = _httpContextAccessor.HttpContext
@@ -930,6 +1471,27 @@ public class SelfHostedToolBackend : IToolBackend
             fileRecordIds = fileRecordIds.Take(100).ToList();
 
         var client = _httpClientFactory.CreateClient("McpApiClient");
+        if (sandboxVaultId.HasValue)
+        {
+            if (string.IsNullOrWhiteSpace(targetId)
+                || !await VerifyKnowledgeItemInSandboxAsync(client, baseUrl, apiKey, targetId, sandboxVaultId.Value, cancellationToken, requireAllVaults: true))
+            {
+                return SandboxViolation(
+                    "Requested knowledge item is outside the sandboxed vault scope.",
+                    sandboxVaultId.Value);
+            }
+
+            foreach (var fileRecordId in fileRecordIds)
+            {
+                if (!await VerifyFileRecordInSandboxAsync(client, baseUrl, apiKey, fileRecordId, sandboxVaultId.Value, cancellationToken))
+                {
+                    return SandboxViolation(
+                        "One or more requested files are outside the sandboxed vault scope.",
+                        sandboxVaultId.Value);
+                }
+            }
+        }
+
         var results = new List<object>();
         var errors = new List<object>();
         var attachedCount = 0;
@@ -940,7 +1502,7 @@ public class SelfHostedToolBackend : IToolBackend
             var body = JsonSerializer.Serialize(new { fileRecordId });
 
             var request = new HttpRequestMessage(HttpMethod.Post, url);
-            request.Headers.Add("X-Api-Key", apiKey);
+            ApplyCommonHeaders(request, apiKey, sandboxVaultId);
             request.Content = new StringContent(body, Encoding.UTF8, "application/json");
 
             try

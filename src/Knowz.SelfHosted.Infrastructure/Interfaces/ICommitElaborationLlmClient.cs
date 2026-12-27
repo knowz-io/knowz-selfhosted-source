@@ -21,8 +21,6 @@ namespace Knowz.SelfHosted.Infrastructure.Interfaces;
 /// (HTTP clients, external API calls). The Application-layer <c>GitCommitHistoryService</c>
 /// depends on this interface via its Infrastructure project reference.
 ///
-/// WorkGroupID: kc-feat-git-commit-knowledge-sync-20260410
-/// NodeID: SelfHostedCommitHistoryParity (NODE-4)
 /// </summary>
 public interface ICommitElaborationLlmClient
 {

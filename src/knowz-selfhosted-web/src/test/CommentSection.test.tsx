@@ -82,7 +82,6 @@ describe('CommentSection', () => {
     mockListComments.mockResolvedValue([])
     mockAddComment.mockResolvedValue(sampleComment)
     mockUpdateComment.mockResolvedValue({ ...sampleComment, body: 'Updated' })
-    // WorkGroupID: kc-fix-attach-delete-transcript-20260411-080000 —
     // deleteComment now returns a CommentDeleteResult envelope.
     mockDeleteComment.mockResolvedValue({
       filesPreserved: 0,
@@ -302,13 +301,11 @@ describe('CommentSection', () => {
     await user.click(screen.getByRole('button', { name: /confirm/i }))
 
     await waitFor(() => {
-      // WorkGroupID: kc-fix-attach-delete-transcript-20260411-080000 —
       // deleteComment signature now accepts a deleteFiles flag (defaults to false).
       expect(mockDeleteComment).toHaveBeenCalledWith('comment-1', false)
     })
   })
 
-  // WorkGroupID: kc-fix-attach-delete-transcript-20260411-080000 — VERIFY-15
   // Checkbox only renders when comment has >=1 attachment.
   it('Should_NotRenderDeleteFilesCheckbox_WhenCommentHasNoAttachments', async () => {
     const user = userEvent.setup()

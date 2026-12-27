@@ -18,12 +18,15 @@ using NSubstitute;
 namespace Knowz.SelfHosted.Tests;
 
 /// <summary>
-/// VERIFY-M1: authenticated User can open mothership connect (GET /connection is
-/// 404 empty-state, not 403). Admin extras remain available (Admin also 404).
+/// B4-R9-H3: PlatformConnection management requires an active, unrestricted, non-sandboxed Admin.
+/// Regular User callers receive 403 Forbidden; Admin callers continue to pass auth and hit
+/// self-point/service validation as expected.
 /// </summary>
 public class SyncConnectionAuthorizationTests : IAsyncLifetime
 {
     private static readonly Guid TestTenantId = Guid.Parse("00000000-0000-0000-0000-000000000001");
+    private static readonly Guid TestAdminUserId = Guid.Parse("00000000-0000-0000-0000-000000000011");
+    private static readonly Guid TestRegularUserId = Guid.Parse("00000000-0000-0000-0000-000000000012");
     private const string JwtSecret = "test-jwt-secret-must-be-at-least-32-characters-long!";
     private const string JwtIssuer = "knowz-selfhosted";
 
@@ -86,15 +89,28 @@ public class SyncConnectionAuthorizationTests : IAsyncLifetime
             });
     }
 
-    public Task InitializeAsync() => Task.CompletedTask;
+    public async Task InitializeAsync()
+    {
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<SelfHostedDbContext>();
+        db.Tenants.Add(new Knowz.Core.Entities.Tenant { Id = TestTenantId, Name = "Test Tenant", Slug = "sync-conn-test", IsActive = true });
+        db.Users.AddRange(
+            new Knowz.Core.Entities.User { Id = TestAdminUserId, TenantId = TestTenantId, Username = "test-admin", Role = Knowz.Core.Enums.UserRole.Admin, IsActive = true },
+            new Knowz.Core.Entities.User { Id = TestRegularUserId, TenantId = TestTenantId, Username = "test-user", Role = Knowz.Core.Enums.UserRole.User, IsActive = true });
+        db.UserTenantMemberships.AddRange(
+            new UserTenantMembership { TenantId = TestTenantId, UserId = TestAdminUserId, Role = Knowz.Core.Enums.UserRole.Admin, IsActive = true },
+            new UserTenantMembership { TenantId = TestTenantId, UserId = TestRegularUserId, Role = Knowz.Core.Enums.UserRole.User, IsActive = true });
+        db.UserPermissions.Add(new UserPermissions { TenantId = TestTenantId, UserId = TestAdminUserId, HasAllVaultsAccess = true, CanCreateVaults = true });
+        await db.SaveChangesAsync();
+    }
     public async Task DisposeAsync() => await _factory.DisposeAsync();
 
     [Fact]
-    public async Task GetConnection_UserRole_Returns404_Not403()
+    public async Task GetConnection_UserRole_Returns403Forbidden()
     {
         using var client = ClientFor("User");
         var response = await client.GetAsync("/api/v1/sync/connection");
-        Assert.Equal(HttpStatusCode.NotFound, response.StatusCode);
+        Assert.Equal(HttpStatusCode.Forbidden, response.StatusCode);
     }
 
     [Fact]
@@ -121,7 +137,7 @@ public class SyncConnectionAuthorizationTests : IAsyncLifetime
     [InlineData("POST", "/api/v1/sync/connection/test-candidate", "http://LOCALHOST:80/api/v1/")]
     public async Task ConnectionWriteOrCandidate_SelfPoint_Returns400BeforeServiceCall(string method, string path, string destination)
     {
-        using var client = ClientFor("User");
+        using var client = ClientFor("Admin");
         using var request = new HttpRequestMessage(new HttpMethod(method), path)
         {
             Content = JsonContent.Create(new { platformApiUrl = destination, apiKey = "kz_testtenant1234" })
@@ -144,7 +160,7 @@ public class SyncConnectionAuthorizationTests : IAsyncLifetime
             "kz_****1234", null, null, PlatformConnectionTestStatus.Untested, null, DateTime.UtcNow);
         _connectionService.GetAsync(Arg.Any<CancellationToken>()).Returns(dto);
         _connectionService.GetByIdAsync(connectionId, Arg.Any<CancellationToken>()).Returns(dto);
-        using var client = ClientFor("User");
+        using var client = ClientFor("Admin");
         var path = multiPeer ? $"/api/v1/sync/connections/{connectionId}/test" : "/api/v1/sync/connection/test";
 
         var response = await client.PostAsync(path, null);
@@ -163,7 +179,7 @@ public class SyncConnectionAuthorizationTests : IAsyncLifetime
         var result = new PlatformConnectionTestResult(PlatformConnectionTestStatus.Ok, null, Guid.NewGuid(), "1");
         _connectionService.TestCandidateAsync(destination, "kz_testtenant1234", Arg.Any<Guid?>(), Arg.Any<string?>(), Arg.Any<CancellationToken>())
             .Returns(result);
-        using var client = ClientFor("User");
+        using var client = ClientFor("Admin");
 
         var response = await client.PostAsJsonAsync("/api/v1/sync/connection/test-candidate",
             new { platformApiUrl = destination, apiKey = "kz_testtenant1234" });
@@ -176,8 +192,9 @@ public class SyncConnectionAuthorizationTests : IAsyncLifetime
     private HttpClient ClientFor(string role)
     {
         var client = _factory.CreateClient();
+        var userId = string.Equals(role, "Admin", StringComparison.OrdinalIgnoreCase) ? TestAdminUserId : TestRegularUserId;
         client.DefaultRequestHeaders.Authorization =
-            new AuthenticationHeaderValue("Bearer", BuildJwt(Guid.NewGuid(), TestTenantId, role));
+            new AuthenticationHeaderValue("Bearer", BuildJwt(userId, TestTenantId, role));
         return client;
     }
 

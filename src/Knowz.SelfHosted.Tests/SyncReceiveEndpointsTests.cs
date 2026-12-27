@@ -6,12 +6,18 @@ using System.Security.Claims;
 using System.Text;
 using System.Text.Json;
 using Knowz.Core.Entities;
+using Knowz.Core.Enums;
 using Knowz.Core.Interfaces;
 using Knowz.Core.Portability;
 using Knowz.Core.Schema;
 using Knowz.SelfHosted.API.Endpoints;
+using Knowz.SelfHosted.Application.Interfaces;
+using Knowz.SelfHosted.Application.Services;
 using Knowz.SelfHosted.Infrastructure.Data;
+using Knowz.SelfHosted.Infrastructure.Data.Entities;
+using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Mvc.Testing;
+using Microsoft.AspNetCore.TestHost;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.IdentityModel.Tokens;
@@ -101,6 +107,7 @@ public class SyncReceiveEndpointsTests : IAsyncLifetime
     {
         using var scope = _factory.Services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<SelfHostedDbContext>();
+        db.Tenants.Add(new Tenant { Id = TestTenantId, Name = "Sync Receive Test", Slug = "sync-receive-test", IsActive = true });
         db.Vaults.Add(new Vault { Id = VaultId, TenantId = TestTenantId, Name = "Receive Vault", Description = "peer target" });
         var t0 = new DateTime(2026, 9, 1, 0, 0, 0, DateTimeKind.Utc);
         db.KnowledgeItems.Add(new Knowledge { Id = Knowledge1, TenantId = TestTenantId, Title = "One", Content = "first", CreatedAt = t0, UpdatedAt = t0 });
@@ -162,9 +169,34 @@ public class SyncReceiveEndpointsTests : IAsyncLifetime
     [Fact]
     public async Task Schema_PrincipalWithoutUserId_Returns403_WithAuthRequirementHeader()
     {
+        // A JWT missing the sub claim is rejected at AuthenticationMiddleware (401) under live DB enforcement.
         using var client = ClientFor("User", includeSub: false);
-        var response = await client.GetAsync("/api/v1/sync/schema");
+        var jwtResponse = await client.GetAsync("/api/v1/sync/schema");
+        Assert.Equal(HttpStatusCode.Unauthorized, jwtResponse.StatusCode);
 
+        // Defense-in-depth: SyncReceiveEndpoints still emits 403 + AuthRequirementHeader if an authenticated
+        // non-JWT principal with User role reaches the endpoint without a userId claim.
+        var builder = WebApplication.CreateBuilder();
+        builder.WebHost.UseTestServer();
+        var tp = Substitute.For<ITenantProvider>();
+        tp.TenantId.Returns(TestTenantId);
+        builder.Services.AddSingleton(tp);
+        builder.Services.AddSingleton(_ => new DbContextOptionsBuilder<SelfHostedDbContext>().UseInMemoryDatabase($"sync-subless-{Guid.NewGuid():N}").Options);
+        builder.Services.AddScoped(sp => new SelfHostedDbContext(sp.GetRequiredService<DbContextOptions<SelfHostedDbContext>>(), tp));
+        builder.Services.AddSingleton(Substitute.For<IVaultAccessService>());
+        builder.Services.AddSingleton(Substitute.For<IVaultSyncOrchestrator>());
+        builder.Services.AddSingleton<VaultScopedExportService>(_ => throw new InvalidOperationException("Unused"));
+        await using var app = builder.Build();
+        app.Use(async (http, next) =>
+        {
+            http.User = new ClaimsPrincipal(new ClaimsIdentity([new Claim(ClaimTypes.Role, "User")], "Test"));
+            await next();
+        });
+        app.MapSyncReceiveEndpoints(app.MapGroup("/api/v1/sync"));
+        await app.StartAsync();
+
+        using var testClient = app.GetTestClient();
+        var response = await testClient.GetAsync("/api/v1/sync/schema");
         Assert.Equal(HttpStatusCode.Forbidden, response.StatusCode);
         Assert.Equal("user-api-key", response.Headers.GetValues(SyncReceiveEndpoints.AuthRequirementHeader).Single());
     }
@@ -372,9 +404,33 @@ public class SyncReceiveEndpointsTests : IAsyncLifetime
 
     private HttpClient ClientFor(string role, bool includeSub = true)
     {
+        var userId = Guid.NewGuid();
+        if (includeSub && Enum.TryParse<UserRole>(role, ignoreCase: true, out var parsedRole))
+        {
+            using var scope = _factory.Services.CreateScope();
+            var db = scope.ServiceProvider.GetRequiredService<SelfHostedDbContext>();
+            db.Users.Add(new User
+            {
+                Id = userId,
+                TenantId = TestTenantId,
+                Username = $"sync-{userId:N}",
+                PasswordHash = "unused",
+                Role = parsedRole,
+                IsActive = true
+            });
+            db.UserTenantMemberships.Add(new UserTenantMembership
+            {
+                UserId = userId,
+                TenantId = TestTenantId,
+                Role = parsedRole,
+                IsActive = true
+            });
+            db.SaveChanges();
+        }
+
         var client = _factory.CreateClient();
         client.DefaultRequestHeaders.Authorization =
-            new AuthenticationHeaderValue("Bearer", BuildJwt(Guid.NewGuid(), TestTenantId, role, includeSub));
+            new AuthenticationHeaderValue("Bearer", BuildJwt(userId, TestTenantId, role, includeSub));
         return client;
     }
 

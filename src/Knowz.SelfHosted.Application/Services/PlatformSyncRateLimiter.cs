@@ -14,7 +14,7 @@ using Microsoft.Extensions.Logging;
 /// - 100 items max per run
 ///
 /// TODO: migrate to PlatformSyncRun table after Node 4 lands. For MVP the selfhosted API is
-/// single-replica so in-memory is sufficient. See knowzcode/specs/PlatformSyncItemOps.md.
+/// single-replica so in-memory is sufficient. See docs/specs/PlatformSyncItemOps.md.
 /// </summary>
 public class PlatformSyncRateLimiter : IPlatformSyncRateLimiter
 {

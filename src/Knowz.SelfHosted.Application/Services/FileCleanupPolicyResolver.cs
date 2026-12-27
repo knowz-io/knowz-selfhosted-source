@@ -6,7 +6,6 @@ namespace Knowz.SelfHosted.Application.Services;
 /// Self-hosted file-cleanup behavior. Mirrors the platform enum semantics, but is a
 /// SELF-HOSTED-LOCAL declaration — it deliberately does NOT reference the platform
 /// <c>Knowz.Domain</c> enum (self-hosted is a separate solution).
-/// WorkGroupID: kc-feat-file-delete-orphan-policy-20260616-140729 — FEAT_SelfHostedFileCleanupPolicy (N6).
 /// </summary>
 public enum FileCleanupMode
 {

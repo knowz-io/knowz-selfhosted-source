@@ -11,8 +11,6 @@ namespace Knowz.SelfHosted.Application.Services.GitCommitHistory;
 /// child → parent, updates the parent's rolling-window content, and returns the newest SHA
 /// the caller should persist on <c>GitRepository.LastCommitHistorySyncSha</c>.
 ///
-/// WorkGroupID: kc-feat-git-commit-knowledge-sync-20260410
-/// NodeID: SelfHostedCommitHistoryParity (NODE-4)
 /// </summary>
 public interface IGitCommitHistoryService
 {

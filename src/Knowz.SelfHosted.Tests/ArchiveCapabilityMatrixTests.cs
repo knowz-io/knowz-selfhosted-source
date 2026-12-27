@@ -19,6 +19,7 @@ public sealed class ArchiveCapabilityMatrixTests
     {
         var tenant = Guid.NewGuid(); var actor = Guid.NewGuid(); var provider = Substitute.For<ITenantProvider>(); provider.TenantId.Returns(tenant);
         await using var db = new SelfHostedDbContext(new DbContextOptionsBuilder<SelfHostedDbContext>().UseInMemoryDatabase(Guid.NewGuid().ToString()).Options, provider);
+        db.Tenants.Add(new() { Id = tenant, Name = "Capabilities", Slug = "capabilities", IsActive = true });
         db.Users.Add(new() { Id = actor, TenantId = tenant, Username = "capability-reader", IsActive = true }); await db.SaveChangesAsync();
         var builder = WebApplication.CreateBuilder(); builder.WebHost.UseTestServer(); builder.Services.AddSingleton(db);
         await using var app = builder.Build();

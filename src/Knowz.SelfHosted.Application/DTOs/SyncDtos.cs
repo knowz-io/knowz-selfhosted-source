@@ -151,7 +151,7 @@ public class TriggerSyncRequest
 }
 
 // ----------------------------------------------------------------------------
-// Single-item sync (NodeID: PlatformSyncItemOps) — V-SEC-09, V-SEC-11, V-SEC-12
+// Single-item sync  — V-SEC-09, V-SEC-11, V-SEC-12
 // ----------------------------------------------------------------------------
 
 /// <summary>

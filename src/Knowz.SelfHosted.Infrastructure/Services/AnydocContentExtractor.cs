@@ -25,7 +25,6 @@ namespace Knowz.SelfHosted.Infrastructure.Services;
 /// (<c>FileExtractionResult.Declined = true</c>) so <see cref="CompositeContentExtractor"/> hands the
 /// file to the next extractor (Document Intelligence / native) instead of ending extraction (R5/R6).
 ///
-/// WorkGroupID: kc-feat-anydoc-portable-tools-20260913-152433 — NodeID SH_AnydocContentExtractor.
 /// </summary>
 public class AnydocContentExtractor : IFileContentExtractor
 {

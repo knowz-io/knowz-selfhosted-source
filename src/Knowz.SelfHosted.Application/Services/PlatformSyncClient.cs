@@ -201,7 +201,7 @@ public class PlatformSyncClient : IPlatformSyncClient
     private HttpClient CreateClient(VaultSyncLink link) =>
         _credentials.CreatePlatformHttpClient(link);
 
-    // --- Read-only browse proxy (NodeID: PlatformBrowsing) ---
+    // --- Read-only browse proxy
 
     public async Task<PlatformVaultListDto> ListPlatformVaultsAsync(
         string platformApiUrl, string apiKey, CancellationToken ct = default)

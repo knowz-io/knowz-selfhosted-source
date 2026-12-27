@@ -28,7 +28,7 @@ public static partial class EncryptedFileEndpoints
             using var document = StrictJson.Parse(body, 8 * 1024 * 1024);
             var write = document.RootElement.Deserialize<SealedFileWrite>(Json);
             if (write == null) return Results.BadRequest();
-            if (!await EncryptedGraphEndpoints.AuthorizedAsync(http, write.VaultId, db, access, true, ct)) return AuthorizationHelpers.Forbidden();
+            if (!await AuthorizeStagedFileTargetsAsync(http, write, db, access, ct)) return AuthorizationHelpers.Forbidden();
             var revision = http.Request.Headers.IfMatch.ToString(); var key = http.Request.Headers["Idempotency-Key"].ToString();
             if (revision.Length == 0 || key.Length == 0) return Results.Json(new { error = "If-Match and Idempotency-Key are required." }, statusCode: 428);
             return Result(await service.StageAsync(AuthorizationHelpers.GetCallerId(http)!.Value, write, revision, key, ct));
@@ -39,7 +39,10 @@ public static partial class EncryptedFileEndpoints
             if (revision.Length == 0 || digest.Length != 64) return Results.Json(new { error = "If-Match and ciphertext SHA256 are required." }, statusCode: 428);
             var stage = await db.ShSealedFileStages.AsNoTracking().SingleOrDefaultAsync(s => s.FileId == fileId && s.ActorId == actor && s.Revision == revision.Trim('"'), ct);
             if (stage == null) return Results.NotFound();
-            async Task<bool> Authorized(CancellationToken token) => await EncryptedGraphEndpoints.AuthorizedAsync(http, stage.VaultId, db, access, true, token);
+            var stagedWrite = JsonSerializer.Deserialize<SealedFileWrite>(stage.MetadataJson, Json);
+            async Task<bool> Authorized(CancellationToken token) => stagedWrite != null
+                ? await AuthorizeStagedFileTargetsAsync(http, stagedWrite, db, access, token)
+                : await EncryptedGraphEndpoints.AuthorizedAsync(http, stage.VaultId, db, access, true, token);
             if (!await Authorized(ct)) return AuthorizationHelpers.Forbidden();
             if (http.Request.ContentLength > EncryptedGraphProfile.MaxFileBytes) return Results.Json(new { error = "Encrypted file exceeds 64 MiB." }, statusCode: 413);
             var size = http.Features.Get<IHttpMaxRequestBodySizeFeature>(); if (size is { IsReadOnly: false }) size.MaxRequestBodySize = EncryptedGraphProfile.MaxFileBytes;
@@ -137,17 +140,44 @@ public static partial class EncryptedFileEndpoints
             if (!await db.KnowledgeItems.AnyAsync(k => k.Id == owner, ct)) return false;
             var vaults = await db.KnowledgeVaults.Where(v => v.KnowledgeId == owner).Select(v => v.VaultId).ToListAsync(ct);
             if (vaults.Count == 0) return false;
-            if (requireDelete)
-            {
-                foreach (var candidate in vaults) if (!await EncryptedGraphEndpoints.AuthorizedAsync(http, candidate, db, access, false, ct, requireDelete: true)) return false;
-            }
-            else
-            {
-                var allowed = false; foreach (var candidate in vaults) if (await EncryptedGraphEndpoints.AuthorizedAsync(http, candidate, db, access, true, ct)) { allowed = true; break; }
-                if (!allowed) return false;
-            }
+            // B4-R9-H4: Enforce .All owning-vault write/delete + sandbox authorization (never .Any on writes!).
+            foreach (var candidate in vaults)
+                if (!await EncryptedGraphEndpoints.AuthorizedAsync(http, candidate, db, access, !requireDelete, ct, requireDelete: requireDelete))
+                    return false;
         }
         return !attachments.Any(a => a.InboxId.HasValue); // Inbox ownership requires its separate live policy.
+    }
+    private static async Task<bool> AuthorizeStagedFileTargetsAsync(HttpContext http, SealedFileWrite write, SelfHostedDbContext db, IVaultAccessService access, CancellationToken ct)
+    {
+        if (!await EncryptedGraphEndpoints.AuthorizedAsync(http, write.VaultId, db, access, true, ct)) return false;
+        if (write.Record?.VaultId is Guid recordVault && recordVault != write.VaultId
+            && !await EncryptedGraphEndpoints.AuthorizedAsync(http, recordVault, db, access, true, ct)) return false;
+
+        var targetKnowledgeIds = new HashSet<Guid>();
+        if (write.Record?.KnowledgeId is Guid directKnowledge) targetKnowledgeIds.Add(directKnowledge);
+        var commentIds = new HashSet<Guid>();
+        foreach (var att in write.Attachments ?? [])
+        {
+            if (att.InboxId.HasValue) return false;
+            if (att.KnowledgeId.HasValue) targetKnowledgeIds.Add(att.KnowledgeId.Value);
+            if (att.CommentId.HasValue) commentIds.Add(att.CommentId.Value);
+        }
+        if (commentIds.Count > 0)
+        {
+            var sealedParents = await db.ShSealedComments.AsNoTracking().Where(c => commentIds.Contains(c.Id)).Select(c => new { c.Id, c.KnowledgeId }).ToListAsync(ct);
+            var plainParents = await db.Comments.AsNoTracking().Where(c => commentIds.Contains(c.Id)).Select(c => new { c.Id, c.KnowledgeId }).ToListAsync(ct);
+            if (sealedParents.Select(c => c.Id).Concat(plainParents.Select(c => c.Id)).Distinct().Count() != commentIds.Count) return false;
+            foreach (var k in sealedParents.Select(c => c.KnowledgeId).Concat(plainParents.Select(c => c.KnowledgeId))) targetKnowledgeIds.Add(k);
+        }
+        foreach (var knowledgeId in targetKnowledgeIds)
+        {
+            if (!await db.KnowledgeItems.AnyAsync(k => k.Id == knowledgeId, ct)) return false;
+            var vaults = await db.KnowledgeVaults.Where(v => v.KnowledgeId == knowledgeId).Select(v => v.VaultId).Distinct().ToListAsync(ct);
+            if (vaults.Count == 0) return false;
+            foreach (var v in vaults)
+                if (!await EncryptedGraphEndpoints.AuthorizedAsync(http, v, db, access, true, ct)) return false;
+        }
+        return true;
     }
     internal static IResult Result(SealedFileResult result) => result.Ok && result.Write != null
         ? Results.Json(new { id = result.Write.Record.Id, ownerId = result.Write.Record.Id, ownerKind = "file", vaultId = result.Write.VaultId, result.Revision, record = result.Write.Record, payloadKeyReferences = result.Write.PayloadKeyReferences, result.Staged }, statusCode: result.Status)

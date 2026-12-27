@@ -20,7 +20,6 @@ using NSubstitute;
 namespace Knowz.SelfHosted.Tests;
 
 /// <summary>
-/// NodeID FIX_SelfHostedFileSyncAuth — the mothership file lane must authenticate exactly like
 /// the entity lane: PlatformConnection decrypt, registered "KnowzPlatformSync" client, URL
 /// re-validation, 10-minute instance timeout. No live mothership; an HttpMessageHandler stub
 /// records every outbound request.

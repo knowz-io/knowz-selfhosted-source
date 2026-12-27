@@ -15,7 +15,6 @@ namespace Knowz.SelfHosted.Tests;
 /// <summary>
 /// HTTP endpoint-level integration tests for DELETE /api/v1/comments/{id}?deleteFiles={bool}.
 /// VERIFY-16: validates minimal-API query-param binding which service-layer tests cannot catch.
-/// WorkGroupID: kc-fix-attach-delete-transcript-20260411-080000 — FEAT_CommentDeleteAttachmentChoice
 /// </summary>
 public class CommentEndpointsTests : IAsyncLifetime
 {

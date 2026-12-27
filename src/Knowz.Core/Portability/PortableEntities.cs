@@ -99,7 +99,7 @@ public class PortableKnowledge
     /// Null on older exporters (backwards compatible via nullability).
     /// Consumers resolve source/target across instances by (Source string) and
     /// (VaultId, FilePath) — NOT by Guid, which does not match across instances.
-    /// See knowzcode/specs/SVC_PlatformSyncRelationshipPayload.md
+    /// See docs/specs/SVC_PlatformSyncRelationshipPayload.md
     /// </summary>
     public List<PortableKnowledgeRelationship>? Relationships { get; set; }
 

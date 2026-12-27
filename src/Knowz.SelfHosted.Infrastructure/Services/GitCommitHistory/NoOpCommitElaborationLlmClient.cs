@@ -9,8 +9,6 @@ namespace Knowz.SelfHosted.Infrastructure.Services.GitCommitHistory;
 /// <c>GitCommitHistoryService</c> short-circuits to metadata-only commit stubs tagged
 /// <c>elaborationSkipped = "platform-ai-unavailable"</c>. Matches HIGH-3 fallback.
 ///
-/// WorkGroupID: kc-feat-git-commit-knowledge-sync-20260410
-/// NodeID: SelfHostedCommitHistoryParity (NODE-4)
 /// </summary>
 public sealed class NoOpCommitElaborationLlmClient : ICommitElaborationLlmClient
 {

@@ -20,8 +20,6 @@ namespace Knowz.SelfHosted.Infrastructure.Services.GitCommitHistory;
 /// On any failure (network, deserialization, API error), <see cref="ElaborateAsync"/> returns
 /// null. The caller (<c>GitCommitHistoryService</c>) then leaves the child as a stub.
 ///
-/// WorkGroupID: kc-feat-git-commit-knowledge-sync-20260410
-/// NodeID: SelfHostedCommitHistoryParity (NODE-4)
 /// </summary>
 public sealed class PlatformCommitElaborationLlmClient : ICommitElaborationLlmClient
 {

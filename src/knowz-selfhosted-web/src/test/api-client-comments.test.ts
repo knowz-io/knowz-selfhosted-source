@@ -138,7 +138,6 @@ describe('API Client - Comment Methods', () => {
   })
 
   it('Should_DeleteComment_WhenCalledWithId', async () => {
-    // WorkGroupID: kc-fix-attach-delete-transcript-20260411-080000 —
     // deleteComment now returns a CommentDeleteResult envelope and forwards the
     // `deleteFiles` flag as a query param (defaults to false).
     const deleteResult = {
@@ -161,7 +160,6 @@ describe('API Client - Comment Methods', () => {
   })
 
   it('Should_DeleteComment_WithDeleteFilesTrue_WhenFlagPassed', async () => {
-    // WorkGroupID: kc-fix-attach-delete-transcript-20260411-080000 —
     // When caller explicitly sets deleteFiles=true the URL query string reflects it.
     const deleteResult = {
       filesPreserved: 0,

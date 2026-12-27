@@ -15,7 +15,8 @@ using Microsoft.EntityFrameworkCore;
 namespace Knowz.SelfHosted.Application.Services;
 
 public sealed partial class SelfHostedArchiveImportAdapter(SelfHostedDbContext db, ITenantProvider tenant,
-    SelfHostedGraphStore graph, IVaultAccessService access, SelfHostedArchivePeerService? peers = null) : IArchiveImportAdapter
+    SelfHostedGraphStore graph, IVaultAccessService access, SelfHostedArchivePeerService? peers = null,
+    IMcpSandboxContext? sandbox = null) : IArchiveImportAdapter
 {
     private sealed class State
     {
@@ -46,10 +47,34 @@ public sealed partial class SelfHostedArchiveImportAdapter(SelfHostedDbContext d
         var membership = await db.UserTenantMemberships.AsNoTracking().SingleOrDefaultAsync(m => m.UserId == id && m.TenantId == actor.TenantId, ct);
         if (membership != null ? !membership.IsActive : user.TenantId != actor.TenantId) throw new ArchiveOperationException(403, "Destination tenant access is unavailable.");
         var role = membership?.Role ?? user.Role;
-        if (!options.TargetVaultId.HasValue && options.VaultMappings.Count == 0 && role < UserRole.Admin)
-            throw new ArchiveOperationException(403, "Tenant archive imports require destination administration access.");
+        var sandboxVaultId = sandbox?.SandboxVaultId;
+        var tenantWide = !options.TargetVaultId.HasValue && options.VaultMappings.Count == 0;
+        var createsUnmappedVaults = prepared?.State is State preparedState
+            && !options.TargetVaultId.HasValue
+            && preparedState.Package.Data.Vaults.Any(v => !options.VaultMappings.ContainsKey(v.Id));
+        if (sandboxVaultId.HasValue)
+        {
+            if (tenantWide || createsUnmappedVaults)
+                throw new ArchiveOperationException(403, "Tenant-wide archive imports are not permitted in a vault-sandboxed session.");
+            if (options.TargetVaultId.HasValue && options.TargetVaultId.Value != sandboxVaultId.Value)
+                throw new ArchiveOperationException(403, "Destination vault is outside the active sandbox.");
+            if (options.VaultMappings.Values.Any(v => v != sandboxVaultId.Value))
+                throw new ArchiveOperationException(403, "Mapped destination vault is outside the active sandbox.");
+        }
+        if (tenantWide || createsUnmappedVaults)
+        {
+            if (role < UserRole.Admin || !await access.HasAllVaultsAccessAsync(id, ct))
+                throw new ArchiveOperationException(403, "Tenant archive imports require unrestricted destination administration access.");
+            if ((createsUnmappedVaults || prepared == null) && !await access.CanCreateVaultsAsync(id, ct))
+                throw new ArchiveOperationException(403, "Creating destination vaults during archive import requires vault creation permission.");
+        }
         foreach (var vault in options.VaultMappings.Values.Concat(options.TargetVaultId.HasValue ? [options.TargetVaultId.Value] : []).Distinct())
-            if (!await db.Vaults.AnyAsync(v => v.Id == vault, ct) || !await access.HasVaultAccessAsync(id, vault, requireWrite: true, ct: ct)) throw new ArchiveOperationException(403, "Destination vault write access is unavailable.");
+        {
+            if (sandboxVaultId.HasValue && vault != sandboxVaultId.Value)
+                throw new ArchiveOperationException(403, "Destination vault is outside the active sandbox.");
+            if (!await db.Vaults.AnyAsync(v => v.Id == vault, ct) || !await access.HasVaultAccessAsync(id, vault, requireWrite: true, ct: ct))
+                throw new ArchiveOperationException(403, "Destination vault write access is unavailable.");
+        }
     }
     public async Task<ArchivePreparation> PrepareAsync(ValidatedKnowzArchive archive, ArchiveActor actor, ArchiveImportOptions options, Guid planId, CancellationToken ct)
     {
@@ -67,6 +92,7 @@ public sealed partial class SelfHostedArchiveImportAdapter(SelfHostedDbContext d
         }
         var sourceVaults = new[] { state.Package }.SelectMany(p => p.Data.Vaults).Select(v => v.Id).ToHashSet();
         if (options.VaultMappings.Keys.Any(id => !sourceVaults.Contains(id))) throw new ArchiveOperationException(400, "A mapped source vault is absent from this archive.");
+        if (peer == null) await AuthorizeAsync(actor, options, new() { State = state }, ct);
         var conflicts = new List<ArchiveConflict>();
         foreach (var package in new[] { state.Package })
         {

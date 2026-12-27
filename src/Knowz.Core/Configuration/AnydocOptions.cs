@@ -5,7 +5,6 @@ namespace Knowz.Core.Configuration;
 /// documents to markdown entirely on-box. Option names mirror the main platform verbatim
 /// (SVC_AnydocDocumentConverter) so a single deployment can configure both editions identically.
 ///
-/// WorkGroupID: kc-feat-anydoc-portable-tools-20260913-152433 — NodeID SH_AnydocContentExtractor (R9).
 /// </summary>
 public class AnydocOptions
 {

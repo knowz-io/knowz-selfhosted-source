@@ -26,8 +26,6 @@
  * `keyType` header fails the auth tag:
  *   AAD = UTF-8("knowz-vault-key-v2|" + vaultId + "|" + keyType)
  *
- * NodeID: FEAT_PassphraseWrappedKeyFile (N4)
- * WorkGroupID: kc-feat-vault-encryption-e2e-20260703-135844
  */
 
 import { argon2idAsync } from '@noble/hashes/argon2.js'

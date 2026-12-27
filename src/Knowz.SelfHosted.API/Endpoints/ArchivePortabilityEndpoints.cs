@@ -61,7 +61,8 @@ public static class ArchivePortabilityEndpoints
                 || type == ExportScopeType.Tenant && selected)
                 return Results.BadRequest(new { error = "Invalid archive scopeType." });
             var scope = new ExportScope { Type = type, VaultIds = request.VaultIds, KnowledgeItemIds = request.KnowledgeItemIds };
-            if (!await CanExportAsync(actor.Value.Id, actor.Value.Role, scope, db, access, ct)) return AuthorizationHelpers.Forbidden();
+            var sandboxVaultId = GetSandboxVaultId(http);
+            if (!await CanExportAsync(actor.Value.Id, actor.Value.Role, scope, sandboxVaultId, db, access, ct)) return AuthorizationHelpers.Forbidden();
             try
             {
                 var result = await exporter.ExportAsync(scope, request.AllowPartial, ct);
@@ -71,7 +72,7 @@ public static class ArchivePortabilityEndpoints
                     // before publishing either the signed receipt or any archive bytes.
                     db.ChangeTracker.Clear();
                     var currentActor = await ActorAsync(http, db, ct);
-                    if (currentActor == null || !await CanExportAsync(currentActor.Value.Id, currentActor.Value.Role, scope, db, access, ct))
+                    if (currentActor == null || !await CanExportAsync(currentActor.Value.Id, currentActor.Value.Role, scope, sandboxVaultId, db, access, ct))
                         throw new ArchiveOperationException(403, "Archive export authorization was revoked.");
                     http.Response.Headers["X-Knowz-Source-Receipt"] = Convert.ToBase64String(JsonSerializer.SerializeToUtf8Bytes(result.Receipt, new JsonSerializerOptions(JsonSerializerDefaults.Web)));
                     http.Response.Headers.CacheControl = "no-store";
@@ -98,6 +99,14 @@ public static class ArchivePortabilityEndpoints
             try
             {
                 var options = ReadOptions(http.Request);
+                // B4-R9-H2: Defense-in-depth MCP sandbox containment before plan staging.
+                if (GetSandboxVaultId(http) is Guid sandboxVaultId)
+                {
+                    if ((!options.TargetVaultId.HasValue && options.VaultMappings.Count == 0)
+                        || (options.TargetVaultId.HasValue && options.TargetVaultId.Value != sandboxVaultId)
+                        || options.VaultMappings.Values.Any(v => v != sandboxVaultId))
+                        return AuthorizationHelpers.Forbidden("Archive import target is outside the active sandbox.");
+                }
                 var plan = await coordinator.CreatePlanAsync(http.Request.Body, new(actor.Value.TenantId, actor.Value.Id.ToString("D")), options, adapter, ct);
                 http.Response.Headers.CacheControl = "no-store";
                 return Results.Ok(plan);
@@ -158,19 +167,28 @@ public static class ArchivePortabilityEndpoints
             IdempotencyKey = request.Headers["Idempotency-Key"].ToString(), SourceReceipt = receipt };
     }
 
+    private static Guid? GetSandboxVaultId(HttpContext http) =>
+        http.RequestServices is not null ? VaultEndpoints.GetSandboxVaultId(http) : null;
+
     internal static async Task<(Guid Id, Guid TenantId, UserRole Role)?> ActorAsync(HttpContext http, [FromServices] SelfHostedDbContext db, CancellationToken ct)
     {
         var id = AuthorizationHelpers.GetCallerId(http); var tenant = AuthorizationHelpers.GetCallerTenantId(http);
         if (!AuthorizationHelpers.IsAuthenticatedKnowzUser(http) || !id.HasValue || !tenant.HasValue) return null;
+        // B4-R9-H2: Always fail closed when the caller's tenant is suspended or missing.
+        if (!await db.Tenants.AsNoTracking().AnyAsync(t => t.Id == tenant.Value && t.IsActive, ct)) return null;
         var user = await db.Users.AsNoTracking().SingleOrDefaultAsync(u => u.Id == id && u.IsActive, ct);
         if (user == null) return null;
         var membership = await db.UserTenantMemberships.AsNoTracking().SingleOrDefaultAsync(m => m.UserId == id && m.TenantId == tenant, ct);
         if (membership != null ? !membership.IsActive : user.TenantId != tenant) return null;
         return (id.Value, tenant.Value, membership?.Role ?? user.Role);
     }
-    private static async Task<bool> CanExportAsync(Guid actor, UserRole role, ExportScope scope, SelfHostedDbContext db, IVaultAccessService access, CancellationToken ct)
+    private static async Task<bool> CanExportAsync(Guid actor, UserRole role, ExportScope scope, Guid? sandboxVaultId, SelfHostedDbContext db, IVaultAccessService access, CancellationToken ct)
     {
-        if (scope.Type == ExportScopeType.Tenant) return role >= UserRole.Admin;
+        if (scope.Type == ExportScopeType.Tenant)
+        {
+            if (sandboxVaultId.HasValue) return false;
+            return role >= UserRole.Admin && await access.HasAllVaultsAccessAsync(actor, ct);
+        }
         var vaults = new HashSet<Guid>(scope.VaultIds ?? []);
         if (scope.Type is ExportScopeType.MultiSelect or ExportScopeType.SingleItem)
         {
@@ -178,9 +196,14 @@ public static class ArchivePortabilityEndpoints
             foreach (var id in scope.KnowledgeItemIds)
             {
                 var linked = await db.KnowledgeVaults.Where(v => v.KnowledgeId == id).Select(v => v.VaultId).ToListAsync(ct);
-                if (linked.Count == 0 && role < UserRole.Admin) return false;
+                if (linked.Count == 0)
+                {
+                    if (sandboxVaultId.HasValue) return false;
+                    if (role < UserRole.Admin || !await access.HasAllVaultsAccessAsync(actor, ct)) return false;
+                }
                 foreach (var vault in linked) vaults.Add(vault);
             }
+            if (sandboxVaultId.HasValue && vaults.Count == 0) return false;
         }
         else if (vaults.Count == 0) return false;
         if (scope.Type == ExportScopeType.VaultWithChildren)
@@ -189,7 +212,11 @@ public static class ArchivePortabilityEndpoints
             bool added;
             do { added = false; foreach (var vault in all.Where(v => v.ParentVaultId.HasValue && vaults.Contains(v.ParentVaultId.Value))) added |= vaults.Add(vault.Id); } while (added);
         }
-        foreach (var vault in vaults) if (!await access.HasVaultAccessAsync(actor, vault, ct: ct)) return false;
+        foreach (var vault in vaults)
+        {
+            if (sandboxVaultId.HasValue && vault != sandboxVaultId.Value) return false;
+            if (!await access.HasVaultAccessAsync(actor, vault, ct: ct)) return false;
+        }
         return true;
     }
 }

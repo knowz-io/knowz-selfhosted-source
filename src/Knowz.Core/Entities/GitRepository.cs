@@ -55,7 +55,6 @@ public class GitRepository : ISelfHostedEntity
 
     // Commit-history ingestion (NODE-4: SelfHostedCommitHistoryParity)
     // Mirrors Knowz.Domain.Entities.GitRepository fields for the selfhosted edition.
-    // WorkGroupID: kc-feat-git-commit-knowledge-sync-20260410
 
     /// <summary>
     /// Opt-in feature flag for commit-history ingestion (default OFF).

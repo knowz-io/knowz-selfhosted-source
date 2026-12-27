@@ -3,8 +3,11 @@ using System.Security.Claims;
 using System.Security.Cryptography;
 using System.Text;
 using Knowz.Core.Configuration;
+using Knowz.Core.Entities;
+using Knowz.Core.Enums;
+using Knowz.SelfHosted.API.Services;
 using Knowz.SelfHosted.Application.Extensions;
-using Knowz.SelfHosted.Application.Interfaces;
+using Knowz.SelfHosted.Application.Services;
 using Knowz.SelfHosted.Infrastructure.Data;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;
@@ -15,9 +18,18 @@ namespace Knowz.SelfHosted.API.Middleware;
 /// <summary>
 /// Dual authentication middleware supporting JWT Bearer tokens, per-user API keys (ksh_ prefix),
 /// and legacy single API key for backward compatibility.
+/// Enforces live DB user status, Tenant.IsActive, and live UserTenantMemberships / role on every request.
 /// </summary>
 public class AuthenticationMiddleware
 {
+    private enum AuthOutcome
+    {
+        NotApplicable,
+        Authenticated,
+        Unauthorized,
+        Forbidden
+    }
+
     private readonly RequestDelegate _next;
     private readonly SelfHostedOptions _options;
     private readonly ILogger<AuthenticationMiddleware> _logger;
@@ -58,12 +70,14 @@ public class AuthenticationMiddleware
             return;
         }
 
-        // Try to authenticate via JWT or API key
-        var authenticated = await TryAuthenticateJwt(context)
-                         || await TryAuthenticateUserApiKey(context)
-                         || TryAuthenticateLegacyApiKey(context);
+        // Try to authenticate via JWT, per-user API key, or legacy API key
+        var (outcome, errorMessage) = await TryAuthenticateJwtAsync(context);
+        if (outcome == AuthOutcome.NotApplicable)
+            (outcome, errorMessage) = await TryAuthenticateUserApiKeyAsync(context);
+        if (outcome == AuthOutcome.NotApplicable)
+            (outcome, errorMessage) = await TryAuthenticateLegacyApiKeyAsync(context);
 
-        if (authenticated)
+        if (outcome == AuthOutcome.Authenticated)
         {
             if (RequiresPasswordChange(context.User) && !IsPasswordChangePath(path))
             {
@@ -79,8 +93,18 @@ public class AuthenticationMiddleware
             return;
         }
 
+        if (outcome == AuthOutcome.Forbidden)
+        {
+            context.Response.StatusCode = StatusCodes.Status403Forbidden;
+            await context.Response.WriteAsJsonAsync(new
+            {
+                error = errorMessage ?? "Access denied. Tenant is inactive or membership has been revoked."
+            });
+            return;
+        }
+
         // No valid auth provided
-        context.Response.StatusCode = 401;
+        context.Response.StatusCode = StatusCodes.Status401Unauthorized;
         await context.Response.WriteAsJsonAsync(new
         {
             error = "Authentication required. Provide a JWT Bearer token, X-Api-Key header, or Authorization: Bearer header."
@@ -98,15 +122,16 @@ public class AuthenticationMiddleware
         path.Equals("/api/v1/account/change-password", StringComparison.OrdinalIgnoreCase);
 
     /// <summary>
-    /// Tries to authenticate using a JWT Bearer token from the Authorization header.
+    /// Tries to authenticate using a JWT Bearer token from the Authorization header
+    /// and validates live user status, active tenant, active membership, and live role against DB.
     /// </summary>
-    private Task<bool> TryAuthenticateJwt(HttpContext context)
+    private async Task<(AuthOutcome Outcome, string? ErrorMessage)> TryAuthenticateJwtAsync(HttpContext context)
     {
         var authHeader = context.Request.Headers["Authorization"].FirstOrDefault();
         if (string.IsNullOrWhiteSpace(authHeader) ||
             !authHeader.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase))
         {
-            return Task.FromResult(false);
+            return (AuthOutcome.NotApplicable, null);
         }
 
         var token = authHeader[7..].Trim();
@@ -114,7 +139,7 @@ public class AuthenticationMiddleware
         // If it starts with ksh_, it's a user API key, not a JWT
         if (token.StartsWith("ksh_", StringComparison.Ordinal))
         {
-            return Task.FromResult(false);
+            return (AuthOutcome.NotApplicable, null);
         }
 
         // Fail-closed when JwtSecret is missing or <32 chars. SelfHostedOptionsValidator
@@ -125,15 +150,16 @@ public class AuthenticationMiddleware
             _logger.LogCritical(
                 "SelfHosted:JwtSecret is missing or <32 chars; JWT request rejected. " +
                 "Set SelfHosted:JwtSecret (>=32 chars, cryptographically random).");
-            return Task.FromResult(false);
+            return (AuthOutcome.Unauthorized, null);
         }
 
+        ClaimsPrincipal principal;
         try
         {
             var key = new SymmetricSecurityKey(Encoding.UTF8.GetBytes(_options.JwtSecret));
             var tokenHandler = new JwtSecurityTokenHandler();
 
-            var principal = tokenHandler.ValidateToken(token, new TokenValidationParameters
+            principal = tokenHandler.ValidateToken(token, new TokenValidationParameters
             {
                 ValidateIssuer = true,
                 ValidIssuer = _options.JwtIssuer,
@@ -144,116 +170,206 @@ public class AuthenticationMiddleware
                 IssuerSigningKey = key,
                 ClockSkew = TimeSpan.FromMinutes(1)
             }, out _);
-
-            context.User = principal;
-            return Task.FromResult(true);
         }
         catch (SecurityTokenException ex)
         {
             _logger.LogWarning("JWT validation failed: {Error}", ex.Message);
-            return Task.FromResult(false);
+            return (AuthOutcome.Unauthorized, null);
         }
+
+        var userIdClaim = principal.FindFirst(JwtRegisteredClaimNames.Sub)?.Value
+                       ?? principal.FindFirst(ClaimTypes.NameIdentifier)?.Value;
+        var tenantIdClaim = principal.FindFirst("tenantId")?.Value;
+        var roleClaim = principal.FindFirst(ClaimTypes.Role)?.Value
+                     ?? principal.FindFirst("role")?.Value;
+
+        if (!Guid.TryParse(userIdClaim, out var userId) ||
+            !Guid.TryParse(tenantIdClaim, out var claimTenantId) ||
+            string.IsNullOrWhiteSpace(roleClaim) ||
+            !Enum.TryParse<UserRole>(roleClaim, ignoreCase: true, out var jwtRole))
+        {
+            _logger.LogWarning("JWT is missing required user/tenant/role claims.");
+            return (AuthOutcome.Unauthorized, null);
+        }
+
+        var db = context.RequestServices?.GetService<SelfHostedDbContext>();
+        if (db is null)
+        {
+            _logger.LogCritical("SelfHostedDbContext unavailable during JWT authentication; failing closed.");
+            return (AuthOutcome.Unauthorized, null);
+        }
+
+        var user = await db.Users.AsNoTracking()
+            .FirstOrDefaultAsync(u => u.Id == userId);
+
+        if (user is null)
+        {
+            _logger.LogWarning("JWT rejected: user {UserId} not found.", userId);
+            return (AuthOutcome.Unauthorized, null);
+        }
+
+        if (!user.IsActive)
+        {
+            _logger.LogWarning("JWT rejected: user {UserId} is inactive.", userId);
+            return (AuthOutcome.Forbidden, "User account is inactive.");
+        }
+
+        var (resolved, failure) = await TenantMembershipResolver.ResolveForSpecificTenantAsync(db, user, claimTenantId);
+        if (resolved is null)
+        {
+            _logger.LogWarning("JWT rejected for user {UserId} in tenant {TenantId}: {Failure}",
+                userId, claimTenantId, failure);
+            return (AuthOutcome.Forbidden, failure == TenantResolutionFailure.TenantInactive
+                ? "Tenant is inactive."
+                : "Tenant membership is inactive or has been revoked.");
+        }
+
+        // Reject stale JWTs whose claimed role exceeds the user's current live DB role (e.g., demoted Admin/SuperAdmin).
+        if (TenantMembershipResolver.GetRolePrivilegeOrder(jwtRole) >
+            TenantMembershipResolver.GetRolePrivilegeOrder(resolved.Role))
+        {
+            _logger.LogWarning(
+                "JWT rejected for user {UserId} in tenant {TenantId}: token role {TokenRole} exceeds live role {LiveRole}.",
+                userId, claimTenantId, jwtRole, resolved.Role);
+            return (AuthOutcome.Forbidden, "Session role is no longer valid. Please sign in again.");
+        }
+
+        // Validate optional X-Tenant-Id override for live SuperAdmin callers so inactive/nonexistent tenants are never targeted.
+        var effectiveTenantId = resolved.TenantId;
+        if (resolved.Role == UserRole.SuperAdmin)
+        {
+            var overrideHeader = context.Request.Headers["X-Tenant-Id"].FirstOrDefault();
+            if (!string.IsNullOrWhiteSpace(overrideHeader))
+            {
+                if (!Guid.TryParse(overrideHeader, out var overrideTenantId) ||
+                    !await TenantMembershipResolver.IsTenantActiveStrictAsync(db, overrideTenantId))
+                {
+                    _logger.LogWarning("SuperAdmin {UserId} supplied invalid or inactive X-Tenant-Id {Header}.",
+                        userId, overrideHeader);
+                    return (AuthOutcome.Forbidden, "Requested tenant is inactive or does not exist.");
+                }
+
+                effectiveTenantId = overrideTenantId;
+            }
+        }
+
+        var mustChangePassword = user.MustChangePassword || RequiresPasswordChange(principal);
+        context.User = BuildVerifiedPrincipal(user, resolved.TenantId, resolved.Role, mustChangePassword, "Bearer");
+        context.Items[HttpTenantProvider.VerifiedTenantIdItemName] = effectiveTenantId;
+        return (AuthOutcome.Authenticated, null);
     }
 
     /// <summary>
     /// Tries to authenticate using a per-user API key (ksh_ prefix) via X-Api-Key header
     /// or Authorization: Bearer with ksh_ prefix.
+    /// Enforces User.IsActive, Tenant.IsActive, and live UserTenantMemberships for both default
+    /// and X-Tenant-Id contexts without falling back to stale User.TenantId / User.Role.
     /// </summary>
-    private async Task<bool> TryAuthenticateUserApiKey(HttpContext context)
+    private async Task<(AuthOutcome Outcome, string? ErrorMessage)> TryAuthenticateUserApiKeyAsync(HttpContext context)
     {
         var apiKey = ApiKeyExtractor.Extract(context);
 
         if (string.IsNullOrWhiteSpace(apiKey))
-            return false;
+            return (AuthOutcome.NotApplicable, null);
 
         // Only handle ksh_ prefixed keys here
         if (!apiKey.StartsWith("ksh_", StringComparison.Ordinal))
-            return false;
+            return (AuthOutcome.NotApplicable, null);
 
         try
         {
-            var authService = context.RequestServices.GetRequiredService<IAuthService>();
-            var result = await authService.ValidateApiKeyAsync(apiKey);
-
-            if (result is null)
-            {
-                _logger.LogWarning("Invalid user API key from {RemoteIp}", context.Connection.RemoteIpAddress);
-                return false;
-            }
-
-            // Set the user principal from the JWT claims in the auth result.
             // No fallback secret: SelfHostedOptionsValidator ensures JwtSecret is >=32 chars
             // at startup. If we somehow reach here with an empty/short secret (e.g. validator
-            // bypassed), fail-closed rather than sign with a literal.
+            // bypassed), fail-closed rather than accepting the request.
             if (string.IsNullOrWhiteSpace(_options.JwtSecret) || _options.JwtSecret.Length < 32)
             {
                 _logger.LogCritical(
                     "SelfHosted:JwtSecret is missing or <32 chars at user-API-key auth path. " +
                     "Request rejected. Check SelfHostedOptionsValidator registration.");
-                return false;
+                return (AuthOutcome.Unauthorized, null);
             }
 
-            var tokenHandler = new JwtSecurityTokenHandler();
-            var key = new SymmetricSecurityKey(Encoding.UTF8.GetBytes(_options.JwtSecret));
-
-            var principal = tokenHandler.ValidateToken(result.Token, new TokenValidationParameters
+            var db = context.RequestServices?.GetService<SelfHostedDbContext>();
+            if (db is null)
             {
-                ValidateIssuer = true,
-                ValidIssuer = _options.JwtIssuer,
-                ValidateAudience = true,
-                ValidAudience = _options.JwtIssuer,
-                ValidateLifetime = true,
-                ValidateIssuerSigningKey = true,
-                IssuerSigningKey = key,
-                ClockSkew = TimeSpan.FromMinutes(1)
-            }, out _);
+                _logger.LogCritical("SelfHostedDbContext unavailable during user API key authentication; failing closed.");
+                return (AuthOutcome.Unauthorized, null);
+            }
 
-            context.User = principal;
+            var user = await db.Users.AsNoTracking()
+                .FirstOrDefaultAsync(u => u.ApiKey == apiKey);
 
-            // Check for X-Tenant-Id header to override tenant context
+            if (user is null || !user.IsActive)
+            {
+                _logger.LogWarning("Invalid or inactive user API key from {RemoteIp}", context.Connection.RemoteIpAddress);
+                return (AuthOutcome.Unauthorized, null);
+            }
+
+            Guid effectiveTenantId;
+            UserRole effectiveRole;
+
             var tenantIdHeader = context.Request.Headers["X-Tenant-Id"].FirstOrDefault();
-            if (!string.IsNullOrEmpty(tenantIdHeader) && Guid.TryParse(tenantIdHeader, out var requestedTenantId))
+            if (!string.IsNullOrWhiteSpace(tenantIdHeader))
             {
-                var db = context.RequestServices.GetRequiredService<SelfHostedDbContext>();
-                var membership = await db.UserTenantMemberships
-                    .FirstOrDefaultAsync(m => m.UserId == result.User.Id && m.TenantId == requestedTenantId && m.IsActive);
-
-                if (membership != null)
+                if (!Guid.TryParse(tenantIdHeader, out var requestedTenantId))
                 {
-                    var displayName = result.User.DisplayName ?? result.User.Username;
-                    var expiresAt = DateTime.UtcNow.AddMinutes(_options.JwtExpirationMinutes);
-                    var newToken = JwtTokenHelper.GenerateToken(
-                        result.User.Id, displayName, requestedTenantId, membership.Role,
-                        expiresAt, _options.JwtSecret, _options.JwtIssuer, _logger,
-                        result.User.MustChangePassword);
+                    _logger.LogWarning("User {UserId} provided malformed X-Tenant-Id header.", user.Id);
+                    return (AuthOutcome.Forbidden, "Invalid X-Tenant-Id header.");
+                }
 
-                    var newPrincipal = tokenHandler.ValidateToken(newToken, new TokenValidationParameters
-                    {
-                        ValidateIssuer = true,
-                        ValidIssuer = _options.JwtIssuer,
-                        ValidateAudience = true,
-                        ValidAudience = _options.JwtIssuer,
-                        ValidateLifetime = true,
-                        ValidateIssuerSigningKey = true,
-                        IssuerSigningKey = key,
-                        ClockSkew = TimeSpan.FromMinutes(1)
-                    }, out _);
+                var (overrideResolved, overrideFailure) =
+                    await TenantMembershipResolver.ResolveForSpecificTenantAsync(db, user, requestedTenantId);
 
-                    context.User = newPrincipal;
-                    _logger.LogDebug("API key user {UserId} tenant context overridden to {TenantId}", result.User.Id, requestedTenantId);
+                if (overrideResolved is not null)
+                {
+                    effectiveTenantId = overrideResolved.TenantId;
+                    effectiveRole = overrideResolved.Role;
+                    _logger.LogDebug("API key user {UserId} tenant context overridden to {TenantId}", user.Id, requestedTenantId);
                 }
                 else
                 {
-                    _logger.LogWarning("User {UserId} requested tenant {TenantId} via X-Tenant-Id but has no active membership", result.User.Id, requestedTenantId);
+                    // Allow cross-tenant override ONLY for live verified SuperAdmin targeting an active tenant.
+                    var (defaultResolved, _) = await TenantMembershipResolver.ResolveDefaultActiveMembershipAsync(db, user);
+                    if (defaultResolved?.Role == UserRole.SuperAdmin &&
+                        await TenantMembershipResolver.IsTenantActiveStrictAsync(db, requestedTenantId))
+                    {
+                        effectiveTenantId = requestedTenantId;
+                        effectiveRole = UserRole.SuperAdmin;
+                    }
+                    else
+                    {
+                        _logger.LogWarning(
+                            "User {UserId} requested tenant {TenantId} via X-Tenant-Id but access denied: {Failure}",
+                            user.Id, requestedTenantId, overrideFailure);
+                        return (AuthOutcome.Forbidden, overrideFailure == TenantResolutionFailure.TenantInactive
+                            ? "Tenant is inactive."
+                            : "User does not have an active membership in the requested tenant.");
+                    }
                 }
             }
+            else
+            {
+                var (resolved, failure) = await TenantMembershipResolver.ResolveDefaultActiveMembershipAsync(db, user);
+                if (resolved is null)
+                {
+                    _logger.LogWarning("API key auth rejected for user {UserId}: {Failure}", user.Id, failure);
+                    return (AuthOutcome.Forbidden, failure == TenantResolutionFailure.TenantInactive
+                        ? "Tenant is inactive."
+                        : "User does not have an active membership in any active tenant.");
+                }
 
-            return true;
+                effectiveTenantId = resolved.TenantId;
+                effectiveRole = resolved.Role;
+            }
+
+            context.User = BuildVerifiedPrincipal(user, effectiveTenantId, effectiveRole, user.MustChangePassword, "ApiKey");
+            context.Items[HttpTenantProvider.VerifiedTenantIdItemName] = effectiveTenantId;
+            return (AuthOutcome.Authenticated, null);
         }
         catch (Exception ex)
         {
             _logger.LogWarning("User API key validation error: {Error}", ex.Message);
-            return false;
+            return (AuthOutcome.Unauthorized, null);
         }
     }
 
@@ -262,18 +378,18 @@ public class AuthenticationMiddleware
     /// If SelfHostedOptions.ApiKey is set AND no JWT/user-API-key was provided,
     /// checks the provided key against the configured global key.
     /// </summary>
-    private bool TryAuthenticateLegacyApiKey(HttpContext context)
+    private async Task<(AuthOutcome Outcome, string? ErrorMessage)> TryAuthenticateLegacyApiKeyAsync(HttpContext context)
     {
         if (string.IsNullOrWhiteSpace(_options.ApiKey))
-            return false;
+            return (AuthOutcome.NotApplicable, null);
 
         var providedKey = ApiKeyExtractor.Extract(context);
         if (string.IsNullOrWhiteSpace(providedKey))
-            return false;
+            return (AuthOutcome.NotApplicable, null);
 
         // Don't handle ksh_ keys as legacy
         if (providedKey.StartsWith("ksh_", StringComparison.Ordinal))
-            return false;
+            return (AuthOutcome.NotApplicable, null);
 
         var configuredBytes = Encoding.UTF8.GetBytes(_options.ApiKey);
         var providedBytes = Encoding.UTF8.GetBytes(providedKey);
@@ -282,7 +398,16 @@ public class AuthenticationMiddleware
             !CryptographicOperations.FixedTimeEquals(configuredBytes, providedBytes))
         {
             _logger.LogWarning("Invalid legacy API key from {RemoteIp}", context.Connection.RemoteIpAddress);
-            return false;
+            return (AuthOutcome.Unauthorized, null);
+        }
+
+        // Reject legacy API key if the configured default tenant has been explicitly suspended.
+        var db = context.RequestServices?.GetService<SelfHostedDbContext>();
+        if (db is not null &&
+            !await TenantMembershipResolver.IsTenantNotSuspendedAsync(db, _options.TenantId))
+        {
+            _logger.LogWarning("Legacy API key rejected: default tenant {TenantId} is inactive.", _options.TenantId);
+            return (AuthOutcome.Forbidden, "Tenant is inactive.");
         }
 
         // SEC_P0Triage §Rule 7: legacy key is scoped to a dedicated "LegacyApiKey"
@@ -306,7 +431,30 @@ public class AuthenticationMiddleware
         var identity = new ClaimsIdentity(claims, "ApiKey");
         context.User = new ClaimsPrincipal(identity);
 
-        return true;
+        return (AuthOutcome.Authenticated, null);
+    }
+
+    private static ClaimsPrincipal BuildVerifiedPrincipal(
+        User user, Guid tenantId, UserRole liveRole, bool mustChangePassword, string authenticationType)
+    {
+        var displayName = string.IsNullOrWhiteSpace(user.DisplayName) ? user.Username : user.DisplayName;
+        var roleName = liveRole.ToString();
+        var claims = new List<Claim>
+        {
+            new(JwtRegisteredClaimNames.Sub, user.Id.ToString()),
+            new(ClaimTypes.NameIdentifier, user.Id.ToString()),
+            new(ClaimTypes.Name, displayName),
+            new("name", displayName),
+            new("tenantId", tenantId.ToString()),
+            new(ClaimTypes.Role, roleName),
+            new("role", roleName)
+        };
+
+        if (mustChangePassword)
+            claims.Add(new Claim("password_change_required", "true"));
+
+        var identity = new ClaimsIdentity(claims, authenticationType, ClaimTypes.Name, ClaimTypes.Role);
+        return new ClaimsPrincipal(identity);
     }
 
     private static bool IsPublicPath(string path) =>

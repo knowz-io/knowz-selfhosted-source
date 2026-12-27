@@ -19,8 +19,8 @@ public static class ApiKeyEndpoints
             var user = await svc.GetUserAsync(userId.Value);
             if (user is null) return Results.NotFound(new { error = "User not found." });
 
-            var hasKey = !string.IsNullOrEmpty(user.ApiKey);
-            var masked = hasKey ? MaskApiKey(user.ApiKey!) : null;
+            var hasKey = user.HasApiKey;
+            var masked = hasKey ? user.ApiKeyMask : null;
 
             return Results.Ok(new { hasKey, maskedKey = masked });
         });

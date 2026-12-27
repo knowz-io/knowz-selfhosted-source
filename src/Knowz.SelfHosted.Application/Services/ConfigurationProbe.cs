@@ -72,7 +72,6 @@ public static class ConfigurationProbe
             else if (category == "Anydoc")
             {
                 // Local CLI — NO network call, ever. Report only whether the binary resolves.
-                // NodeID SH_AnydocContentExtractor (R11).
                 var options = new Knowz.Core.Configuration.AnydocOptions();
                 config.GetSection(Knowz.Core.Configuration.AnydocOptions.SectionName).Bind(options);
                 var extractor = new AnydocContentExtractor(

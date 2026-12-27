@@ -16,10 +16,8 @@ namespace Knowz.SelfHosted.Tests.GitCommitHistoryTests;
 
 /// <summary>
 /// Unit tests covering the 5 VERIFY criteria from
-/// <c>knowzcode/specs/SVC_PlatformSyncRelationshipPayload.md</c>.
+/// <c>docs/specs/SVC_PlatformSyncRelationshipPayload.md</c>.
 ///
-/// WorkGroupID: kc-feat-git-commit-knowledge-sync-20260410
-/// NodeID: CommitRelationshipSyncPayload (NODE-5)
 /// </summary>
 public class PlatformSyncRelationshipPayloadTests : IDisposable
 {

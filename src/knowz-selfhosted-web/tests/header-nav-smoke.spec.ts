@@ -6,7 +6,7 @@
 // The selfhosted stack only has ONE seeded test account today (the admin in
 // tests/test-accounts.ts). Dedicated User and SuperAdmin accounts per
 // SH_NavE2ESmoke VERIFY criteria do not yet exist on sh-test and are tracked
-// as a DEBT item in knowzcode/specs/SH_HeaderNavigation.md §Debt.
+// as a DEBT item in docs/specs/SH_HeaderNavigation.md §Debt.
 //
 // Until those accounts are seeded, this spec uses TWO mechanisms:
 //   1. Real login flow for Admin (via loginAsAdmin helper).
@@ -84,8 +84,7 @@ test.describe('Header nav smoke', () => {
 
   // Regression guard for the v0.14.0 logo/nav overlap bug (sh.knowz.io header
   // previously rendered nav items on top of the Pacifico logo at desktop widths).
-  // See knowzcode/planning/greedy-waddling-fox.md — fix restructured the row to a
-  // two-column layout mirroring src/knowz-web-client/src/components/Layout.tsx.
+  // The fix restructured the row to a two-column layout mirroring src/knowz-web-client/src/components/Layout.tsx.
   for (const [vpName, viewport] of [
     ['tablet', VIEWPORTS.tablet],
     ['desktop', VIEWPORTS.desktop],

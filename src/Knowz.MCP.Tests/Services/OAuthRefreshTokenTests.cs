@@ -74,7 +74,7 @@ public class OAuthRefreshTokenTests
 
         result.Should().NotBeNull();
         result!.AccessToken.Should().NotBe(apiKey, "refresh must mint an opaque token, not return the raw API key");
-        _sessionStore.GetApiKey(result.AccessToken).Should().Be(apiKey);
+        _sessionStore.GetOpaqueAccessTokenApiKey(result.AccessToken).Should().Be(apiKey);
         result.RefreshToken.Should().NotBeNullOrEmpty();
         result.RefreshToken.Should().NotBe(refreshToken, "refresh token must rotate");
         result.ExpiresIn.Should().Be(OAuthService.TokenExpirySeconds);
@@ -95,7 +95,7 @@ public class OAuthRefreshTokenTests
         var replay = _service.ExchangeRefreshToken(refreshToken);
         replay.Should().NotBeNull("a replay inside the grace window must not sign the client out");
         replay!.RefreshToken.Should().Be(result!.RefreshToken, "the replay keeps a single live refresh chain");
-        _sessionStore.GetApiKey(replay.AccessToken).Should().Be(apiKey);
+        _sessionStore.GetOpaqueAccessTokenApiKey(replay.AccessToken).Should().Be(apiKey);
     }
 
     [Fact]
@@ -171,7 +171,7 @@ public class OAuthRefreshTokenTests
 
         result.Should().NotBeNull();
         result!.AccessToken.Should().NotBe(apiKey);
-        _sessionStore.GetApiKey(result.AccessToken).Should().Be(apiKey, "opaque access token must map back to the original API key");
+        _sessionStore.GetOpaqueAccessTokenApiKey(result.AccessToken).Should().Be(apiKey, "opaque access token must map back to the original API key");
     }
 
     // VERIFY-9: Refresh token stored in Redis with 90-day TTL
@@ -224,7 +224,7 @@ public class OAuthRefreshTokenTests
 
         result.Should().NotBeNull();
         result!.AccessToken.Should().NotBe(apiKey);
-        sessionStore.GetApiKey(result.AccessToken).Should().Be(apiKey);
+        sessionStore.GetOpaqueAccessTokenApiKey(result.AccessToken).Should().Be(apiKey);
         result.RefreshToken.Should().NotBeNullOrEmpty().And.NotBe(refreshToken);
     }
 

@@ -5,7 +5,7 @@ namespace Knowz.SelfHosted.Tests;
 
 /// <summary>
 /// FEAT_SelfHostedTemporalAwareness: Validates the 22 VERIFY criteria from
-/// knowzcode/specs/FEAT_SelfHostedTemporalAwareness.md.
+/// docs/specs/FEAT_SelfHostedTemporalAwareness.md.
 ///
 /// Organized by VERIFY group:
 /// - VERIFY_TPB: TemporalPromptBuilder (5)
@@ -13,7 +13,6 @@ namespace Knowz.SelfHosted.Tests;
 /// - VERIFY_TZ:  ChatTimezoneHelper / SearchFacade timezone resolution (3)
 /// - VERIFY_BE:  Backend population (5 — AzureSearch/Database/LocalText/LocalVector)
 ///
-/// WorkGroup: kc-feat-selfhosted-temporal-aware-20260410-231702
 /// </summary>
 public class TemporalAwarenessTests
 {

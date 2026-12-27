@@ -39,8 +39,6 @@ public class Knowledge : ISelfHostedEntity
     /// Set by <see cref="Knowz.SelfHosted.Application.Services.GitCommitHistory.GitCommitHistoryService"/>
     /// during commit ingestion. NULL for non-commit knowledge items and for commit rows ingested
     /// before NODE-2 landed (backfill via CommitBackfillEndpoint NODE-3).
-    /// WorkGroupID: kc-feat-commit-history-polish-20260411-051000
-    /// NodeID: NODE-2 CommittedAtColumn
     /// </summary>
     public DateTime? CommittedAt { get; set; }
 

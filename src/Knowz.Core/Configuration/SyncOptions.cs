@@ -4,7 +4,7 @@ namespace Knowz.Core.Configuration;
 /// Operator-configured settings for the Destinations live plane (vault sync between running
 /// instances). Bound from the <c>Sync</c> configuration section
 /// (<c>Sync__AllowedPlatformHosts__0=peer.example.com</c> as an environment variable).
-/// See <c>knowzcode/specs/ADR_G6_Allowlisted_Peer_Destinations.md</c> (#1043).
+/// See <c>docs/specs/ADR_G6_Allowlisted_Peer_Destinations.md</c> (#1043).
 /// </summary>
 public class SyncOptions
 {

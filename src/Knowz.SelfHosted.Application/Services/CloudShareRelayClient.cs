@@ -21,6 +21,11 @@ public sealed class CloudShareRelayClient : ICloudShareRelayClient
     private readonly IUrlValidator _urlValidator;
     private readonly ILogger<CloudShareRelayClient> _logger;
 
+    private const string ContributionFileHeader = "X-Knowz-Contribution-File";
+    // Above the 25 MB a visitor may send, because the relay stores images after re-encoding them.
+    private const int MaxContributionFileBytes = 50 * 1024 * 1024;
+    private static readonly TimeSpan FileTransferTimeout = TimeSpan.FromMinutes(5);
+
     private static readonly JsonSerializerOptions OutboundJsonOptions = new(JsonSerializerDefaults.Web);
 
     private static readonly JsonSerializerOptions InboundJsonOptions = new()
@@ -98,6 +103,24 @@ public sealed class CloudShareRelayClient : ICloudShareRelayClient
         return shares;
     }
 
+    public async Task DeactivateShareAsync(
+        string platformUrl,
+        string apiKey,
+        string shortCode,
+        CancellationToken ct = default)
+    {
+        var path = $"/api/v1/cloud-relay/shares/{Uri.EscapeDataString(ValidateShortCode(shortCode))}";
+        using var client = CreateValidatedClient(platformUrl, apiKey);
+        using var response = await SendAsync(
+            client,
+            () => new HttpRequestMessage(HttpMethod.Patch, path)
+            {
+                Content = JsonContent.Create(new { isActive = false }, options: OutboundJsonOptions)
+            },
+            path,
+            ct);
+    }
+
     public async Task DeleteShareAsync(
         string platformUrl,
         string apiKey,
@@ -147,10 +170,52 @@ public sealed class CloudShareRelayClient : ICloudShareRelayClient
                 AuthorContact: CapString(item.AuthorContact, 200),
                 Content: CapString(item.Content, 50_000),
                 CreatedAt: item.CreatedAt ?? DateTime.UtcNow,
-                Status: CapString(item.Status, 64)));
+                Status: CapString(item.Status, 64),
+                FileName: CapString(item.FileName, 500),
+                ContentType: CapString(item.ContentType, 200)));
         }
 
         return contributions;
+    }
+
+    public async Task<Stream?> DownloadContributionFileAsync(
+        string platformUrl,
+        string apiKey,
+        string shortCode,
+        string contributionId,
+        CancellationToken ct = default)
+    {
+        if (!Guid.TryParse(contributionId, out var id))
+            return null;
+
+        var validatedCode = ValidateShortCode(shortCode);
+        var path = $"/api/v1/cloud-relay/shares/{Uri.EscapeDataString(validatedCode)}/contributions/{id}/file";
+
+        using var client = CreateValidatedClient(platformUrl, apiKey);
+        // The client's own timeout ends with the headers, so that a slow connection can still bring a large file home.
+        using var transfer = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        transfer.CancelAfter(FileTransferTimeout);
+        using var response = await SendAsync(client, () => new HttpRequestMessage(HttpMethod.Get, path), path, transfer.Token);
+        // Something in between can answer 200 with a page of its own. Only the relay sets this header.
+        if (!response.Headers.TryGetValues(ContributionFileHeader, out var marker) || !marker.Contains(id.ToString("N")))
+            return null;
+
+        await using var body = await response.Content.ReadAsStreamAsync(transfer.Token);
+        var content = new MemoryStream();
+        var chunk = new byte[64 * 1024];
+        int read;
+        while ((read = await body.ReadAsync(chunk, transfer.Token)) > 0 && content.Length <= MaxContributionFileBytes)
+            content.Write(chunk, 0, read);
+
+        if (content.Length is > 0 and <= MaxContributionFileBytes
+            && content.Length == (response.Content.Headers.ContentLength ?? content.Length))
+        {
+            content.Position = 0;
+            return content;
+        }
+
+        await content.DisposeAsync();
+        return null;
     }
 
     public async Task AckContributionsAsync(
@@ -158,6 +223,7 @@ public sealed class CloudShareRelayClient : ICloudShareRelayClient
         string apiKey,
         string shortCode,
         IReadOnlyList<string> contributionIds,
+        IReadOnlyList<string> storedFileIds,
         CancellationToken ct = default)
     {
         if (contributionIds.Count == 0)
@@ -171,7 +237,7 @@ public sealed class CloudShareRelayClient : ICloudShareRelayClient
             client,
             () => new HttpRequestMessage(HttpMethod.Post, path)
             {
-                Content = JsonContent.Create(new { contributionIds }, options: OutboundJsonOptions)
+                Content = JsonContent.Create(new { contributionIds, storedFileIds }, options: OutboundJsonOptions)
             },
             path,
             ct);
@@ -404,5 +470,7 @@ public sealed class CloudShareRelayClient : ICloudShareRelayClient
         public string? Content { get; set; }
         public DateTime? CreatedAt { get; set; }
         public string? Status { get; set; }
+        public string? FileName { get; set; }
+        public string? ContentType { get; set; }
     }
 }

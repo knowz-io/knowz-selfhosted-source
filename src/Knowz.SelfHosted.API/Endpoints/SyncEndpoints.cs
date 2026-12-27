@@ -112,7 +112,7 @@ public static class SyncEndpoints
           .Produces<VaultSyncResult>(StatusCodes.Status422UnprocessableEntity)
           .Produces(StatusCodes.Status429TooManyRequests);
 
-        // --- Single-item pull/push (NodeID: PlatformSyncItemOps) ---
+        // --- Single-item pull/push
 
         // POST /api/v1/sync/links/{linkId}/pull-item — Pull a single knowledge item
         group.MapPost("/links/{linkId:guid}/pull-item", async (
@@ -170,7 +170,7 @@ public static class SyncEndpoints
         }).Produces<SyncItemResult>()
           .Produces(StatusCodes.Status429TooManyRequests);
 
-        // --- Platform Browse Proxy (NodeID: PlatformBrowsing) ---
+        // --- Platform Browse Proxy
         // ADR_G6 (#1043): every browse route accepts an optional ?connectionId= so a non-primary
         // (allowlisted peer) connection can be browsed when establishing a link. Omitted → primary.
 
@@ -179,13 +179,14 @@ public static class SyncEndpoints
             HttpContext context,
             IPlatformSyncClient platformClient,
             SelfHostedDbContext db,
+            IVaultAccessService vaultAccessService,
             IPlatformConnectionService connectionService,
             IPlatformAuditLog auditLog,
             [FromQuery] Guid? connectionId,
             CancellationToken ct) =>
         {
-            if (!AuthorizationHelpers.IsAuthenticatedKnowzUser(context))
-                return AuthorizationHelpers.Forbidden();
+            if (await AuthorizePlatformSyncAdminAsync(context, db, vaultAccessService, ct) is { } denied)
+                return denied;
 
             var credential = await ResolvePlatformCredentialAsync(db, connectionService, connectionId, ct);
             if (credential is null)
@@ -222,6 +223,7 @@ public static class SyncEndpoints
             HttpContext context,
             IPlatformSyncClient platformClient,
             SelfHostedDbContext db,
+            IVaultAccessService vaultAccessService,
             IPlatformConnectionService connectionService,
             IPlatformAuditLog auditLog,
             [FromQuery] int? page,
@@ -230,8 +232,8 @@ public static class SyncEndpoints
             [FromQuery] Guid? connectionId,
             CancellationToken ct) =>
         {
-            if (!AuthorizationHelpers.IsAuthenticatedKnowzUser(context))
-                return AuthorizationHelpers.Forbidden();
+            if (await AuthorizePlatformSyncAdminAsync(context, db, vaultAccessService, ct) is { } denied)
+                return denied;
 
             var effectivePage = page ?? 1;
             var effectivePageSize = pageSize ?? 50;
@@ -279,12 +281,13 @@ public static class SyncEndpoints
             HttpContext context,
             IPlatformSyncClient platformClient,
             SelfHostedDbContext db,
+            IVaultAccessService vaultAccessService,
             IPlatformConnectionService connectionService,
             [FromQuery] Guid? connectionId,
             CancellationToken ct) =>
         {
-            if (!AuthorizationHelpers.IsAuthenticatedKnowzUser(context))
-                return AuthorizationHelpers.Forbidden();
+            if (await AuthorizePlatformSyncAdminAsync(context, db, vaultAccessService, ct) is { } denied)
+                return denied;
 
             var credential = await ResolvePlatformCredentialAsync(db, connectionService, connectionId, ct);
             if (credential is null)
@@ -330,16 +333,18 @@ public static class SyncEndpoints
             return Results.Ok(rows);
         }).Produces<IReadOnlyList<PlatformSyncRunDto>>();
 
-        // --- Platform Connection (NodeID: PlatformSyncConnection) ---
+        // --- Platform Connection
 
         // GET /api/v1/sync/connection — Current tenant's stored platform connection (masked).
         group.MapGet("/connection", async (
             HttpContext context,
+            SelfHostedDbContext db,
+            IVaultAccessService vaultAccessService,
             IPlatformConnectionService connectionService,
             CancellationToken ct) =>
         {
-            if (!AuthorizationHelpers.IsAuthenticatedKnowzUser(context))
-                return AuthorizationHelpers.Forbidden();
+            if (await AuthorizePlatformSyncAdminAsync(context, db, vaultAccessService, ct) is { } denied)
+                return denied;
 
             var dto = await connectionService.GetAsync(ct);
             if (dto is null)
@@ -354,11 +359,13 @@ public static class SyncEndpoints
         group.MapPut("/connection", async (
             HttpContext context,
             [FromBody] UpsertPlatformConnectionRequest request,
+            SelfHostedDbContext db,
+            IVaultAccessService vaultAccessService,
             IPlatformConnectionService connectionService,
             CancellationToken ct) =>
         {
-            if (!AuthorizationHelpers.IsAuthenticatedKnowzUser(context))
-                return AuthorizationHelpers.Forbidden();
+            if (await AuthorizePlatformSyncAdminAsync(context, db, vaultAccessService, ct) is { } denied)
+                return denied;
 
             if (RejectSelfPoint(context, request.PlatformApiUrl) is { } selfPoint)
                 return selfPoint;
@@ -380,11 +387,13 @@ public static class SyncEndpoints
         // Returns 409 if any VaultSyncLink still references it.
         group.MapDelete("/connection", async (
             HttpContext context,
+            SelfHostedDbContext db,
+            IVaultAccessService vaultAccessService,
             IPlatformConnectionService connectionService,
             CancellationToken ct) =>
         {
-            if (!AuthorizationHelpers.IsAuthenticatedKnowzUser(context))
-                return AuthorizationHelpers.Forbidden();
+            if (await AuthorizePlatformSyncAdminAsync(context, db, vaultAccessService, ct) is { } denied)
+                return denied;
 
             try
             {
@@ -403,11 +412,13 @@ public static class SyncEndpoints
         // POST /api/v1/sync/connection/test — Test the currently stored connection.
         group.MapPost("/connection/test", async (
             HttpContext context,
+            SelfHostedDbContext db,
+            IVaultAccessService vaultAccessService,
             IPlatformConnectionService connectionService,
             CancellationToken ct) =>
         {
-            if (!AuthorizationHelpers.IsAuthenticatedKnowzUser(context))
-                return AuthorizationHelpers.Forbidden();
+            if (await AuthorizePlatformSyncAdminAsync(context, db, vaultAccessService, ct) is { } denied)
+                return denied;
 
             var existing = await connectionService.GetAsync(ct);
             if (existing is not null && RejectSelfPoint(context, existing.PlatformApiUrl) is { } selfPoint)
@@ -425,11 +436,13 @@ public static class SyncEndpoints
         group.MapPost("/connection/test-candidate", async (
             HttpContext context,
             [FromBody] TestCandidateConnectionRequest request,
+            SelfHostedDbContext db,
+            IVaultAccessService vaultAccessService,
             IPlatformConnectionService connectionService,
             CancellationToken ct) =>
         {
-            if (!AuthorizationHelpers.IsAuthenticatedKnowzUser(context))
-                return AuthorizationHelpers.Forbidden();
+            if (await AuthorizePlatformSyncAdminAsync(context, db, vaultAccessService, ct) is { } denied)
+                return denied;
 
             if (RejectSelfPoint(context, request.PlatformApiUrl) is { } selfPoint)
                 return selfPoint;
@@ -452,11 +465,13 @@ public static class SyncEndpoints
         // GET /api/v1/sync/connections — All of the tenant's connections (masked), oldest first.
         group.MapGet("/connections", async (
             HttpContext context,
+            SelfHostedDbContext db,
+            IVaultAccessService vaultAccessService,
             IPlatformConnectionService connectionService,
             CancellationToken ct) =>
         {
-            if (!AuthorizationHelpers.IsAuthenticatedKnowzUser(context))
-                return AuthorizationHelpers.Forbidden();
+            if (await AuthorizePlatformSyncAdminAsync(context, db, vaultAccessService, ct) is { } denied)
+                return denied;
 
             var list = await connectionService.ListAsync(ct);
             context.Response.Headers.CacheControl = "no-store";
@@ -469,11 +484,13 @@ public static class SyncEndpoints
         group.MapPost("/connections", async (
             HttpContext context,
             [FromBody] UpsertPlatformConnectionRequest request,
+            SelfHostedDbContext db,
+            IVaultAccessService vaultAccessService,
             IPlatformConnectionService connectionService,
             CancellationToken ct) =>
         {
-            if (!AuthorizationHelpers.IsAuthenticatedKnowzUser(context))
-                return AuthorizationHelpers.Forbidden();
+            if (await AuthorizePlatformSyncAdminAsync(context, db, vaultAccessService, ct) is { } denied)
+                return denied;
 
             if (RejectSelfPoint(context, request.PlatformApiUrl) is { } selfPoint)
                 return selfPoint;
@@ -495,11 +512,13 @@ public static class SyncEndpoints
         group.MapGet("/connections/{connectionId:guid}", async (
             Guid connectionId,
             HttpContext context,
+            SelfHostedDbContext db,
+            IVaultAccessService vaultAccessService,
             IPlatformConnectionService connectionService,
             CancellationToken ct) =>
         {
-            if (!AuthorizationHelpers.IsAuthenticatedKnowzUser(context))
-                return AuthorizationHelpers.Forbidden();
+            if (await AuthorizePlatformSyncAdminAsync(context, db, vaultAccessService, ct) is { } denied)
+                return denied;
 
             var dto = await connectionService.GetByIdAsync(connectionId, ct);
             if (dto is null)
@@ -515,11 +534,13 @@ public static class SyncEndpoints
             Guid connectionId,
             HttpContext context,
             [FromBody] UpsertPlatformConnectionRequest request,
+            SelfHostedDbContext db,
+            IVaultAccessService vaultAccessService,
             IPlatformConnectionService connectionService,
             CancellationToken ct) =>
         {
-            if (!AuthorizationHelpers.IsAuthenticatedKnowzUser(context))
-                return AuthorizationHelpers.Forbidden();
+            if (await AuthorizePlatformSyncAdminAsync(context, db, vaultAccessService, ct) is { } denied)
+                return denied;
 
             if (RejectSelfPoint(context, request.PlatformApiUrl) is { } selfPoint)
                 return selfPoint;
@@ -545,11 +566,13 @@ public static class SyncEndpoints
         group.MapDelete("/connections/{connectionId:guid}", async (
             Guid connectionId,
             HttpContext context,
+            SelfHostedDbContext db,
+            IVaultAccessService vaultAccessService,
             IPlatformConnectionService connectionService,
             CancellationToken ct) =>
         {
-            if (!AuthorizationHelpers.IsAuthenticatedKnowzUser(context))
-                return AuthorizationHelpers.Forbidden();
+            if (await AuthorizePlatformSyncAdminAsync(context, db, vaultAccessService, ct) is { } denied)
+                return denied;
 
             try
             {
@@ -570,11 +593,13 @@ public static class SyncEndpoints
         group.MapPost("/connections/{connectionId:guid}/test", async (
             Guid connectionId,
             HttpContext context,
+            SelfHostedDbContext db,
+            IVaultAccessService vaultAccessService,
             IPlatformConnectionService connectionService,
             CancellationToken ct) =>
         {
-            if (!AuthorizationHelpers.IsAuthenticatedKnowzUser(context))
-                return AuthorizationHelpers.Forbidden();
+            if (await AuthorizePlatformSyncAdminAsync(context, db, vaultAccessService, ct) is { } denied)
+                return denied;
 
             var existing = await connectionService.GetByIdAsync(connectionId, ct);
             if (existing is not null && RejectSelfPoint(context, existing.PlatformApiUrl) is { } selfPoint)
@@ -591,6 +616,50 @@ public static class SyncEndpoints
 
         // Passive receive surface for peers (ADR_G6, #1043).
         app.MapSyncReceiveEndpoints(group);
+    }
+
+    /// <summary>
+    /// B4-R9-H3: Tenant-level platform browse and PlatformConnection management routes require an
+    /// active, unrestricted, non-sandboxed Admin or SuperAdmin in an active tenant.
+    /// </summary>
+    private static async Task<IResult?> AuthorizePlatformSyncAdminAsync(
+        HttpContext context,
+        SelfHostedDbContext db,
+        IVaultAccessService vaultAccessService,
+        CancellationToken ct)
+    {
+        if (!AuthorizationHelpers.IsAuthenticatedKnowzUser(context) || !AuthorizationHelpers.IsAdminOrAbove(context))
+            return AuthorizationHelpers.Forbidden("Admin access required for platform sync operations.");
+
+        if (context.RequestServices is not null && VaultEndpoints.GetSandboxVaultId(context).HasValue)
+            return AuthorizationHelpers.Forbidden("Platform sync operations are not permitted in a vault-sandboxed session.");
+
+        var tenantId = AuthorizationHelpers.GetCallerTenantId(context);
+        var userId = AuthorizationHelpers.GetCallerId(context);
+        if (!tenantId.HasValue || !userId.HasValue || userId.Value == Guid.Empty || tenantId.Value != db.CurrentTenantId)
+            return AuthorizationHelpers.Forbidden();
+
+        if (!await db.Tenants.AsNoTracking().AnyAsync(t => t.Id == tenantId.Value && t.IsActive, ct))
+            return AuthorizationHelpers.Forbidden("Tenant is suspended or inactive.");
+
+        var user = await db.Users.AsNoTracking().SingleOrDefaultAsync(u => u.Id == userId.Value && u.IsActive, ct);
+        if (user == null)
+            return AuthorizationHelpers.Forbidden();
+
+        var membership = await db.UserTenantMemberships.AsNoTracking()
+            .SingleOrDefaultAsync(m => m.UserId == userId.Value && m.TenantId == tenantId.Value, ct);
+        if (membership != null ? !membership.IsActive : user.TenantId != tenantId.Value)
+            return AuthorizationHelpers.Forbidden();
+
+        var effectiveRole = membership?.Role ?? user.Role;
+        if (!AuthorizationHelpers.IsPrivilegedRole(effectiveRole))
+            return AuthorizationHelpers.Forbidden("Admin access required for platform sync operations.");
+
+        if (await SyncVaultGrants.HasForeignPolicyAsync(db, tenantId.Value, userId.Value, ct) ||
+            !await vaultAccessService.HasAllVaultsAccessAsync(userId.Value, ct))
+            return AuthorizationHelpers.Forbidden("Unrestricted tenant admin access required for platform sync operations.");
+
+        return null;
     }
 
     private static string? GetCallerEmail(HttpContext context)
@@ -644,8 +713,13 @@ public static class SyncEndpoints
             return tuple;
 
 #pragma warning disable CS0618 // Legacy fallback for rows not yet migrated to PlatformConnection.
+        // B1-R8-H2: VaultSyncLinks has no tenant query filter; strictly scope legacy fallback to
+        // unmigrated links whose local vault belongs to the caller's current tenant and is live.
+        var currentTenantId = db.CurrentTenantId;
         var link = await db.VaultSyncLinks
             .AsNoTracking()
+            .Where(l => l.PlatformConnectionId == null
+                && db.Vaults.Any(v => v.Id == l.LocalVaultId && v.TenantId == currentTenantId && !v.IsDeleted))
             .OrderByDescending(l => l.UpdatedAt)
             .FirstOrDefaultAsync(ct);
 

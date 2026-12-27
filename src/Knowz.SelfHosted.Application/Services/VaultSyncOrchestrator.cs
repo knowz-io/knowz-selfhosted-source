@@ -539,14 +539,43 @@ public partial class VaultSyncOrchestrator : IVaultSyncOrchestrator
     /// Import a sync delta package using last-write-wins conflict resolution.
     /// </summary>
     private async Task<SyncDeltaImportResult> ImportSyncDeltaLocallyAsync(
-        global::Knowz.Core.Portability.PortableExportPackage package, Guid localVaultId, CancellationToken ct, VaultSyncLink? sourceLink = null)
+        global::Knowz.Core.Portability.PortableExportPackage package,
+        Guid localVaultId,
+        CancellationToken ct,
+        VaultSyncLink? sourceLink = null,
+        SyncImportCallerContext? callerContext = null)
     {
-        if (SelfHostedInlineSyncPolicy.HasProtectedGraph(package) || await SelfHostedInlineSyncPolicy.IsProtectedVaultAsync(_db, _tenantProvider.TenantId, localVaultId, ct))
+        var tenantId = _tenantProvider.TenantId;
+
+        if (await _db.Tenants.AsNoTracking().AnyAsync(t => t.Id == tenantId && !t.IsActive, ct))
+            throw SealedItemLockedException.OrdinaryWriteUnavailable();
+
+        if (callerContext?.SandboxVaultId is Guid sandboxVault && sandboxVault != localVaultId)
+            throw new UnauthorizedAccessException("Access denied to this vault.");
+
+        if (!await _db.Vaults.AsNoTracking().AnyAsync(v => v.Id == localVaultId && v.TenantId == tenantId && !v.IsDeleted, ct))
+            return new SyncDeltaImportResult { Success = false, Error = $"Vault {localVaultId} not found." };
+
+        var protectedVaultSet = (await SelfHostedInlineSyncPolicy.ProtectedVaultIds(_db, tenantId)
+            .Distinct()
+            .ToListAsync(ct)).ToHashSet();
+
+        if (SelfHostedInlineSyncPolicy.HasProtectedGraph(package) || protectedVaultSet.Contains(localVaultId))
+        {
+            if (callerContext != null)
+                throw SealedItemLockedException.OrdinaryWriteUnavailable();
             return new SyncDeltaImportResult { Success = false, Error = SelfHostedInlineSyncPolicy.Message };
+        }
+
+        var actorId = callerContext?.UserId ?? _db.PortableActorId;
+        var accessSvc = actorId.HasValue ? new VaultAccessService(_db) : null;
+        var hasAllVaultsForGlobalTombstones = callerContext != null
+            ? callerContext.HasAllVaults && !callerContext.SandboxVaultId.HasValue
+            : !actorId.HasValue || await accessSvc!.HasAllVaultsAccessAsync(actorId.Value, ct);
+
         // Npgsql/SQL Server EnableRetryOnFailure forbids user-initiated transactions
         // outside CreateExecutionStrategy (G3 live smoke: Sync delta import failed).
         var result = new SyncDeltaImportResult { Success = true };
-        var tenantId = _tenantProvider.TenantId;
         var strategy = _db.Database.CreateExecutionStrategy();
 
         await strategy.ExecuteAsync(async () =>
@@ -557,24 +586,30 @@ public partial class VaultSyncOrchestrator : IVaultSyncOrchestrator
             await using var transaction = await _db.Database.BeginTransactionAsync(ct);
             try
             {
-            // Import reference entities (last-write-wins)
+            // Import reference entities (last-write-wins; restricted/sandboxed callers cannot overwrite existing tenant-wide rows)
             result.Accepted += await SyncEntities(package.Data.Topics, _db.Topics, tenantId,
-                (pt, existing) => { existing.Name = pt.Name; existing.Description = pt.Description; existing.PlatformData = ExtensionJson(pt.ExtensionData); }, ct);
+                (pt, existing) => { existing.Name = pt.Name; existing.Description = pt.Description; existing.PlatformData = ExtensionJson(pt.ExtensionData); },
+                hasAllVaultsForGlobalTombstones, ct);
             var tagMap = await ResolveTagsAsync(package.Data.Tags, tenantId, ct);
             result.Accepted += await SyncEntities(package.Data.Persons, _db.Persons, tenantId,
-                (pp, existing) => { existing.Name = pp.Name; existing.PlatformData = ExtensionJson(pp.ExtensionData); }, ct);
+                (pp, existing) => { existing.Name = pp.Name; existing.PlatformData = ExtensionJson(pp.ExtensionData); },
+                hasAllVaultsForGlobalTombstones, ct);
             result.Accepted += await SyncEntities(package.Data.Locations, _db.Locations, tenantId,
-                (pl, existing) => { existing.Name = pl.Name; existing.PlatformData = ExtensionJson(pl.ExtensionData); }, ct);
+                (pl, existing) => { existing.Name = pl.Name; existing.PlatformData = ExtensionJson(pl.ExtensionData); },
+                hasAllVaultsForGlobalTombstones, ct);
             result.Accepted += await SyncEntities(package.Data.Events, _db.Events, tenantId,
-                (pe, existing) => { existing.Name = pe.Name; existing.PlatformData = ExtensionJson(pe.ExtensionData); }, ct);
+                (pe, existing) => { existing.Name = pe.Name; existing.PlatformData = ExtensionJson(pe.ExtensionData); },
+                hasAllVaultsForGlobalTombstones, ct);
 
-            await _db.SaveChangesAsync(ct);
+            await OrdinaryWriteCustody.SaveAsync(_db, [], localVaultId, ct);
 
             // Import knowledge items. For Commit / CommitHistory items we dedup by
-            // Source string (cross-instance-stable) rather than by Guid — NODE-5.
+            // Source string (cross-instance-stable) scoped to localVaultId — NODE-5 / B4-R8-01.
             // Map of pk.Id → receiver's local knowledge Id (used later when processing
             // Relationships to link sender-side source guids to receiver-side guids).
             var importedKnowledgeIdMap = new Dictionary<Guid, Guid>();
+            var mutatedExistingKnowledgeIds = new HashSet<Guid>();
+            var createdKnowledgeIds = new HashSet<Guid>();
 
             foreach (var pk in package.Data.KnowledgeItems)
             {
@@ -585,10 +620,14 @@ public partial class VaultSyncOrchestrator : IVaultSyncOrchestrator
                 global::Knowz.Core.Entities.Knowledge? existing = null;
                 if (isCommitScoped && !string.IsNullOrEmpty(pk.Source))
                 {
-                    existing = await _db.KnowledgeItems
-                        .IgnoreQueryFilters()
-                        .FirstOrDefaultAsync(
-                            k => k.TenantId == tenantId && k.Source == pk.Source, ct);
+                    existing = await (
+                        from k in _db.KnowledgeItems.IgnoreQueryFilters()
+                        join kv in _db.KnowledgeVaults.IgnoreQueryFilters()
+                            on k.Id equals kv.KnowledgeId
+                        where k.TenantId == tenantId
+                            && k.Source == pk.Source
+                            && kv.VaultId == localVaultId
+                        select k).FirstOrDefaultAsync(ct);
                 }
                 existing ??= await _db.KnowledgeItems
                     .IgnoreQueryFilters()
@@ -596,12 +635,20 @@ public partial class VaultSyncOrchestrator : IVaultSyncOrchestrator
 
                 if (existing != null)
                 {
+                    await ValidateExistingKnowledgeForMutationAsync(
+                        existing, tenantId, localVaultId, protectedVaultSet, sourceLink,
+                        callerContext, actorId, accessSvc, requireDelete: false, ct);
+
                     importedKnowledgeIdMap[pk.Id] = existing.Id;
                     if (sourceLink != null && !await _db.KnowledgeVaults.AnyAsync(v => v.KnowledgeId == existing.Id && v.VaultId == localVaultId, ct))
                     {
                         if (!await CanAddMembershipAsync(sourceLink, existing.Id, localVaultId, ct))
                             throw new UnauthorizedAccessException($"Cannot add vault membership for item {pk.Id}.");
                         _db.KnowledgeVaults.Add(new() { KnowledgeId = existing.Id, VaultId = localVaultId, TenantId = tenantId });
+                    }
+                    if (!existing.IsDeleted)
+                    {
+                        mutatedExistingKnowledgeIds.Add(existing.Id);
                     }
                     if (pk.UpdatedAt > existing.UpdatedAt)
                     {
@@ -626,6 +673,7 @@ public partial class VaultSyncOrchestrator : IVaultSyncOrchestrator
                     // the sender's Guid is not meaningful cross-instance.
                     var localId = isCommitScoped ? Guid.NewGuid() : pk.Id;
                     importedKnowledgeIdMap[pk.Id] = localId;
+                    createdKnowledgeIds.Add(localId);
 
                     var newItem = new global::Knowz.Core.Entities.Knowledge
                     {
@@ -699,17 +747,20 @@ public partial class VaultSyncOrchestrator : IVaultSyncOrchestrator
                 PortableKnowledgeLinks.Store(item, pk, locations, events, merge: false);
             }
 
-            // Persist knowledge items + junctions so the relationship resolver below
-            // can query the freshly-created commit children by Source / FilePath.
-            await _db.SaveChangesAsync(ct);
+            // Persist knowledge items + junctions under OrdinaryWriteCustody so the relationship
+            // resolver below can query freshly-created commit children by (VaultId, Source / FilePath).
+            await OrdinaryWriteCustody.SaveAsync(_db, mutatedExistingKnowledgeIds.ToList(), localVaultId, ct);
 
-            // NODE-5: Import commit-history-scoped relationships. Target resolution
-            // is by (VaultId, FilePath); orphan targets are recorded under the commit
-            // child's PlatformData.unlinkedFiles JSON array.
+            // NODE-5 / B4-R8-01: Import commit-history-scoped relationships strictly within localVaultId
+            // and ordinary custody, persisting via OrdinaryWriteCustody.SaveAsync.
             await ImportCommitRelationshipsAsync(
-                package.Data.KnowledgeItems, tenantId, localVaultId, ct);
+                package.Data.KnowledgeItems, tenantId, localVaultId, protectedVaultSet,
+                callerContext, actorId, accessSvc, ct);
 
-            // Import comments
+            // Import comments — strictly verify both existing comments and target knowledge belong
+            // to localVaultId, are ordinary/unprotected, and all containing vaults are writable.
+            var finalCustodyOwners = new HashSet<Guid>();
+            var addedCommentsById = new Dictionary<Guid, Guid>();
             foreach (var pc in package.Data.Comments)
             {
                 var existing = await _db.Comments
@@ -718,6 +769,24 @@ public partial class VaultSyncOrchestrator : IVaultSyncOrchestrator
 
                 if (existing != null)
                 {
+                    if (await _db.ShSealedComments.IgnoreQueryFilters().AsNoTracking().AnyAsync(s =>
+                            s.TenantId == tenantId && (s.Id == existing.Id || (s.OriginalCommentId == existing.Id && s.KnowledgeId == existing.KnowledgeId && s.LineageScope == "")), ct)
+                        || await _db.ShPayloadKeyReferences.IgnoreQueryFilters().AsNoTracking().AnyAsync(r =>
+                            r.TenantId == tenantId && !r.IsDeleted && r.OwnerKind == "comment" && r.OwnerId == existing.Id, ct))
+                    {
+                        throw SealedItemLockedException.OrdinaryWriteUnavailable();
+                    }
+
+                    var existingOwner = await _db.KnowledgeItems
+                        .IgnoreQueryFilters()
+                        .FirstOrDefaultAsync(k => k.TenantId == tenantId && k.Id == existing.KnowledgeId && !k.IsDeleted, ct)
+                        ?? throw new UnauthorizedAccessException($"Comment {existing.Id} target knowledge is unavailable.");
+
+                    await ValidateExistingKnowledgeForMutationAsync(
+                        existingOwner, tenantId, localVaultId, protectedVaultSet, sourceLink: null,
+                        callerContext, actorId, accessSvc, requireDelete: false, ct);
+                    finalCustodyOwners.Add(existingOwner.Id);
+
                     if (pc.UpdatedAt > existing.UpdatedAt)
                     {
                         existing.Body = pc.Body;
@@ -734,11 +803,34 @@ public partial class VaultSyncOrchestrator : IVaultSyncOrchestrator
                 }
                 else
                 {
+                    var targetKnowledgeId = importedKnowledgeIdMap.GetValueOrDefault(pc.KnowledgeId, pc.KnowledgeId);
+                    if (!createdKnowledgeIds.Contains(targetKnowledgeId))
+                    {
+                        var targetKnowledge = await _db.KnowledgeItems
+                            .IgnoreQueryFilters()
+                            .FirstOrDefaultAsync(k => k.TenantId == tenantId && k.Id == targetKnowledgeId && !k.IsDeleted, ct)
+                            ?? throw new UnauthorizedAccessException($"Target knowledge item {targetKnowledgeId} not found in vault {localVaultId}.");
+
+                        await ValidateExistingKnowledgeForMutationAsync(
+                            targetKnowledge, tenantId, localVaultId, protectedVaultSet, sourceLink: null,
+                            callerContext, actorId, accessSvc, requireDelete: false, ct);
+                        finalCustodyOwners.Add(targetKnowledge.Id);
+                    }
+
+                    if (pc.ParentCommentId is Guid parentCommentId)
+                    {
+                        var parentValid = (addedCommentsById.TryGetValue(parentCommentId, out var addedParentKid) && addedParentKid == targetKnowledgeId)
+                            || await _db.Comments.IgnoreQueryFilters().AsNoTracking()
+                                .AnyAsync(c => c.TenantId == tenantId && c.Id == parentCommentId && c.KnowledgeId == targetKnowledgeId && !c.IsDeleted, ct);
+                        if (!parentValid)
+                            throw new UnauthorizedAccessException($"Parent comment {parentCommentId} does not belong to target knowledge {targetKnowledgeId}.");
+                    }
+
                     _db.Comments.Add(new global::Knowz.Core.Entities.KnowledgeComment
                     {
                         Id = pc.Id,
                         TenantId = tenantId,
-                        KnowledgeId = importedKnowledgeIdMap.GetValueOrDefault(pc.KnowledgeId, pc.KnowledgeId),
+                        KnowledgeId = targetKnowledgeId,
                         ParentCommentId = pc.ParentCommentId,
                         AuthorName = pc.AuthorName,
                         IsAnswer = pc.IsAnswer,
@@ -748,28 +840,49 @@ public partial class VaultSyncOrchestrator : IVaultSyncOrchestrator
                         CreatedAt = AsUtc(pc.CreatedAt),
                         UpdatedAt = AsUtc(pc.UpdatedAt),
                     });
+                    addedCommentsById[pc.Id] = targetKnowledgeId;
                     result.Accepted++;
                 }
             }
 
             foreach (var (source, dest) in importedKnowledgeIdMap) result.KnowledgeMappings[source] = dest;
 
-            // Process tombstones
+            // Process tombstones with strict vault/custody/delete authorization.
             if (package.Tombstones != null)
             {
                 foreach (var tombstone in package.Tombstones)
                 {
-                    if (await ApplyTombstoneAsync(tenantId, tombstone, ct))
+                    var appliedKnowledgeId = await ApplyTombstoneAsync(
+                        tenantId, localVaultId, tombstone, protectedVaultSet,
+                        callerContext, actorId, accessSvc, hasAllVaultsForGlobalTombstones, ct);
+                    if (appliedKnowledgeId.Applied)
+                    {
                         result.TombstonesApplied++;
+                        if (appliedKnowledgeId.KnowledgeId.HasValue)
+                            finalCustodyOwners.Add(appliedKnowledgeId.KnowledgeId.Value);
+                    }
                 }
             }
 
-            await _db.SaveChangesAsync(ct);
+            await OrdinaryWriteCustody.SaveAsync(_db, finalCustodyOwners.ToList(), localVaultId, ct);
             await transaction.CommitAsync(ct);
+            }
+            catch (UnauthorizedAccessException)
+            {
+                await transaction.RollbackAsync(ct);
+                _db.ChangeTracker.Clear();
+                throw;
+            }
+            catch (SealedItemLockedException)
+            {
+                await transaction.RollbackAsync(ct);
+                _db.ChangeTracker.Clear();
+                throw;
             }
             catch (Exception ex)
             {
                 await transaction.RollbackAsync(ct);
+                _db.ChangeTracker.Clear();
                 _logger.LogError(ex, "Sync delta import failed");
                 result.Success = false;
                 result.Error = ex.Message;
@@ -790,6 +903,13 @@ public partial class VaultSyncOrchestrator : IVaultSyncOrchestrator
         CancellationToken ct = default)
         => ImportSyncDeltaLocallyAsync(package, localVaultId, ct);
 
+    public Task<SyncDeltaImportResult> ImportSyncDeltaAsync(
+        global::Knowz.Core.Portability.PortableExportPackage package,
+        Guid localVaultId,
+        SyncImportCallerContext? callerContext,
+        CancellationToken ct = default)
+        => ImportSyncDeltaLocallyAsync(package, localVaultId, ct, sourceLink: null, callerContext: callerContext);
+
     /// <summary>
     /// NODE-5: test-only entry point into the vault-import path. Public so tests can
     /// exercise relationship payload resolution without spinning up the full
@@ -800,6 +920,84 @@ public partial class VaultSyncOrchestrator : IVaultSyncOrchestrator
         Guid localVaultId,
         CancellationToken ct = default)
         => ImportSyncDeltaLocallyAsync(package, localVaultId, ct);
+
+    private async Task ValidateExistingKnowledgeForMutationAsync(
+        global::Knowz.Core.Entities.Knowledge existing,
+        Guid tenantId,
+        Guid localVaultId,
+        HashSet<Guid> protectedVaultSet,
+        VaultSyncLink? sourceLink,
+        SyncImportCallerContext? callerContext,
+        Guid? actorId,
+        VaultAccessService? accessSvc,
+        bool requireDelete,
+        CancellationToken ct)
+    {
+        // Custody checks first: never mutate or tombstone sealed, recovery-state, field-encrypted,
+        // key-ref, or protected-file-owning items via inline sync.
+        if (existing.PortableRecoveryState != null
+            || existing.EncryptedFieldsJson != null
+            || await _db.ShSealedKnowledge.IgnoreQueryFilters().AsNoTracking()
+                .AnyAsync(s => s.TenantId == tenantId && s.KnowledgeId == existing.Id, ct)
+            || await _db.ShPayloadKeyReferences.IgnoreQueryFilters().AsNoTracking()
+                .AnyAsync(r => r.TenantId == tenantId && !r.IsDeleted && r.OwnerKind == "knowledge" && r.Role == "body" && r.OwnerId == existing.Id, ct)
+            || (await KnowledgeService.ProtectedFileOwnersAsync(_db, [existing.Id], ct)).Count != 0)
+        {
+            throw SealedItemLockedException.OrdinaryWriteUnavailable();
+        }
+
+        var itemVaultIds = await _db.KnowledgeVaults
+            .IgnoreQueryFilters()
+            .AsNoTracking()
+            .Where(kv => kv.KnowledgeId == existing.Id)
+            .Select(kv => kv.VaultId)
+            .Distinct()
+            .ToListAsync(ct);
+
+        if (!itemVaultIds.Contains(localVaultId))
+        {
+            if (sourceLink != null && !requireDelete)
+            {
+                if (!await CanAddMembershipAsync(sourceLink, existing.Id, localVaultId, ct))
+                    throw new UnauthorizedAccessException($"Cannot add vault membership for item {existing.Id}.");
+            }
+            else
+            {
+                throw new UnauthorizedAccessException($"Knowledge item {existing.Id} does not belong to vault {localVaultId}.");
+            }
+        }
+
+        if (itemVaultIds.Any(v => protectedVaultSet.Contains(v)))
+            throw SealedItemLockedException.OrdinaryWriteUnavailable();
+
+        if (itemVaultIds.Count > 0)
+        {
+            var liveVaultCount = await _db.Vaults
+                .IgnoreQueryFilters()
+                .AsNoTracking()
+                .CountAsync(v => v.TenantId == tenantId && !v.IsDeleted && itemVaultIds.Contains(v.Id), ct);
+            if (liveVaultCount != itemVaultIds.Count)
+                throw new UnauthorizedAccessException($"Knowledge item {existing.Id} belongs to an unavailable vault.");
+        }
+
+        if (callerContext?.SandboxVaultId is Guid sandboxVault && itemVaultIds.Any(v => v != sandboxVault))
+            throw new UnauthorizedAccessException($"Knowledge item {existing.Id} spans outside the active sandbox vault.");
+
+        if (requireDelete && callerContext != null && !callerContext.CanDelete)
+            throw new UnauthorizedAccessException($"Delete permission required on vault {localVaultId}.");
+
+        if (actorId.HasValue && accessSvc != null)
+        {
+            foreach (var v in itemVaultIds)
+            {
+                var allowed = requireDelete
+                    ? await accessSvc.HasVaultAccessAsync(actorId.Value, v, requireWrite: true, requireDelete: true, ct: ct)
+                    : await accessSvc.HasVaultAccessAsync(actorId.Value, v, requireWrite: true, ct: ct);
+                if (!allowed)
+                    throw new UnauthorizedAccessException($"Access denied on vault {v} for knowledge item {existing.Id}.");
+            }
+        }
+    }
 
     /// <summary>
     /// NODE-5: resolve and persist commit-history-scoped <c>KnowledgeRelationship</c>
@@ -813,12 +1011,16 @@ public partial class VaultSyncOrchestrator : IVaultSyncOrchestrator
     /// <c>(TenantId, SourceKnowledgeId, TargetKnowledgeId, RelationshipType)</c> already
     /// exists. This handles the "re-sync same commit" case without relying on a DB
     /// unique-index violation.
-    /// See <c>knowzcode/specs/SVC_PlatformSyncRelationshipPayload.md</c>.
+    /// See <c>docs/specs/SVC_PlatformSyncRelationshipPayload.md</c>.
     /// </summary>
     private async Task ImportCommitRelationshipsAsync(
         List<global::Knowz.Core.Portability.PortableKnowledge> incomingKnowledge,
         Guid tenantId,
         Guid localVaultId,
+        HashSet<Guid> protectedVaultSet,
+        SyncImportCallerContext? callerContext,
+        Guid? actorId,
+        VaultAccessService? accessSvc,
         CancellationToken ct)
     {
         var commitItems = incomingKnowledge
@@ -829,11 +1031,12 @@ public partial class VaultSyncOrchestrator : IVaultSyncOrchestrator
 
         if (commitItems.Count == 0) return;
 
+        var mutatedSourceIds = new HashSet<Guid>();
+
         foreach (var pk in commitItems)
         {
-            // Resolve the source commit child by its Source string. We use the
-            // pk.Source directly because the receiver's commit child should carry
-            // the same Source string (the sender just wrote it from GitCommitHistoryService).
+            // Resolve the source commit child by its Source string scoped to localVaultId
+            // (never cross-vault or protected/sealed commits).
             if (string.IsNullOrEmpty(pk.Source))
             {
                 _logger.LogDebug(
@@ -841,38 +1044,71 @@ public partial class VaultSyncOrchestrator : IVaultSyncOrchestrator
                 continue;
             }
 
-            var sourceChild = await _db.KnowledgeItems
-                .IgnoreQueryFilters()
-                .FirstOrDefaultAsync(
-                    k => k.TenantId == tenantId && k.Source == pk.Source && !k.IsDeleted, ct);
+            var sourceChild = await (
+                from k in _db.KnowledgeItems.IgnoreQueryFilters()
+                join kv in _db.KnowledgeVaults.IgnoreQueryFilters()
+                    on k.Id equals kv.KnowledgeId
+                where k.TenantId == tenantId
+                    && !k.IsDeleted
+                    && k.Source == pk.Source
+                    && k.PortableRecoveryState == null
+                    && k.EncryptedFieldsJson == null
+                    && kv.VaultId == localVaultId
+                    && !_db.ShSealedKnowledge.IgnoreQueryFilters().Any(s => s.TenantId == tenantId && s.KnowledgeId == k.Id)
+                    && !_db.ShPayloadKeyReferences.IgnoreQueryFilters().Any(r =>
+                        r.TenantId == tenantId && !r.IsDeleted && r.OwnerKind == "knowledge" && r.Role == "body" && r.OwnerId == k.Id)
+                select k).FirstOrDefaultAsync(ct);
+
             if (sourceChild == null)
             {
                 _logger.LogDebug(
-                    "Commit relationship payload — source commit child not yet present on receiver: {Source}",
-                    pk.Source);
+                    "Commit relationship payload — ordinary source commit child not present in vault {VaultId}: {Source}",
+                    localVaultId, pk.Source);
                 continue;
             }
 
+            await ValidateExistingKnowledgeForMutationAsync(
+                sourceChild, tenantId, localVaultId, protectedVaultSet, sourceLink: null,
+                callerContext, actorId, accessSvc, requireDelete: false, ct);
+
             var orphanPaths = new List<string>();
+            var touched = false;
             foreach (var rel in pk.Relationships!)
             {
-                // PartOf: resolve the parent CommitHistory via its own Source string
-                // (derived from the source child's Source by swapping :commit:{sha} → :commit-history).
+                // PartOf: resolve the parent CommitHistory via its own Source string within localVaultId.
                 if (rel.RelationshipType == global::Knowz.Core.Enums.KnowledgeRelationshipType.PartOf)
                 {
                     var parentSource = BuildCommitHistoryParentSource(pk.Source);
                     if (parentSource == null) continue;
 
-                    var parent = await _db.KnowledgeItems
-                        .IgnoreQueryFilters()
-                        .FirstOrDefaultAsync(
-                            k => k.TenantId == tenantId && k.Source == parentSource && !k.IsDeleted, ct);
+                    var parent = await (
+                        from k in _db.KnowledgeItems.IgnoreQueryFilters()
+                        join kv in _db.KnowledgeVaults.IgnoreQueryFilters()
+                            on k.Id equals kv.KnowledgeId
+                        where k.TenantId == tenantId
+                            && !k.IsDeleted
+                            && k.Source == parentSource
+                            && k.PortableRecoveryState == null
+                            && k.EncryptedFieldsJson == null
+                            && kv.VaultId == localVaultId
+                            && !_db.ShSealedKnowledge.IgnoreQueryFilters().Any(s => s.TenantId == tenantId && s.KnowledgeId == k.Id)
+                            && !_db.ShPayloadKeyReferences.IgnoreQueryFilters().Any(r =>
+                                r.TenantId == tenantId && !r.IsDeleted && r.OwnerKind == "knowledge" && r.Role == "body" && r.OwnerId == k.Id)
+                        select k).FirstOrDefaultAsync(ct);
+
+                    if (parent != null && protectedVaultSet.Count > 0)
+                    {
+                        var parentInProtected = await _db.KnowledgeVaults.IgnoreQueryFilters().AsNoTracking()
+                            .AnyAsync(kv => kv.KnowledgeId == parent.Id && protectedVaultSet.Contains(kv.VaultId), ct);
+                        if (parentInProtected) parent = null;
+                    }
                     if (parent == null) continue;
 
                     await global::Knowz.SelfHosted.Application.Services.Shared.KnowledgeRelationshipHelpers
                         .UpsertRelationshipAsync(
                             _db, tenantId, sourceChild.Id, parent.Id,
                             global::Knowz.Core.Enums.KnowledgeRelationshipType.PartOf, ct);
+                    touched = true;
                 }
                 else if (rel.RelationshipType == global::Knowz.Core.Enums.KnowledgeRelationshipType.References)
                 {
@@ -881,17 +1117,29 @@ public partial class VaultSyncOrchestrator : IVaultSyncOrchestrator
                         continue;
                     }
 
-                    // Target file resolution by (VaultId, FilePath): the knowledge must
-                    // be a member of the receiver's local vault.
+                    // Target file resolution by (VaultId, FilePath): must be an ordinary member
+                    // of the receiver's local vault (never sealed/encrypted/recovery/protected-vault).
                     var targetFile = await (
                         from k in _db.KnowledgeItems.IgnoreQueryFilters()
                         join kv in _db.KnowledgeVaults.IgnoreQueryFilters()
                             on k.Id equals kv.KnowledgeId
                         where k.TenantId == tenantId
                             && !k.IsDeleted
+                            && k.PortableRecoveryState == null
+                            && k.EncryptedFieldsJson == null
                             && k.FilePath == rel.TargetFilePath
                             && kv.VaultId == localVaultId
+                            && !_db.ShSealedKnowledge.IgnoreQueryFilters().Any(s => s.TenantId == tenantId && s.KnowledgeId == k.Id)
+                            && !_db.ShPayloadKeyReferences.IgnoreQueryFilters().Any(r =>
+                                r.TenantId == tenantId && !r.IsDeleted && r.OwnerKind == "knowledge" && r.Role == "body" && r.OwnerId == k.Id)
                         select k).FirstOrDefaultAsync(ct);
+
+                    if (targetFile != null && protectedVaultSet.Count > 0)
+                    {
+                        var targetInProtected = await _db.KnowledgeVaults.IgnoreQueryFilters().AsNoTracking()
+                            .AnyAsync(kv => kv.KnowledgeId == targetFile.Id && protectedVaultSet.Contains(kv.VaultId), ct);
+                        if (targetInProtected) targetFile = null;
+                    }
 
                     if (targetFile == null)
                     {
@@ -903,6 +1151,7 @@ public partial class VaultSyncOrchestrator : IVaultSyncOrchestrator
                         .UpsertRelationshipAsync(
                             _db, tenantId, sourceChild.Id, targetFile.Id,
                             global::Knowz.Core.Enums.KnowledgeRelationshipType.References, ct);
+                    touched = true;
                 }
             }
 
@@ -911,10 +1160,19 @@ public partial class VaultSyncOrchestrator : IVaultSyncOrchestrator
                 sourceChild.PlatformData = global::Knowz.SelfHosted.Application.Services.Shared.KnowledgeRelationshipHelpers
                     .MergeUnlinkedFiles(sourceChild.PlatformData, orphanPaths);
                 sourceChild.UpdatedAt = DateTime.UtcNow;
+                touched = true;
+            }
+
+            if (touched)
+            {
+                mutatedSourceIds.Add(sourceChild.Id);
             }
         }
 
-        await _db.SaveChangesAsync(ct);
+        if (mutatedSourceIds.Count > 0)
+        {
+            await OrdinaryWriteCustody.SaveAsync(_db, mutatedSourceIds.ToList(), localVaultId, ct);
+        }
     }
 
     /// <summary>
@@ -976,6 +1234,7 @@ public partial class VaultSyncOrchestrator : IVaultSyncOrchestrator
         DbSet<TEntity> dbSet,
         Guid tenantId,
         Action<TPortable, TEntity> updateAction,
+        bool allowUpdateExisting,
         CancellationToken ct)
         where TPortable : class
         where TEntity : class, global::Knowz.Core.Interfaces.ISelfHostedEntity
@@ -991,7 +1250,7 @@ public partial class VaultSyncOrchestrator : IVaultSyncOrchestrator
 
             if (existing != null)
             {
-                if (updatedAt > existing.UpdatedAt)
+                if (allowUpdateExisting && updatedAt > existing.UpdatedAt)
                 {
                     updateAction(item, existing);
                     existing.UpdatedAt = updatedAt;
@@ -1014,7 +1273,16 @@ public partial class VaultSyncOrchestrator : IVaultSyncOrchestrator
         return count;
     }
 
-    private async Task<bool> ApplyTombstoneAsync(Guid tenantId, global::Knowz.Core.Portability.SyncTombstoneDto tombstone, CancellationToken ct)
+    private async Task<(bool Applied, Guid? KnowledgeId)> ApplyTombstoneAsync(
+        Guid tenantId,
+        Guid localVaultId,
+        global::Knowz.Core.Portability.SyncTombstoneDto tombstone,
+        HashSet<Guid> protectedVaultSet,
+        SyncImportCallerContext? callerContext,
+        Guid? actorId,
+        VaultAccessService? accessSvc,
+        bool hasAllVaultsForGlobalTombstones,
+        CancellationToken ct)
     {
         // ISelfHostedEntity has no DeletedAt — only IsDeleted + UpdatedAt
         switch (tombstone.EntityType)
@@ -1022,50 +1290,64 @@ public partial class VaultSyncOrchestrator : IVaultSyncOrchestrator
             case "Knowledge":
                 var k = await _db.KnowledgeItems.IgnoreQueryFilters()
                     .FirstOrDefaultAsync(x => x.TenantId == tenantId && x.Id == tombstone.EntityId, ct);
-                if (k != null && !k.IsDeleted && tombstone.DeletedAt > k.UpdatedAt)
+                if (k != null && !k.IsDeleted)
                 {
-                    k.IsDeleted = true; k.UpdatedAt = AsUtc(tombstone.DeletedAt);
-                    return true;
+                    await ValidateExistingKnowledgeForMutationAsync(
+                        k, tenantId, localVaultId, protectedVaultSet, sourceLink: null,
+                        callerContext, actorId, accessSvc, requireDelete: true, ct);
+                    if (tombstone.DeletedAt > k.UpdatedAt)
+                    {
+                        k.IsDeleted = true; k.UpdatedAt = AsUtc(tombstone.DeletedAt);
+                        return (true, k.Id);
+                    }
                 }
                 break;
             case "Topic":
+                if (!hasAllVaultsForGlobalTombstones)
+                    throw new UnauthorizedAccessException("Tombstoning tenant-wide Topic entities requires unrestricted tenant access.");
                 var t = await _db.Topics.IgnoreQueryFilters()
                     .FirstOrDefaultAsync(x => x.TenantId == tenantId && x.Id == tombstone.EntityId, ct);
                 if (t != null && !t.IsDeleted && tombstone.DeletedAt > t.UpdatedAt)
                 {
                     t.IsDeleted = true; t.UpdatedAt = AsUtc(tombstone.DeletedAt);
-                    return true;
+                    return (true, null);
                 }
                 break;
             case "Person":
+                if (!hasAllVaultsForGlobalTombstones)
+                    throw new UnauthorizedAccessException("Tombstoning tenant-wide Person entities requires unrestricted tenant access.");
                 var p = await _db.Persons.IgnoreQueryFilters()
                     .FirstOrDefaultAsync(x => x.TenantId == tenantId && x.Id == tombstone.EntityId, ct);
                 if (p != null && !p.IsDeleted && tombstone.DeletedAt > p.UpdatedAt)
                 {
                     p.IsDeleted = true; p.UpdatedAt = AsUtc(tombstone.DeletedAt);
-                    return true;
+                    return (true, null);
                 }
                 break;
             case "Location":
+                if (!hasAllVaultsForGlobalTombstones)
+                    throw new UnauthorizedAccessException("Tombstoning tenant-wide Location entities requires unrestricted tenant access.");
                 var l = await _db.Locations.IgnoreQueryFilters()
                     .FirstOrDefaultAsync(x => x.TenantId == tenantId && x.Id == tombstone.EntityId, ct);
                 if (l != null && !l.IsDeleted && tombstone.DeletedAt > l.UpdatedAt)
                 {
                     l.IsDeleted = true; l.UpdatedAt = AsUtc(tombstone.DeletedAt);
-                    return true;
+                    return (true, null);
                 }
                 break;
             case "Event":
+                if (!hasAllVaultsForGlobalTombstones)
+                    throw new UnauthorizedAccessException("Tombstoning tenant-wide Event entities requires unrestricted tenant access.");
                 var e = await _db.Events.IgnoreQueryFilters()
                     .FirstOrDefaultAsync(x => x.TenantId == tenantId && x.Id == tombstone.EntityId, ct);
                 if (e != null && !e.IsDeleted && tombstone.DeletedAt > e.UpdatedAt)
                 {
                     e.IsDeleted = true; e.UpdatedAt = AsUtc(tombstone.DeletedAt);
-                    return true;
+                    return (true, null);
                 }
                 break;
         }
-        return false;
+        return (false, null);
     }
 
     public async Task<VaultSyncStatusDto?> GetStatusAsync(Guid localVaultId, CancellationToken ct = default)
@@ -1611,3 +1893,9 @@ public partial class VaultSyncOrchestrator : IVaultSyncOrchestrator
         };
     }
 }
+
+public sealed record SyncImportCallerContext(
+    Guid UserId,
+    bool HasAllVaults,
+    bool CanDelete,
+    Guid? SandboxVaultId);

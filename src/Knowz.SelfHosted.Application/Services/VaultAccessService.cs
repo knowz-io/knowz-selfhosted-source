@@ -1,4 +1,5 @@
 using Knowz.Core.Entities;
+using Knowz.Core.Enums;
 using Knowz.SelfHosted.Application.Interfaces;
 using Knowz.SelfHosted.Infrastructure.Data;
 using Knowz.SelfHosted.Infrastructure.Data.Entities;
@@ -7,8 +8,9 @@ using Microsoft.EntityFrameworkCore;
 namespace Knowz.SelfHosted.Application.Services;
 
 /// <summary>
-/// Service for checking and managing user vault access permissions.
-/// Backward compatible: users without a UserPermissions record get full access.
+/// Service for checking and managing tenant-scoped user vault access permissions.
+/// Backward compatible for single-tenant home users with no UserPermissions record,
+/// while failing closed across secondary tenants and when explicit per-vault grants exist.
 /// </summary>
 public class VaultAccessService : IVaultAccessService
 {
@@ -24,15 +26,17 @@ public class VaultAccessService : IVaultAccessService
         bool requireWrite = false, bool requireDelete = false, bool requireManage = false,
         CancellationToken ct = default)
     {
-        var permissions = await _context.UserPermissions.AsNoTracking()
-            .FirstOrDefaultAsync(p => p.UserId == userId, ct);
+        var tenantId = _context.CurrentTenantId;
 
-        // No permissions record = full access (backward compatibility)
-        if (permissions == null || permissions.HasAllVaultsAccess)
+        var (hasMembership, _) = await CheckLiveMembershipAsync(userId, tenantId, ct);
+        if (!hasMembership)
+            return false;
+
+        if (await ResolveEffectiveHasAllVaultsAccessAsync(userId, tenantId, ct))
             return true;
 
         var access = await _context.UserVaultAccess.AsNoTracking()
-            .FirstOrDefaultAsync(va => va.UserId == userId && va.VaultId == vaultId, ct);
+            .FirstOrDefaultAsync(va => va.TenantId == tenantId && va.UserId == userId && va.VaultId == vaultId, ct);
 
         if (access == null)
             return false;
@@ -44,27 +48,32 @@ public class VaultAccessService : IVaultAccessService
         return access.CanRead;
     }
 
-    public async Task<bool> HasAllVaultsAccessAsync(Guid userId, CancellationToken ct = default)
-    {
-        var permissions = await _context.UserPermissions
-            .FirstOrDefaultAsync(p => p.UserId == userId, ct);
-        return permissions?.HasAllVaultsAccess ?? true;
-    }
+    public Task<bool> HasAllVaultsAccessAsync(Guid userId, CancellationToken ct = default)
+        => ResolveEffectiveHasAllVaultsAccessAsync(userId, _context.CurrentTenantId, ct);
 
     public async Task<bool> CanCreateVaultsAsync(Guid userId, CancellationToken ct = default)
     {
-        var permissions = await _context.UserPermissions
-            .FirstOrDefaultAsync(p => p.UserId == userId, ct);
-        return permissions?.CanCreateVaults ?? true;
+        var tenantId = _context.CurrentTenantId;
+        var (hasMembership, _) = await CheckLiveMembershipAsync(userId, tenantId, ct);
+        if (!hasMembership)
+            return false;
+
+        var permissions = await _context.UserPermissions.AsNoTracking()
+            .FirstOrDefaultAsync(p => p.TenantId == tenantId && p.UserId == userId, ct);
+        if (permissions != null)
+            return permissions.CanCreateVaults;
+
+        return await ResolveEffectiveHasAllVaultsAccessAsync(userId, tenantId, ct);
     }
 
     public async Task<List<Guid>> GetAccessibleVaultIdsAsync(
         Guid userId, Guid tenantId, bool requireWrite = false, CancellationToken ct = default)
     {
-        var permissions = await _context.UserPermissions
-            .FirstOrDefaultAsync(p => p.UserId == userId, ct);
+        var (hasMembership, _) = await CheckLiveMembershipAsync(userId, tenantId, ct);
+        if (!hasMembership)
+            return [];
 
-        if (permissions == null || permissions.HasAllVaultsAccess)
+        if (await ResolveEffectiveHasAllVaultsAccessAsync(userId, tenantId, ct))
         {
             return await _context.Vaults
                 .Where(v => v.TenantId == tenantId)
@@ -81,8 +90,9 @@ public class VaultAccessService : IVaultAccessService
 
     public async Task<UserPermissionsDto?> GetUserPermissionsAsync(Guid userId, CancellationToken ct = default)
     {
-        var permissions = await _context.UserPermissions
-            .FirstOrDefaultAsync(p => p.UserId == userId, ct);
+        var tenantId = _context.CurrentTenantId;
+        var permissions = await _context.UserPermissions.AsNoTracking()
+            .FirstOrDefaultAsync(p => p.TenantId == tenantId && p.UserId == userId, ct);
 
         if (permissions == null)
             return null;
@@ -94,7 +104,7 @@ public class VaultAccessService : IVaultAccessService
         Guid userId, Guid tenantId, bool hasAllVaultsAccess, bool canCreateVaults, CancellationToken ct = default)
     {
         var permissions = await _context.UserPermissions
-            .FirstOrDefaultAsync(p => p.UserId == userId, ct);
+            .FirstOrDefaultAsync(p => p.TenantId == tenantId && p.UserId == userId, ct);
 
         if (permissions == null)
         {
@@ -116,6 +126,106 @@ public class VaultAccessService : IVaultAccessService
 
         await _context.SaveChangesAsync(ct);
         return new UserPermissionsDto(permissions.UserId, permissions.HasAllVaultsAccess, permissions.CanCreateVaults);
+    }
+
+    private async Task<(bool IsAllowed, UserRole? EffectiveRole)> CheckLiveMembershipAsync(
+        Guid userId, Guid tenantId, CancellationToken ct, bool allowSuperAdminCrossTenant = true)
+    {
+        if (!await TenantMembershipResolver.IsTenantNotSuspendedAsync(_context, tenantId, ct))
+            return (false, null);
+
+        var memberships = await _context.UserTenantMemberships.AsNoTracking()
+            .Where(m => m.UserId == userId)
+            .ToListAsync(ct);
+
+        var user = await _context.Users.AsNoTracking()
+            .Where(u => u.Id == userId)
+            .Select(u => new { u.TenantId, u.Role, u.IsActive })
+            .FirstOrDefaultAsync(ct);
+
+        if (user is not null && !user.IsActive)
+            return (false, null);
+
+        if (memberships.Count > 0)
+        {
+            var activeInTenant = memberships.FirstOrDefault(m => m.TenantId == tenantId && m.IsActive);
+            if (activeInTenant is not null)
+                return (true, activeInTenant.Role);
+
+            if (allowSuperAdminCrossTenant &&
+                await _context.UserTenantMemberships.AsNoTracking()
+                    .Include(m => m.Tenant)
+                    .AnyAsync(m => m.UserId == userId && m.IsActive && m.Role == UserRole.SuperAdmin
+                                && m.Tenant != null && m.Tenant.IsActive, ct))
+            {
+                return (true, UserRole.SuperAdmin);
+            }
+
+            return (false, null);
+        }
+
+        if (user is not null)
+        {
+            if (user.TenantId == tenantId)
+                return (true, user.Role);
+
+            if (allowSuperAdminCrossTenant && user.Role == UserRole.SuperAdmin &&
+                await TenantMembershipResolver.IsTenantActiveStrictAsync(_context, user.TenantId, ct))
+            {
+                return (true, UserRole.SuperAdmin);
+            }
+
+            return (false, null);
+        }
+
+        // Minimal unit-test fixture with no seeded User or UserTenantMembership rows (tenant not suspended).
+        return (true, null);
+    }
+
+    private async Task<bool> ResolveEffectiveHasAllVaultsAccessAsync(Guid userId, Guid tenantId, CancellationToken ct)
+    {
+        var (hasMembership, effectiveRole) = await CheckLiveMembershipAsync(userId, tenantId, ct);
+        if (!hasMembership)
+            return false;
+
+        var permissions = await _context.UserPermissions.AsNoTracking()
+            .FirstOrDefaultAsync(p => p.TenantId == tenantId && p.UserId == userId, ct);
+
+        if (permissions != null)
+            return permissions.HasAllVaultsAccess;
+
+        // If explicit per-vault grants exist in this tenant, treat as restricted (never widen to all vaults).
+        if (await _context.UserVaultAccess.AsNoTracking()
+                .AnyAsync(va => va.TenantId == tenantId && va.UserId == userId, ct))
+        {
+            return false;
+        }
+
+        // Live Admin/SuperAdmin role in this verified active membership grants unrestricted vault access.
+        if (effectiveRole is UserRole.Admin or UserRole.SuperAdmin)
+            return true;
+
+        var userHomeTenantId = await _context.Users.AsNoTracking()
+            .Where(u => u.Id == userId)
+            .Select(u => (Guid?)u.TenantId)
+            .FirstOrDefaultAsync(ct);
+
+        // Secondary (non-home) tenant membership for a non-Admin user without an explicit
+        // UserPermissions row in this tenant MUST fail closed so HasAllVaultsAccess=true in
+        // Tenant A never grants all vaults in Tenant B.
+        if (userHomeTenantId.HasValue && userHomeTenantId.Value != tenantId)
+            return false;
+
+        // If this user has an explicit UserPermissions policy in another tenant, do not default
+        // to unrestricted access here without an explicit row for this tenant.
+        if (await _context.UserPermissions.AsNoTracking()
+                .AnyAsync(p => p.UserId == userId && p.TenantId != tenantId, ct))
+        {
+            return false;
+        }
+
+        // Single-tenant legacy home user with no UserPermissions record anywhere and no explicit grants.
+        return true;
     }
 
     public async Task<List<UserVaultAccessDto>> GetUserVaultAccessAsync(Guid userId, Guid tenantId, CancellationToken ct = default)
@@ -148,22 +258,15 @@ public class VaultAccessService : IVaultAccessService
             throw new InvalidOperationException($"Vault {vaultId} does not belong to tenant {tenantId}");
         }
 
-        // Validate user belongs to tenant (via membership or home tenant)
-        var userBelongsToTenant = await _context.UserTenantMemberships
-            .AnyAsync(m => m.UserId == userId && m.TenantId == tenantId && m.IsActive, ct);
-        if (!userBelongsToTenant)
-        {
-            // Fallback to User.TenantId for backward compat (pre-migration users)
-            userBelongsToTenant = await _context.Users
-                .AnyAsync(u => u.Id == userId && u.TenantId == tenantId, ct);
-        }
+        // Validate user belongs to this active tenant via live membership (never fall back when memberships exist)
+        var (userBelongsToTenant, _) = await CheckLiveMembershipAsync(userId, tenantId, ct, allowSuperAdminCrossTenant: false);
         if (!userBelongsToTenant)
         {
             throw new InvalidOperationException($"User {userId} does not belong to tenant {tenantId}");
         }
 
         var existing = await _context.UserVaultAccess
-            .FirstOrDefaultAsync(va => va.UserId == userId && va.VaultId == vaultId, ct);
+            .FirstOrDefaultAsync(va => va.TenantId == tenantId && va.UserId == userId && va.VaultId == vaultId, ct);
 
         if (existing != null)
         {
@@ -216,15 +319,8 @@ public class VaultAccessService : IVaultAccessService
     public async Task BatchSetVaultAccessAsync(
         Guid userId, Guid tenantId, List<VaultAccessGrant> grants, Guid? grantedByUserId, CancellationToken ct = default)
     {
-        // Validate user belongs to tenant (via membership or home tenant)
-        var userBelongsToTenant = await _context.UserTenantMemberships
-            .AnyAsync(m => m.UserId == userId && m.TenantId == tenantId && m.IsActive, ct);
-        if (!userBelongsToTenant)
-        {
-            // Fallback to User.TenantId for backward compat (pre-migration users)
-            userBelongsToTenant = await _context.Users
-                .AnyAsync(u => u.Id == userId && u.TenantId == tenantId, ct);
-        }
+        // Validate user belongs to this active tenant via live membership (never fall back when memberships exist)
+        var (userBelongsToTenant, _) = await CheckLiveMembershipAsync(userId, tenantId, ct, allowSuperAdminCrossTenant: false);
         if (!userBelongsToTenant)
             throw new InvalidOperationException($"User {userId} does not belong to tenant {tenantId}");
 

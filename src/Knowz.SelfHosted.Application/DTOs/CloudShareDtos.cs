@@ -67,7 +67,14 @@ public sealed record CloudRelayContributionDto(
     string? AuthorContact,
     string? Content,
     DateTime CreatedAt,
-    string? Status = null);
+    string? Status = null,
+    string? FileName = null,
+    string? ContentType = null);
+
+/// <summary>
+/// A file that a visitor uploaded to a Knowz Cloud share, on its way to local storage.
+/// </summary>
+public sealed record CloudContributionFile(Stream Content, string? FileName, string? ContentType);
 
 /// <summary>
 /// Inbound request to <c>POST /api/v1/cloud-shares</c>.
@@ -95,7 +102,8 @@ public sealed record PullCloudShareContributionsRequest(Guid KnowledgeId);
 /// </summary>
 public sealed record PullCloudShareContributionsResponse(
     int ImportedCount,
-    int SkippedCount);
+    int SkippedCount,
+    int FilesLeftOnRelay = 0);
 
 /// <summary>
 /// Outcome of attempting to import a single Knowz Cloud share contribution into local comments.

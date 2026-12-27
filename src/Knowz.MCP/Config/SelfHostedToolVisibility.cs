@@ -19,7 +19,7 @@ public static class SelfHostedToolVisibility
 
     /// <summary>
     /// Tools with no working self-hosted implementation. Frozen by
-    /// kc-fix-selfhosted-publish-honesty-20260904-013320; adding or removing a name is a spec
+    /// adding or removing a name is a spec
     /// change (and must move the README list in the same commit — DEBT-4).
     /// </summary>
     public static readonly IReadOnlySet<string> HiddenTools = new HashSet<string>(StringComparer.Ordinal)

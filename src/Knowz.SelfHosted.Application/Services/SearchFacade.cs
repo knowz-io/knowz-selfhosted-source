@@ -53,7 +53,8 @@ public class SearchFacade
         string query, int limit, Guid? vaultId, bool includeChildVaults,
         List<string> tags, bool requireAllTags,
         DateTime? startDate, DateTime? endDate, string? type, CancellationToken ct,
-        List<Guid>? accessibleVaultIds = null)
+        List<Guid>? accessibleVaultIds = null,
+        bool strictVaultScope = false)
     {
         var embedding = await GenerateSearchEmbeddingWithBudgetAsync(query, ct);
 
@@ -66,7 +67,7 @@ public class SearchFacade
 
         // Post-filter by vault access
         if (accessibleVaultIds != null)
-            results = await FilterByVaultAccessAsync(results, accessibleVaultIds, ct);
+            results = await FilterByVaultAccessAsync(results, accessibleVaultIds, ct, includeUnassigned: !strictVaultScope);
 
         if (!string.IsNullOrWhiteSpace(type))
         {
@@ -82,7 +83,6 @@ public class SearchFacade
             .ToList();
 
         // Apply retrieval quality policies
-        // WorkGroupID: kc-feat-selfhosted-retrieval-policy-20260413-030000
         results = SearchResultPolicyProcessor.ApplyPolicies(results, query, isTemporalQuery: startDate.HasValue || endDate.HasValue);
 
         results = results.Take(limit).ToList();
@@ -123,30 +123,30 @@ public class SearchFacade
 
     public async Task<AskAnswerResponse> AskQuestionAsync(
         string question, Guid? vaultId, bool researchMode, CancellationToken ct,
-        List<Guid>? accessibleVaultIds = null)
+        List<Guid>? accessibleVaultIds = null,
+        bool includeDescendants = true,
+        bool strictVaultScope = false)
     {
         // Synonym expansion for broader recall
-        // WorkGroupID: kc-feat-selfhosted-retrieval-policy-20260413-030000
         var expandedQuery = SearchResultPolicyProcessor.ExpandQueryWithSynonyms(question);
 
         var embedding = await _openAIService.GenerateEmbeddingAsync(question, ct);
 
         var searchResults = await _searchService.HybridSearchAsync(
-            expandedQuery, embedding, vaultId, includeDescendants: true,
+            expandedQuery, embedding, vaultId, includeDescendants: includeDescendants,
             maxResults: researchMode ? 15 : 10,
             cancellationToken: ct);
         searchResults = await ExcludeInactiveRecoveryAsync(searchResults, ct);
 
         // Post-filter by vault access
         if (accessibleVaultIds != null)
-            searchResults = await FilterByVaultAccessAsync(searchResults, accessibleVaultIds, ct);
+            searchResults = await FilterByVaultAccessAsync(searchResults, accessibleVaultIds, ct, includeUnassigned: !strictVaultScope);
 
         // Apply retrieval quality policies
-        // WorkGroupID: kc-feat-selfhosted-retrieval-policy-20260413-030000
         searchResults = SearchResultPolicyProcessor.ApplyPolicies(searchResults, question);
 
         // REFACTOR_SelfHostedAskTemporalParity: userId not threaded to this path;
-        // userTimezone defaults to "UTC". Tracked in knowzcode/knowzcode_tracker.md.
+        // userTimezone defaults to "UTC".
         var answer = await _openAIService.AnswerQuestionAsync(
             question, searchResults, null, researchMode, cancellationToken: ct);
 
@@ -160,7 +160,7 @@ public class SearchFacade
         string pattern, bool countOnly, int limit, CancellationToken ct)
     {
         var likePattern = KnowledgeService.ConvertWildcardToLike(pattern);
-        var query = CurrentReadableKnowledge()
+        var query = (await CurrentReadableKnowledgeAsync(ct))
             .Where(k => k.FilePath != null && EF.Functions.Like(k.FilePath, likePattern));
 
         if (countOnly)
@@ -182,7 +182,7 @@ public class SearchFacade
         string pattern, bool countOnly, int limit, CancellationToken ct)
     {
         var likePattern = KnowledgeService.ConvertWildcardToLike(pattern);
-        var query = CurrentReadableKnowledge()
+        var query = (await CurrentReadableKnowledgeAsync(ct))
             .Where(k => EF.Functions.Like(k.Title, likePattern));
 
         if (countOnly)
@@ -202,25 +202,25 @@ public class SearchFacade
 
     public async Task<StreamingAskResult> AskQuestionStreamingAsync(
         string question, Guid? vaultId, bool researchMode, CancellationToken ct,
-        List<Guid>? accessibleVaultIds = null)
+        List<Guid>? accessibleVaultIds = null,
+        bool includeDescendants = true,
+        bool strictVaultScope = false)
     {
         // Synonym expansion for broader recall
-        // WorkGroupID: kc-feat-selfhosted-retrieval-policy-20260413-030000
         var expandedQuery = SearchResultPolicyProcessor.ExpandQueryWithSynonyms(question);
 
         var embedding = await _openAIService.GenerateEmbeddingAsync(question, ct);
 
         var searchResults = await _searchService.HybridSearchAsync(
-            expandedQuery, embedding, vaultId, includeDescendants: true,
+            expandedQuery, embedding, vaultId, includeDescendants: includeDescendants,
             maxResults: researchMode ? 15 : 10,
             cancellationToken: ct);
         searchResults = await ExcludeInactiveRecoveryAsync(searchResults, ct);
 
         if (accessibleVaultIds != null)
-            searchResults = await FilterByVaultAccessAsync(searchResults, accessibleVaultIds, ct);
+            searchResults = await FilterByVaultAccessAsync(searchResults, accessibleVaultIds, ct, includeUnassigned: !strictVaultScope);
 
         // Apply retrieval quality policies
-        // WorkGroupID: kc-feat-selfhosted-retrieval-policy-20260413-030000
         searchResults = SearchResultPolicyProcessor.ApplyPolicies(searchResults, question);
 
         var sources = searchResults
@@ -232,7 +232,7 @@ public class SearchFacade
         var confidence = NormalizeConfidence(searchResults);
 
         // REFACTOR_SelfHostedAskTemporalParity: userId not threaded to this path;
-        // userTimezone defaults to "UTC". Tracked in knowzcode/knowzcode_tracker.md.
+        // userTimezone defaults to "UTC".
         var tokenStream = _streamingOpenAIService.AnswerQuestionStreamingAsync(
             question, searchResults, null, researchMode, cancellationToken: ct);
 
@@ -248,7 +248,9 @@ public class SearchFacade
         CancellationToken ct,
         List<Guid>? accessibleVaultIds = null,
         Guid? knowledgeId = null,
-        Guid? userId = null)
+        Guid? userId = null,
+        bool includeDescendants = true,
+        bool strictVaultScope = false)
     {
         var compositeQuestion = BuildCompositeQuestion(question, conversationHistory, maxTurns);
 
@@ -256,42 +258,39 @@ public class SearchFacade
         var userTimezone = await ResolveUserTimezoneAsync(userId, ct);
 
         // Synonym expansion for broader recall
-        // WorkGroupID: kc-feat-selfhosted-retrieval-policy-20260413-030000
         var expandedQuery = SearchResultPolicyProcessor.ExpandQueryWithSynonyms(question);
 
         List<SearchResultItem> searchResults;
         if (knowledgeId.HasValue)
         {
-            searchResults = await BuildKnowledgeScopedContextAsync(knowledgeId.Value, question, ct);
+            searchResults = await BuildKnowledgeScopedContextAsync(knowledgeId.Value, question, ct, accessibleVaultIds);
         }
         else
         {
             var embedding = await _openAIService.GenerateEmbeddingAsync(question, ct);
             searchResults = await _searchService.HybridSearchAsync(
-                expandedQuery, embedding, vaultId, includeDescendants: true,
+                expandedQuery, embedding, vaultId, includeDescendants: includeDescendants,
                 maxResults: researchMode ? 15 : 10,
                 cancellationToken: ct);
             searchResults = await ExcludeInactiveRecoveryAsync(searchResults, ct);
 
             if (accessibleVaultIds != null)
-                searchResults = await FilterByVaultAccessAsync(searchResults, accessibleVaultIds, ct);
+                searchResults = await FilterByVaultAccessAsync(searchResults, accessibleVaultIds, ct, includeUnassigned: !strictVaultScope);
 
             // Apply retrieval quality policies
-            // WorkGroupID: kc-feat-selfhosted-retrieval-policy-20260413-030000
             searchResults = SearchResultPolicyProcessor.ApplyPolicies(searchResults, question);
 
             // Bounded exhaustive mode
-            // WorkGroupID: kc-feat-selfhosted-retrieval-policy-20260413-030000
             if (researchMode || SearchResultPolicyProcessor.DetectExhaustiveIntent(question))
             {
                 var secondPass = await _searchService.HybridSearchAsync(
-                    expandedQuery, embedding, vaultId, includeDescendants: true,
+                    expandedQuery, embedding, vaultId, includeDescendants: includeDescendants,
                     maxResults: 25, cancellationToken: ct);
         secondPass = await ExcludeInactiveRecoveryAsync(secondPass, ct);
 
                 // Post-filter second pass by vault access
                 if (accessibleVaultIds != null)
-                    secondPass = await FilterByVaultAccessAsync(secondPass, accessibleVaultIds, ct);
+                    secondPass = await FilterByVaultAccessAsync(secondPass, accessibleVaultIds, ct, includeUnassigned: !strictVaultScope);
 
                 // Merge + dedup
                 var existingIds = new HashSet<Guid>(searchResults.Select(r => r.KnowledgeId));
@@ -331,7 +330,9 @@ public class SearchFacade
         CancellationToken ct,
         List<Guid>? accessibleVaultIds = null,
         Guid? knowledgeId = null,
-        Guid? userId = null)
+        Guid? userId = null,
+        bool includeDescendants = true,
+        bool strictVaultScope = false)
     {
         // Build composite question string with conversation history context
         var compositeQuestion = BuildCompositeQuestion(question, conversationHistory, maxTurns);
@@ -342,13 +343,12 @@ public class SearchFacade
         var userTimezone = await ResolveUserTimezoneAsync(userId, ct);
 
         // Synonym expansion for broader recall
-        // WorkGroupID: kc-feat-selfhosted-retrieval-policy-20260413-030000
         var expandedQuery = SearchResultPolicyProcessor.ExpandQueryWithSynonyms(question);
 
         List<SearchResultItem> searchResults;
         if (knowledgeId.HasValue)
         {
-            searchResults = await BuildKnowledgeScopedContextAsync(knowledgeId.Value, question, ct);
+            searchResults = await BuildKnowledgeScopedContextAsync(knowledgeId.Value, question, ct, accessibleVaultIds);
         }
         else
         {
@@ -356,31 +356,29 @@ public class SearchFacade
             var embedding = await _openAIService.GenerateEmbeddingAsync(question, ct);
 
             searchResults = await _searchService.HybridSearchAsync(
-                expandedQuery, embedding, vaultId, includeDescendants: true,
+                expandedQuery, embedding, vaultId, includeDescendants: includeDescendants,
                 maxResults: researchMode ? 15 : 10,
                 cancellationToken: ct);
             searchResults = await ExcludeInactiveRecoveryAsync(searchResults, ct);
 
             // Post-filter by vault access
             if (accessibleVaultIds != null)
-                searchResults = await FilterByVaultAccessAsync(searchResults, accessibleVaultIds, ct);
+                searchResults = await FilterByVaultAccessAsync(searchResults, accessibleVaultIds, ct, includeUnassigned: !strictVaultScope);
 
             // Apply retrieval quality policies
-            // WorkGroupID: kc-feat-selfhosted-retrieval-policy-20260413-030000
             searchResults = SearchResultPolicyProcessor.ApplyPolicies(searchResults, question);
 
             // Bounded exhaustive mode
-            // WorkGroupID: kc-feat-selfhosted-retrieval-policy-20260413-030000
             if (researchMode || SearchResultPolicyProcessor.DetectExhaustiveIntent(question))
             {
                 var secondPass = await _searchService.HybridSearchAsync(
-                    expandedQuery, embedding, vaultId, includeDescendants: true,
+                    expandedQuery, embedding, vaultId, includeDescendants: includeDescendants,
                     maxResults: 25, cancellationToken: ct);
         secondPass = await ExcludeInactiveRecoveryAsync(secondPass, ct);
 
                 // Post-filter second pass by vault access
                 if (accessibleVaultIds != null)
-                    secondPass = await FilterByVaultAccessAsync(secondPass, accessibleVaultIds, ct);
+                    secondPass = await FilterByVaultAccessAsync(secondPass, accessibleVaultIds, ct, includeUnassigned: !strictVaultScope);
 
                 // Merge + dedup
                 var existingIds = new HashSet<Guid>(searchResults.Select(r => r.KnowledgeId));
@@ -439,12 +437,43 @@ public class SearchFacade
     /// its content, summary, and any attachment extracted text directly from the database.
     /// </summary>
     internal async Task<List<SearchResultItem>> BuildKnowledgeScopedContextAsync(
-        Guid knowledgeId, string question, CancellationToken ct)
+        Guid knowledgeId, string question, CancellationToken ct, List<Guid>? accessibleVaultIds = null)
     {
-        // FEAT_SelfHostedTemporalAwareness: project CreatedAt/UpdatedAt
-        var knowledge = await CurrentReadableKnowledge()
+        var tenantId = _db.CurrentTenantId;
+        var itemVaultIds = await _db.KnowledgeVaults
             .AsNoTracking()
-            .Where(k => k.Id == knowledgeId && k.PortableRecoveryState == null)
+            .Where(kv => kv.TenantId == tenantId && kv.KnowledgeId == knowledgeId)
+            .Select(kv => kv.VaultId)
+            .Distinct()
+            .ToListAsync(ct);
+
+        if (accessibleVaultIds != null)
+        {
+            if (accessibleVaultIds.Count == 0
+                || itemVaultIds.Count == 0
+                || !itemVaultIds.Any(v => accessibleVaultIds.Contains(v)))
+            {
+                return new List<SearchResultItem>();
+            }
+        }
+
+        if (itemVaultIds.Count > 0)
+        {
+            var protectedVaultIds = await SelfHostedInlineSyncPolicy.ProtectedVaultIds(_db, tenantId)
+                .Distinct()
+                .ToListAsync(ct);
+            if (itemVaultIds.Any(v => protectedVaultIds.Contains(v)))
+                return new List<SearchResultItem>();
+        }
+
+        // FEAT_SelfHostedTemporalAwareness: project CreatedAt/UpdatedAt
+        var knowledge = await (await CurrentReadableKnowledgeAsync(ct))
+            .AsNoTracking()
+            .Where(k => k.Id == knowledgeId
+                && k.PortableRecoveryState == null
+                && k.EncryptedFieldsJson == null
+                && !_db.ShPayloadKeyReferences.Any(r =>
+                    r.TenantId == tenantId && r.OwnerKind == "knowledge" && r.Role == "body" && r.OwnerId == k.Id))
             .Select(k => new
             {
                 k.Id,
@@ -456,7 +485,9 @@ public class SearchFacade
                 k.CreatedAt,
                 k.UpdatedAt,
                 VaultName = _db.KnowledgeVaults
-                    .Where(kv => kv.KnowledgeId == k.Id)
+                    .Where(kv => kv.TenantId == tenantId
+                        && kv.KnowledgeId == k.Id
+                        && (accessibleVaultIds == null || accessibleVaultIds.Contains(kv.VaultId)))
                     .Select(kv => kv.Vault!.Name)
                     .FirstOrDefault(),
             })
@@ -491,7 +522,12 @@ public class SearchFacade
         // Add attachment extracted text and structured AI fields
         var attachmentTexts = await _db.FileAttachments
             .Where(fa => fa.KnowledgeId == knowledgeId)
-            .Join(_db.FileRecords, fa => fa.FileRecordId, fr => fr.Id, (fa, fr) => new
+            .Join(
+                _db.FileRecords.Where(fr => fr.EncryptedFieldsJson == null
+                    && !_db.ShSealedFiles.Any(sf => sf.TenantId == tenantId && sf.Id == fr.Id)),
+                fa => fa.FileRecordId,
+                fr => fr.Id,
+                (fa, fr) => new
             {
                 fr.ContentType,
                 fr.ExtractedText,
@@ -527,7 +563,6 @@ public class SearchFacade
                 // phrases as factual metadata about the attachment. Preamble repeated
                 // per-transcript intentionally — short-context LLMs lose framing if
                 // hoisted. ~60-80 tokens overhead per transcript is accepted trade-off.
-                // WorkGroupID: kc-fix-attach-delete-transcript-20260411-080000
                 var sb = new StringBuilder();
                 sb.AppendLine($"[Transcription: {att.FileName}]");
                 sb.AppendLine("[SPOKEN CONTENT BEGIN — verbatim transcript of spoken audio/video]");
@@ -669,13 +704,13 @@ public class SearchFacade
     {
         if (results == null || results.Count == 0) return [];
         var ids = results.Select(r => r.KnowledgeId).ToArray();
-        var allowed = (await CurrentReadableKnowledge().AsNoTracking().Where(k => ids.Contains(k.Id)).Select(k => k.Id).ToListAsync(ct)).ToHashSet();
+        var allowed = (await (await CurrentReadableKnowledgeAsync(ct)).AsNoTracking().Where(k => ids.Contains(k.Id)).Select(k => k.Id).ToListAsync(ct)).ToHashSet();
         return results.Where(r => allowed.Contains(r.KnowledgeId)).ToList();
     }
 
-    private IQueryable<Knowz.Core.Entities.Knowledge> CurrentReadableKnowledge()
+    private async Task<IQueryable<Knowz.Core.Entities.Knowledge>> CurrentReadableKnowledgeAsync(CancellationToken ct)
     {
-        var query = PortableProcessingPolicy.AllowedKnowledge(_db);
+        var query = await PortableProcessingPolicy.AllowedOrdinaryKnowledgeAsync(_db, ct);
         if (_db.PortableActorId is not Guid actor) return query; // Existing tenant-service API authority.
         var tenant = _db.CurrentTenantId;
         return query.Where(k => _db.Users.Any(u => u.Id == actor && u.IsActive
@@ -686,7 +721,10 @@ public class SearchFacade
     }
 
     private async Task<List<SearchResultItem>> FilterByVaultAccessAsync(
-        List<SearchResultItem> results, List<Guid> accessibleVaultIds, CancellationToken ct)
+        List<SearchResultItem> results,
+        List<Guid> accessibleVaultIds,
+        CancellationToken ct,
+        bool includeUnassigned = true)
     {
         if (results.Count == 0) return results;
 
@@ -698,6 +736,12 @@ public class SearchFacade
             .Select(kv => kv.KnowledgeId)
             .Distinct()
             .ToListAsync(ct);
+
+        if (!includeUnassigned)
+        {
+            var strictAllowed = accessibleKnowledgeIds.ToHashSet();
+            return results.Where(r => strictAllowed.Contains(r.KnowledgeId)).ToList();
+        }
 
         // Also include items that have no vault associations (unassigned items)
         var idsWithVaults = await _db.KnowledgeVaults

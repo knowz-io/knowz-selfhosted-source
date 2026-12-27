@@ -108,6 +108,58 @@ export interface InspectedKey {
   originalBindingId?: string; fingerprint?: string;
 }
 
+const NON_BIP39_HEADER_TOKENS = new Set([
+  '#', 'no', 'no.', 'num', 'pos', 'words', 'mnemonic', 'word_number', 'word number', 'recovery_word', 'recovery word',
+]);
+const KNOWN_HEADER_TOKENS = new Set([
+  ...NON_BIP39_HEADER_TOKENS, 'index', 'word', 'position', 'number', 'phrase', 'seed',
+]);
+
+function stripOuterQuotes(value: string): string {
+  const trimmed = value.trim();
+  if ((trimmed.startsWith('"') && trimmed.endsWith('"') && trimmed.length >= 2)
+    || (trimmed.startsWith("'") && trimmed.endsWith("'") && trimmed.length >= 2)) {
+    return trimmed.slice(1, -1).trim();
+  }
+  return trimmed;
+}
+
+/**
+ * Normalize space-separated, CSV (single-row or headered `index,word`), or newline-delimited
+ * (plain or numbered) BIP-39 recovery phrase inputs into a canonical lowercase space-joined string.
+ * Returns `null` for non-mnemonic input (JSON, Base64, or non-alphabetic tokens).
+ */
+export function normalizeMnemonicInput(raw: string): string | null {
+  const trimmed = raw.replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n').trim();
+  if (!trimmed || trimmed.startsWith('{') || trimmed.startsWith('[')) return null;
+  const rawLines = trimmed.split('\n').map(line => line.trim()).filter(line => line.length > 0 && !/^(?:#\s+[a-zA-Z]|\/\/)/.test(line));
+  if (rawLines.length === 0) return null;
+  let dataLines = rawLines;
+  const firstLine = rawLines[0];
+  if (rawLines.length > 1 && firstLine) {
+    const headerCells = firstLine.split(/[,;\t]/).map(cell => stripOuterQuotes(cell).toLowerCase()).filter(Boolean);
+    const isHeader = headerCells.length >= 1 && headerCells.length <= 2
+      && headerCells.every(cell => KNOWN_HEADER_TOKENS.has(cell))
+      && (headerCells.some(cell => NON_BIP39_HEADER_TOKENS.has(cell)) || rawLines.length === 13 || rawLines.length === 25);
+    if (isHeader) dataLines = rawLines.slice(1);
+  }
+  const words: string[] = [];
+  for (const line of dataLines) {
+    for (const cell of line.split(/[,;\t]+/).map(stripOuterQuotes).filter(Boolean)) {
+      if (/^#?\d+[.):-]?$/.test(cell)) continue;
+      const stripped = cell.replace(/^#?\d+\s*(?:[.):-]\s*|\s+)/, '').trim();
+      if (!stripped) continue;
+      for (const part of stripped.split(/\s+/)) {
+        const cleaned = stripOuterQuotes(part).replace(/^['"([]+|['").,;:\]]+$/g, '').toLowerCase();
+        if (!cleaned || /^#?\d+[.):-]?$/.test(cleaned)) continue;
+        if (!/^[a-z]+$/.test(cleaned)) return null;
+        words.push(cleaned);
+      }
+    }
+  }
+  return words.length >= 12 ? words.join(' ') : null;
+}
+
 export function inspectKeyFile(text: string): InspectedKey {
   if (text.length > PORTABLE_LIMITS.keyBytes || textEncoder.encode(text).length > PORTABLE_LIMITS.keyBytes) fail('size-limit', 'The key input is too large.');
   const trimmed = text.trim();
@@ -130,8 +182,9 @@ export function inspectKeyFile(text: string): InspectedKey {
     }
     return { kind: parsed.format.endsWith('v2') ? 'v2' : 'v1', requiresPassphrase: parsed.format.endsWith('v2'), originalBindingId: parsed.vaultId.toLowerCase(), fingerprint: parsed.fingerprint };
   }
-  if (trimmed.split(/\s+/).length >= 12) {
-    if (!validateMnemonic(trimmed.toLowerCase().replace(/\s+/g, ' '), wordlist)) fail('key-format', 'Invalid recovery phrase.');
+  const normalizedMnemonic = normalizeMnemonicInput(trimmed);
+  if (normalizedMnemonic) {
+    if (!validateMnemonic(normalizedMnemonic, wordlist)) fail('key-format', 'Invalid recovery phrase.');
     return { kind: 'mnemonic', requiresPassphrase: false };
   }
   decodeBase64(trimmed, 32);
@@ -185,7 +238,9 @@ export class PortableKeyring {
       const inspected = inspectKeyFile(text);
       if (inspected.kind === 'raw') bytes = decodeBase64(text.trim(), 32);
       else if (inspected.kind === 'mnemonic') {
-        const seed = mnemonicToSeedSync(text.trim().toLowerCase().replace(/\s+/g, ' '), options.derivationPassphrase ?? '');
+        const normalized = normalizeMnemonicInput(text);
+        if (!normalized) fail('key-format', 'Invalid recovery phrase.');
+        const seed = mnemonicToSeedSync(normalized, options.derivationPassphrase ?? '');
         try { bytes = hkdf(sha256, seed, undefined, textEncoder.encode('knowz-vault-encryption-v1'), 32); } finally { seed.fill(0); }
       } else {
         const parsed = parsePortableJson(text, PORTABLE_LIMITS.keyBytes) as Record<string, unknown>;

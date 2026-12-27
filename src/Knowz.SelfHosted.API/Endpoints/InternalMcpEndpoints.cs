@@ -2,6 +2,7 @@ using System.Security.Cryptography;
 using System.Text;
 using Knowz.Core.Enums;
 using Knowz.SelfHosted.Application.Interfaces;
+using Knowz.SelfHosted.Application.Services;
 using Knowz.SelfHosted.Infrastructure.Data;
 using Knowz.SelfHosted.Infrastructure.Data.Entities;
 using Microsoft.EntityFrameworkCore;
@@ -47,23 +48,29 @@ public static class InternalMcpEndpoints
             var authResult = await authService.LoginAsync(request.Username, request.Password);
             var user = authResult.User;
 
-            // Get or generate API key
-            var apiKey = user.ApiKey;
-            if (string.IsNullOrEmpty(apiKey))
-            {
-                apiKey = await userManagementService.GenerateApiKeyAsync(user.Id);
-                logger.LogInformation("Generated API key for user {UserId} via MCP authenticate", user.Id);
-            }
+            var dbUser = await db.Users.AsNoTracking()
+                .FirstOrDefaultAsync(u => u.Id == user.Id);
+            if (dbUser is null || !dbUser.IsActive)
+                return Results.Json(new { success = false, error = "Invalid username or password" }, statusCode: 401);
 
-            // Resolve tenant based on memberships
-            var activeMemberships = await db.UserTenantMemberships
-                .Include(m => m.Tenant)
-                .Where(m => m.UserId == user.Id && m.IsActive)
-                .ToListAsync();
+            // Resolve live active memberships in active tenants BEFORE ever fetching or generating an API key
+            var (activeMemberships, failure) = await TenantMembershipResolver.ResolveActiveMembershipsAsync(db, dbUser);
+            if (activeMemberships.Count == 0)
+            {
+                return Results.Json(
+                    new
+                    {
+                        success = false,
+                        error = failure == TenantResolutionFailure.TenantInactive
+                            ? "Tenant is inactive"
+                            : "User does not have an active membership in any active tenant"
+                    },
+                    statusCode: 403);
+            }
 
             if (request.TenantId.HasValue)
             {
-                // Caller specified a tenant - validate membership
+                // Caller specified a tenant - validate active membership in active tenant
                 var membership = activeMemberships.FirstOrDefault(m => m.TenantId == request.TenantId.Value);
                 if (membership == null)
                 {
@@ -72,12 +79,13 @@ public static class InternalMcpEndpoints
                         statusCode: 403);
                 }
 
+                var selectedApiKey = await GetOrGenerateApiKeyAsync(db, userManagementService, user.Id, logger);
                 return Results.Ok(new
                 {
                     success = true,
                     data = new
                     {
-                        apiKey,
+                        apiKey = selectedApiKey,
                         email = user.Email,
                         displayName = user.DisplayName,
                         userId = user.Id,
@@ -86,9 +94,11 @@ public static class InternalMcpEndpoints
                 });
             }
 
+            var apiKey = await GetOrGenerateApiKeyAsync(db, userManagementService, user.Id, logger);
+
             if (activeMemberships.Count >= 2)
             {
-                // Multiple tenants - client must select
+                // Multiple active tenants - client must select
                 return Results.Ok(new
                 {
                     success = true,
@@ -100,15 +110,15 @@ public static class InternalMcpEndpoints
                         tenants = activeMemberships.Select(m => new
                         {
                             tenantId = m.TenantId,
-                            tenantName = m.Tenant?.Name ?? "Unknown",
+                            tenantName = m.TenantName,
                             role = m.Role.ToString(),
                         })
                     }
                 });
             }
 
-            // 0 or 1 membership - proceed with single tenant
-            var resolvedTenantId = activeMemberships.FirstOrDefault()?.TenantId ?? user.TenantId;
+            // Strictly use the verified single active membership (never fall back to stale user.TenantId)
+            var resolvedTenantId = activeMemberships[0].TenantId;
 
             return Results.Ok(new
             {
@@ -129,6 +139,25 @@ public static class InternalMcpEndpoints
         }
     }
 
+    private static async Task<string> GetOrGenerateApiKeyAsync(
+        SelfHostedDbContext db,
+        IUserManagementService userManagementService,
+        Guid userId,
+        ILogger<Program> logger)
+    {
+        var apiKey = await db.Users
+            .AsNoTracking()
+            .Where(u => u.Id == userId)
+            .Select(u => u.ApiKey)
+            .FirstOrDefaultAsync();
+        if (string.IsNullOrEmpty(apiKey))
+        {
+            apiKey = await userManagementService.GenerateApiKeyAsync(userId);
+            logger.LogInformation("Generated API key for user {UserId} via MCP authenticate", userId);
+        }
+        return apiKey;
+    }
+
     /// <summary>
     /// Resolves an email address to an API key. Called by the MCP server SSO flow.
     /// Mirrors the platform endpoint at /api/v1/internal/sso/resolve.
@@ -147,6 +176,9 @@ public static class InternalMcpEndpoints
         if (string.IsNullOrWhiteSpace(request.Email))
             return Results.BadRequest(new { success = false, error = "Email is required" });
 
+        if (request.EmailVerified == false)
+            return Results.Json(new { success = false, error = "Email address is not verified" }, statusCode: 403);
+
         var normalizedEmail = request.Email.Trim().ToLowerInvariant();
 
         // Look up user by email
@@ -155,6 +187,26 @@ public static class InternalMcpEndpoints
             .FirstOrDefaultAsync(u => u.Email != null
                                    && u.Email.ToLower() == normalizedEmail
                                    && u.IsActive);
+
+        string resolvedTenantName = "Unknown";
+        if (user != null)
+        {
+            var (resolvedMembership, failure) = await TenantMembershipResolver.ResolveDefaultActiveMembershipAsync(db, user);
+            if (resolvedMembership is null)
+            {
+                return Results.Json(
+                    new
+                    {
+                        success = false,
+                        error = failure == TenantResolutionFailure.TenantInactive
+                            ? "Tenant is inactive"
+                            : "User does not have an active membership in any active tenant"
+                    },
+                    statusCode: 403);
+            }
+
+            resolvedTenantName = resolvedMembership.TenantName;
+        }
 
         if (user == null)
         {
@@ -167,12 +219,12 @@ public static class InternalMcpEndpoints
                     statusCode: 404);
             }
 
-            // Create user via SSO auto-provisioning
-            var tenant = await db.Tenants.FirstOrDefaultAsync();
+            // Create user via SSO auto-provisioning in an active tenant
+            var tenant = await db.Tenants.FirstOrDefaultAsync(t => t.IsActive);
             if (tenant == null)
             {
                 return Results.Json(
-                    new { success = false, error = "No tenant configured" },
+                    new { success = false, error = "No active tenant configured" },
                     statusCode: 500);
             }
 
@@ -207,6 +259,7 @@ public static class InternalMcpEndpoints
             await db.SaveChangesAsync();
 
             user.Tenant = tenant;
+            resolvedTenantName = tenant.Name;
             logger.LogInformation("Auto-provisioned SSO user {Email} via MCP SSO resolve", normalizedEmail);
         }
 
@@ -230,7 +283,7 @@ public static class InternalMcpEndpoints
             {
                 apiKey,
                 email = normalizedEmail,
-                tenantName = user.Tenant?.Name ?? "Unknown",
+                tenantName = resolvedTenantName,
                 userId = user.Id,
             }
         });
@@ -256,9 +309,24 @@ public static class InternalMcpEndpoints
             if (!string.IsNullOrEmpty(msClientId))
             {
                 var directoryTenantId = configuration["SSO:Microsoft:DirectoryTenantId"];
-                var authority = !string.IsNullOrEmpty(directoryTenantId) && !directoryTenantId.Contains(',')
-                    ? $"https://login.microsoftonline.com/{directoryTenantId}/v2.0"
-                    : "https://login.microsoftonline.com/common/v2.0";
+                var allowedTenantIds = ParseAllowedMicrosoftTenantIds(directoryTenantId);
+                string authority;
+                if (allowedTenantIds.Count == 1)
+                {
+                    authority = $"https://login.microsoftonline.com/{allowedTenantIds[0]}/v2.0";
+                }
+                else if (allowedTenantIds.Count > 1)
+                {
+                    authority = "https://login.microsoftonline.com/common/v2.0";
+                }
+                else if (!string.IsNullOrWhiteSpace(directoryTenantId) && !directoryTenantId.Contains(','))
+                {
+                    authority = $"https://login.microsoftonline.com/{directoryTenantId.Trim()}/v2.0";
+                }
+                else
+                {
+                    authority = "https://login.microsoftonline.com/common/v2.0";
+                }
 
                 providers.Add(new
                 {
@@ -266,6 +334,7 @@ public static class InternalMcpEndpoints
                     displayName = "Sign in with Microsoft",
                     clientId = msClientId,
                     authority,
+                    allowedTenantIds,
                     configured = true,
                 });
             }
@@ -285,6 +354,22 @@ public static class InternalMcpEndpoints
         }
 
         return Results.Ok(new { success = true, data = new { enabled = isEnabled, providers } });
+    }
+
+    private static List<string> ParseAllowedMicrosoftTenantIds(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+            return new List<string>();
+
+        return raw.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .Where(s =>
+                !s.Equals("common", StringComparison.OrdinalIgnoreCase) &&
+                !s.Equals("organizations", StringComparison.OrdinalIgnoreCase) &&
+                !s.Equals("consumers", StringComparison.OrdinalIgnoreCase) &&
+                Guid.TryParse(s, out _))
+            .Select(s => Guid.Parse(s).ToString("D"))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
     }
 
     private static bool ValidateServiceKey(HttpContext httpContext, IConfiguration configuration)
@@ -314,4 +399,6 @@ public class SSOResolveRequest
 {
     public string Email { get; set; } = string.Empty;
     public string Provider { get; set; } = string.Empty;
+    public bool? EmailVerified { get; set; }
+    public bool ForcedSso { get; set; }
 }

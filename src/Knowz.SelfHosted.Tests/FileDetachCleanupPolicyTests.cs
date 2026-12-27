@@ -11,7 +11,6 @@ namespace Knowz.SelfHosted.Tests;
 
 /// <summary>
 /// Tests for the self-hosted file-detach cleanup policy.
-/// WorkGroupID: kc-feat-file-delete-orphan-policy-20260616-140729 — FEAT_SelfHostedFileCleanupPolicy (N6).
 /// Self-hosted deletes blobs IMMEDIATELY (no grace period). Fail-safe default = PromptUser → preserve.
 /// </summary>
 public class FileDetachCleanupPolicyTests : IDisposable

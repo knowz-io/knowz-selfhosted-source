@@ -8,6 +8,7 @@ using Knowz.Core.Portability;
 using Knowz.Core.Schema;
 using Knowz.SelfHosted.Infrastructure.Data;
 using Knowz.SelfHosted.Infrastructure.Data.Entities;
+using Knowz.SelfHosted.Infrastructure.Services;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
 
@@ -40,7 +41,9 @@ public class VaultScopedExportService
         Guid localVaultId, Guid localKnowledgeId, CancellationToken ct = default)
     {
         var tenantId = _tenantProvider.TenantId;
-        if (await SelfHostedInlineSyncPolicy.IsProtectedVaultAsync(_db, tenantId, localVaultId, ct)) throw new ArchiveOperationException(409, SelfHostedInlineSyncPolicy.Message);
+        var protectedVaultIds = await GetProtectedVaultIdsAsync(tenantId, ct);
+        if (protectedVaultIds.Contains(localVaultId))
+            throw new ArchiveOperationException(409, SelfHostedInlineSyncPolicy.Message);
         var serverTimestamp = DateTime.UtcNow;
 
         var isInVault = await _db.KnowledgeVaults
@@ -64,47 +67,56 @@ public class VaultScopedExportService
         if (knowledge == null)
             throw new InvalidOperationException($"Knowledge {localKnowledgeId} not found or deleted");
 
+        // B4-R9-H5: Reject single-item inline export for field-encrypted, recovering, sealed, key-referenced,
+        // or co-located protected-vault knowledge items.
+        var protectedKnowledgeIds = await GetProtectedKnowledgeIdsAsync(
+            tenantId, [knowledge.Id], protectedVaultIds, ct);
+        if (knowledge.EncryptedFieldsJson != null
+            || knowledge.PortableRecoveryState != null
+            || protectedKnowledgeIds.Contains(knowledge.Id))
+        {
+            throw new ArchiveOperationException(409, SelfHostedInlineSyncPolicy.Message);
+        }
+
         var topics = knowledge.TopicId.HasValue
             ? await _db.Topics.IgnoreQueryFilters()
-                .Where(t => t.TenantId == tenantId && t.Id == knowledge.TopicId)
+                .Where(t => t.TenantId == tenantId && !t.IsDeleted && t.Id == knowledge.TopicId)
                 .AsNoTracking().ToListAsync(ct)
             : new List<Topic>();
 
         var tagIds = knowledge.Tags.Select(t => t.Id).ToHashSet();
         var tags = tagIds.Count > 0
             ? await _db.Tags.IgnoreQueryFilters()
-                .Where(t => t.TenantId == tenantId && tagIds.Contains(t.Id))
+                .Where(t => t.TenantId == tenantId && !t.IsDeleted && tagIds.Contains(t.Id))
                 .AsNoTracking().ToListAsync(ct)
             : new List<Tag>();
 
         var personIds = knowledge.KnowledgePersons.Select(kp => kp.PersonId).ToHashSet();
         var persons = personIds.Count > 0
             ? await _db.Persons.IgnoreQueryFilters()
-                .Where(p => p.TenantId == tenantId && personIds.Contains(p.Id))
+                .Where(p => p.TenantId == tenantId && !p.IsDeleted && personIds.Contains(p.Id))
                 .AsNoTracking().ToListAsync(ct)
             : new List<Person>();
 
         var locationIds = knowledge.KnowledgeLocations.Select(kl => kl.LocationId).ToHashSet();
         var locations = locationIds.Count > 0
             ? await _db.Locations.IgnoreQueryFilters()
-                .Where(l => l.TenantId == tenantId && locationIds.Contains(l.Id))
+                .Where(l => l.TenantId == tenantId && !l.IsDeleted && locationIds.Contains(l.Id))
                 .AsNoTracking().ToListAsync(ct)
             : new List<Location>();
 
         var eventIds = knowledge.KnowledgeEvents.Select(ke => ke.EventId).ToHashSet();
         var events = eventIds.Count > 0
             ? await _db.Events.IgnoreQueryFilters()
-                .Where(e => e.TenantId == tenantId && eventIds.Contains(e.Id))
+                .Where(e => e.TenantId == tenantId && !e.IsDeleted && eventIds.Contains(e.Id))
                 .AsNoTracking().ToListAsync(ct)
             : new List<Event>();
 
-        var comments = await _db.Comments.IgnoreQueryFilters()
-            .Where(c => c.TenantId == tenantId && c.KnowledgeId == localKnowledgeId)
-            .AsNoTracking().ToListAsync(ct);
+        var comments = await LoadOrdinaryCommentsAsync(tenantId, [localKnowledgeId], ct);
 
         // NODE-5: commit-history-scoped relationships for this single item.
         var singleRelationshipLookup = await BuildCommitRelationshipLookupAsync(
-            tenantId, new[] { knowledge }, ct);
+            tenantId, localVaultId, protectedVaultIds, new[] { knowledge }, ct);
 
         var package = new PortableExportPackage
         {
@@ -156,7 +168,9 @@ public class VaultScopedExportService
         CancellationToken ct = default)
     {
         var tenantId = _tenantProvider.TenantId;
-        if (await SelfHostedInlineSyncPolicy.IsProtectedVaultAsync(_db, tenantId, localVaultId, ct)) throw new ArchiveOperationException(409, SelfHostedInlineSyncPolicy.Message);
+        var protectedVaultIds = await GetProtectedVaultIdsAsync(tenantId, ct);
+        if (protectedVaultIds.Contains(localVaultId))
+            throw new ArchiveOperationException(409, SelfHostedInlineSyncPolicy.Message);
         var serverTimestamp = DateTime.UtcNow;
         var isIncremental = since.HasValue;
 
@@ -167,15 +181,18 @@ public class VaultScopedExportService
             .Select(kv => kv.KnowledgeId)
             .ToListAsync(ct);
 
-        // Step 2: Knowledge items (including soft-deleted)
+        // Step 2: Knowledge items (including soft-deleted), excluding field-encrypted and recovering items
         var knowledgeQuery = _db.KnowledgeItems
             .IgnoreQueryFilters()
-            .Where(k => k.TenantId == tenantId && knowledgeIdsInVault.Contains(k.Id));
+            .Where(k => k.TenantId == tenantId
+                && knowledgeIdsInVault.Contains(k.Id)
+                && k.EncryptedFieldsJson == null
+                && k.PortableRecoveryState == null);
 
         if (isIncremental)
             knowledgeQuery = knowledgeQuery.Where(k => k.UpdatedAt > since!.Value);
 
-        var knowledgeItems = await knowledgeQuery
+        var candidateKnowledgeItems = await knowledgeQuery
             .Include(k => k.KnowledgePersons)
             .Include(k => k.KnowledgeLocations)
             .Include(k => k.KnowledgeEvents)
@@ -184,6 +201,13 @@ public class VaultScopedExportService
             .AsNoTracking()
             .ToListAsync(ct);
 
+        // B4-R9-H5: Exclude any item with sealed custody, payload key references, or co-location in ANY protected vault.
+        var protectedKnowledgeIds = await GetProtectedKnowledgeIdsAsync(
+            tenantId, candidateKnowledgeItems.Select(k => k.Id).ToList(), protectedVaultIds, ct);
+        var knowledgeItems = candidateKnowledgeItems
+            .Where(k => !protectedKnowledgeIds.Contains(k.Id))
+            .ToList();
+
         var activeKnowledgeIds = knowledgeItems.Where(k => !k.IsDeleted).Select(k => k.Id).ToHashSet();
 
         // Step 3: Collect referenced entities
@@ -191,7 +215,7 @@ public class VaultScopedExportService
             .Select(k => k.TopicId!.Value).Distinct().ToHashSet();
         var topics = topicIds.Count > 0
             ? await _db.Topics.IgnoreQueryFilters()
-                .Where(t => t.TenantId == tenantId && topicIds.Contains(t.Id))
+                .Where(t => t.TenantId == tenantId && !t.IsDeleted && topicIds.Contains(t.Id))
                 .AsNoTracking().ToListAsync(ct)
             : new List<Topic>();
 
@@ -199,7 +223,7 @@ public class VaultScopedExportService
             .SelectMany(k => k.Tags).Select(t => t.Id).Distinct().ToHashSet();
         var tags = tagIds.Count > 0
             ? await _db.Tags.IgnoreQueryFilters()
-                .Where(t => t.TenantId == tenantId && tagIds.Contains(t.Id))
+                .Where(t => t.TenantId == tenantId && !t.IsDeleted && tagIds.Contains(t.Id))
                 .AsNoTracking().ToListAsync(ct)
             : new List<Tag>();
 
@@ -207,7 +231,7 @@ public class VaultScopedExportService
             .SelectMany(k => k.KnowledgePersons).Select(kp => kp.PersonId).Distinct().ToHashSet();
         var persons = personIds.Count > 0
             ? await _db.Persons.IgnoreQueryFilters()
-                .Where(p => p.TenantId == tenantId && personIds.Contains(p.Id))
+                .Where(p => p.TenantId == tenantId && !p.IsDeleted && personIds.Contains(p.Id))
                 .AsNoTracking().ToListAsync(ct)
             : new List<Person>();
 
@@ -215,7 +239,7 @@ public class VaultScopedExportService
             .SelectMany(k => k.KnowledgeLocations).Select(kl => kl.LocationId).Distinct().ToHashSet();
         var locations = locationIds.Count > 0
             ? await _db.Locations.IgnoreQueryFilters()
-                .Where(l => l.TenantId == tenantId && locationIds.Contains(l.Id))
+                .Where(l => l.TenantId == tenantId && !l.IsDeleted && locationIds.Contains(l.Id))
                 .AsNoTracking().ToListAsync(ct)
             : new List<Location>();
 
@@ -223,41 +247,26 @@ public class VaultScopedExportService
             .SelectMany(k => k.KnowledgeEvents).Select(ke => ke.EventId).Distinct().ToHashSet();
         var events = eventIds.Count > 0
             ? await _db.Events.IgnoreQueryFilters()
-                .Where(e => e.TenantId == tenantId && eventIds.Contains(e.Id))
+                .Where(e => e.TenantId == tenantId && !e.IsDeleted && eventIds.Contains(e.Id))
                 .AsNoTracking().ToListAsync(ct)
             : new List<Event>();
 
-        // Comments
-        var comments = activeKnowledgeIds.Count > 0
-            ? await _db.Comments.IgnoreQueryFilters()
-                .Where(c => c.TenantId == tenantId && activeKnowledgeIds.Contains(c.KnowledgeId))
-                .AsNoTracking().ToListAsync(ct)
-            : new List<KnowledgeComment>();
+        // Comments (live, visible under OrdinaryCommentVisibility, non-sealed, non-key-referenced)
+        var comments = await LoadOrdinaryCommentsAsync(tenantId, activeKnowledgeIds, ct);
+        var visibleCommentIds = comments.Select(c => c.Id).ToHashSet();
 
-        // File records
-        var fileAttachments = activeKnowledgeIds.Count > 0
-            ? await _db.FileAttachments.IgnoreQueryFilters()
-                .Where(fa => fa.KnowledgeId.HasValue && activeKnowledgeIds.Contains(fa.KnowledgeId.Value))
-                .AsNoTracking().ToListAsync(ct)
-            : new List<FileAttachment>();
-
-        var fileRecordIds = fileAttachments.Select(fa => fa.FileRecordId).Distinct().ToHashSet();
-        var fileRecords = fileRecordIds.Count > 0
-            ? await _db.FileRecords.IgnoreQueryFilters()
-                .Where(f => f.TenantId == tenantId && fileRecordIds.Contains(f.Id))
-                .Include(f => f.Attachments)
-                .AsNoTracking().ToListAsync(ct)
-            : new List<FileRecord>();
+        // File records (live, non-field-encrypted, non-sealed, non-key-referenced, non-sealed-attachment)
+        var fileRecords = await LoadOrdinaryFileRecordsAsync(tenantId, activeKnowledgeIds, ct);
 
         // Vault metadata
         var vault = await _db.Vaults.IgnoreQueryFilters()
-            .Where(v => v.TenantId == tenantId && v.Id == localVaultId)
+            .Where(v => v.TenantId == tenantId && !v.IsDeleted && v.Id == localVaultId)
             .Include(v => v.VaultPersons)
             .AsNoTracking().FirstOrDefaultAsync(ct);
 
         // NODE-5: Commit-history-scoped relationships. See helper for routing rules.
         var relationshipLookup = await BuildCommitRelationshipLookupAsync(
-            tenantId, knowledgeItems.Where(k => !k.IsDeleted), ct);
+            tenantId, localVaultId, protectedVaultIds, knowledgeItems.Where(k => !k.IsDeleted), ct);
 
         // Build tombstones from soft-deleted knowledge
         var tombstones = knowledgeItems
@@ -325,7 +334,7 @@ public class VaultScopedExportService
                 Locations = locations.Select(MapLocation).ToList(),
                 Events = events.Select(MapEvent).ToList(),
                 Comments = comments.Select(MapComment).ToList(),
-                FileRecords = fileRecords.Select(MapFileRecord).ToList(),
+                FileRecords = fileRecords.Select(f => MapFileRecord(f, activeKnowledgeIds, visibleCommentIds)).ToList(),
             }
         };
 
@@ -439,7 +448,10 @@ public class VaultScopedExportService
         return dto;
     }
 
-    private static PortableFileRecord MapFileRecord(FileRecord f)
+    private static PortableFileRecord MapFileRecord(
+        FileRecord f,
+        HashSet<Guid> allowedKnowledgeIds,
+        HashSet<Guid> allowedCommentIds)
     {
         var dto = new PortableFileRecord
         {
@@ -449,14 +461,171 @@ public class VaultScopedExportService
             ExtractedText = f.ExtractedText,
             VisionDescription = f.VisionDescription,
             CreatedAt = f.CreatedAt, UpdatedAt = f.UpdatedAt,
-            Attachments = f.Attachments?.Select(a => new PortableFileAttachmentLink
-            {
-                KnowledgeId = a.KnowledgeId,
-                CommentId = a.CommentId,
-            }).ToList() ?? new(),
+            Attachments = f.Attachments?
+                .Where(a => (a.KnowledgeId.HasValue && allowedKnowledgeIds.Contains(a.KnowledgeId.Value))
+                    || (a.CommentId.HasValue && allowedCommentIds.Contains(a.CommentId.Value)))
+                .Select(a => new PortableFileAttachmentLink
+                {
+                    KnowledgeId = a.KnowledgeId,
+                    CommentId = a.CommentId,
+                }).ToList() ?? new(),
         };
         MergePlatformData(f.PlatformData, d => dto.ExtensionData = d);
         return dto;
+    }
+
+    private async Task<HashSet<Guid>> GetProtectedVaultIdsAsync(Guid tenantId, CancellationToken ct) =>
+        (await PortableProcessingPolicy.ProtectedVaultIds(_db, tenantId)
+            .Distinct()
+            .ToListAsync(ct))
+        .ToHashSet();
+
+    private async Task<HashSet<Guid>> GetProtectedKnowledgeIdsAsync(
+        Guid tenantId,
+        IReadOnlyCollection<Guid> candidateIds,
+        HashSet<Guid> protectedVaultIds,
+        CancellationToken ct)
+    {
+        var excluded = new HashSet<Guid>();
+        if (candidateIds.Count == 0)
+            return excluded;
+
+        var sealedIds = await _db.ShSealedKnowledge.IgnoreQueryFilters().AsNoTracking()
+            .Where(s => s.TenantId == tenantId && candidateIds.Contains(s.KnowledgeId))
+            .Select(s => s.KnowledgeId)
+            .ToListAsync(ct);
+        foreach (var id in sealedIds) excluded.Add(id);
+
+        var keyRefIds = await _db.ShPayloadKeyReferences.IgnoreQueryFilters().AsNoTracking()
+            .Where(r => r.TenantId == tenantId && !r.IsDeleted && r.OwnerKind == "knowledge" && candidateIds.Contains(r.OwnerId))
+            .Select(r => r.OwnerId)
+            .ToListAsync(ct);
+        foreach (var id in keyRefIds) excluded.Add(id);
+
+        if (protectedVaultIds.Count > 0)
+        {
+            var inProtectedVaultIds = await _db.KnowledgeVaults.IgnoreQueryFilters().AsNoTracking()
+                .Where(kv => candidateIds.Contains(kv.KnowledgeId) && protectedVaultIds.Contains(kv.VaultId))
+                .Select(kv => kv.KnowledgeId)
+                .ToListAsync(ct);
+            foreach (var id in inProtectedVaultIds) excluded.Add(id);
+        }
+
+        return excluded;
+    }
+
+    private async Task<List<KnowledgeComment>> LoadOrdinaryCommentsAsync(
+        Guid tenantId,
+        IReadOnlyCollection<Guid> knowledgeIds,
+        CancellationToken ct)
+    {
+        if (knowledgeIds.Count == 0)
+            return new List<KnowledgeComment>();
+
+        var candidates = await _db.Comments.IgnoreQueryFilters()
+            .Where(c => c.TenantId == tenantId
+                && !c.IsDeleted
+                && knowledgeIds.Contains(c.KnowledgeId))
+            .AsNoTracking()
+            .ToListAsync(ct);
+
+        if (candidates.Count == 0)
+            return candidates;
+
+        var candidateIds = candidates.Select(c => c.Id).ToList();
+        var sealedCommentIds = (await _db.ShSealedComments.IgnoreQueryFilters().AsNoTracking()
+            .Where(sc => sc.TenantId == tenantId && candidateIds.Contains(sc.Id))
+            .Select(sc => sc.Id)
+            .ToListAsync(ct)).ToHashSet();
+
+        var keyRefCommentIds = (await _db.ShPayloadKeyReferences.IgnoreQueryFilters().AsNoTracking()
+            .Where(r => r.TenantId == tenantId && !r.IsDeleted && r.OwnerKind == "comment" && candidateIds.Contains(r.OwnerId))
+            .Select(r => r.OwnerId)
+            .ToListAsync(ct)).ToHashSet();
+
+        return candidates
+            .Where(c => !sealedCommentIds.Contains(c.Id)
+                && !keyRefCommentIds.Contains(c.Id)
+                && OrdinaryCommentVisibility.IsVisible(c.PlatformData)
+                && !HasEncryptedFieldMetadata(c.PlatformData))
+            .ToList();
+    }
+
+    private static bool HasEncryptedFieldMetadata(string? platformData)
+    {
+        if (string.IsNullOrWhiteSpace(platformData))
+            return false;
+        try
+        {
+            using var doc = JsonDocument.Parse(platformData);
+            return doc.RootElement.ValueKind == JsonValueKind.Object
+                && doc.RootElement.EnumerateObject().Any(p =>
+                    p.Name.Equals("encryptedFieldsJson", StringComparison.OrdinalIgnoreCase)
+                    && p.Value.ValueKind != JsonValueKind.Null);
+        }
+        catch (JsonException)
+        {
+            return true; // fail-closed
+        }
+    }
+
+    private async Task<List<FileRecord>> LoadOrdinaryFileRecordsAsync(
+        Guid tenantId,
+        HashSet<Guid> activeKnowledgeIds,
+        CancellationToken ct)
+    {
+        if (activeKnowledgeIds.Count == 0)
+            return new List<FileRecord>();
+
+        var fileAttachments = await _db.FileAttachments.IgnoreQueryFilters()
+            .Where(fa => fa.KnowledgeId.HasValue && activeKnowledgeIds.Contains(fa.KnowledgeId.Value))
+            .AsNoTracking()
+            .ToListAsync(ct);
+
+        var fileRecordIds = fileAttachments.Select(fa => fa.FileRecordId).Distinct().ToHashSet();
+        if (fileRecordIds.Count == 0)
+            return new List<FileRecord>();
+
+        var candidates = await _db.FileRecords.IgnoreQueryFilters()
+            .Where(f => f.TenantId == tenantId
+                && !f.IsDeleted
+                && f.EncryptedFieldsJson == null
+                && fileRecordIds.Contains(f.Id))
+            .Include(f => f.Attachments)
+            .AsNoTracking()
+            .ToListAsync(ct);
+
+        if (candidates.Count == 0)
+            return candidates;
+
+        var candidateIds = candidates.Select(f => f.Id).ToList();
+        var rootIds = candidates.Select(f => f.RootFileRecordId ?? f.Id).Distinct().ToList();
+
+        var sealedFileIds = (await _db.ShSealedFiles.IgnoreQueryFilters().AsNoTracking()
+            .Where(sf => sf.TenantId == tenantId
+                && (candidateIds.Contains(sf.Id)
+                    || (sf.RootFileRecordId.HasValue && rootIds.Contains(sf.RootFileRecordId.Value))))
+            .Select(sf => new { sf.Id, sf.RootFileRecordId })
+            .ToListAsync(ct))
+            .SelectMany(sf => sf.RootFileRecordId.HasValue ? new[] { sf.Id, sf.RootFileRecordId.Value } : new[] { sf.Id })
+            .ToHashSet();
+
+        var keyRefFileIds = (await _db.ShPayloadKeyReferences.IgnoreQueryFilters().AsNoTracking()
+            .Where(r => r.TenantId == tenantId && !r.IsDeleted && r.OwnerKind == "file" && candidateIds.Contains(r.OwnerId))
+            .Select(r => r.OwnerId)
+            .ToListAsync(ct)).ToHashSet();
+
+        var sealedAttachmentFileIds = (await _db.ShSealedAttachments.IgnoreQueryFilters().AsNoTracking()
+            .Where(sa => sa.TenantId == tenantId && candidateIds.Contains(sa.FileRecordId))
+            .Select(sa => sa.FileRecordId)
+            .ToListAsync(ct)).ToHashSet();
+
+        return candidates
+            .Where(f => !sealedFileIds.Contains(f.Id)
+                && !(f.RootFileRecordId.HasValue && sealedFileIds.Contains(f.RootFileRecordId.Value))
+                && !keyRefFileIds.Contains(f.Id)
+                && !sealedAttachmentFileIds.Contains(f.Id))
+            .ToList();
     }
 
     private static void MergePlatformData(string? platformData, Action<Dictionary<string, JsonElement>?> setter)
@@ -471,11 +640,13 @@ public class VaultScopedExportService
     /// <see cref="PortableKnowledgeRelationship"/> payload entries. Only relationships
     /// originating from <c>Commit</c>/<c>CommitHistory</c> items with type
     /// <c>PartOf</c> or <c>References</c> are included. See
-    /// <c>knowzcode/specs/SVC_PlatformSyncRelationshipPayload.md</c>.
+    /// <c>docs/specs/SVC_PlatformSyncRelationshipPayload.md</c>.
     /// </summary>
     private async Task<Dictionary<Guid, List<PortableKnowledgeRelationship>>>
         BuildCommitRelationshipLookupAsync(
             Guid tenantId,
+            Guid localVaultId,
+            HashSet<Guid> protectedVaultIds,
             IEnumerable<Knowledge> knowledgeItems,
             CancellationToken ct)
     {
@@ -500,14 +671,34 @@ public class VaultScopedExportService
 
         if (rels.Count == 0) return result;
 
+        // B4-R9-H5: Target items must be live, same-tenant, members of localVaultId, and ordinary custody.
         var targetIds = rels.Select(r => r.TargetKnowledgeId).Distinct().ToHashSet();
-        var targetInfo = await _db.KnowledgeItems
+        var targetIdsInVault = (await _db.KnowledgeVaults
             .IgnoreQueryFilters()
-            .Where(k => k.TenantId == tenantId && targetIds.Contains(k.Id))
+            .AsNoTracking()
+            .Where(kv => kv.VaultId == localVaultId && targetIds.Contains(kv.KnowledgeId))
+            .Select(kv => kv.KnowledgeId)
+            .Distinct()
+            .ToListAsync(ct)).ToHashSet();
+
+        if (targetIdsInVault.Count == 0) return result;
+
+        var targetCandidates = await _db.KnowledgeItems
+            .IgnoreQueryFilters()
+            .Where(k => k.TenantId == tenantId
+                && !k.IsDeleted
+                && k.EncryptedFieldsJson == null
+                && k.PortableRecoveryState == null
+                && targetIdsInVault.Contains(k.Id))
             .Select(k => new { k.Id, k.FilePath, k.Source })
             .AsNoTracking()
             .ToListAsync(ct);
-        var targetById = targetInfo.ToDictionary(t => t.Id);
+
+        var protectedTargets = await GetProtectedKnowledgeIdsAsync(
+            tenantId, targetCandidates.Select(t => t.Id).ToList(), protectedVaultIds, ct);
+        var targetById = targetCandidates
+            .Where(t => !protectedTargets.Contains(t.Id))
+            .ToDictionary(t => t.Id);
 
         foreach (var rel in rels)
         {
@@ -515,13 +706,13 @@ public class VaultScopedExportService
             {
                 continue;
             }
+            if (!targetById.TryGetValue(rel.TargetKnowledgeId, out var tgt))
+            {
+                continue;
+            }
 
             var sha = ExtractCommitSha(src.Source);
-            string? targetFilePath = null;
-            if (targetById.TryGetValue(rel.TargetKnowledgeId, out var tgt))
-            {
-                targetFilePath = tgt.FilePath;
-            }
+            var targetFilePath = tgt.FilePath;
 
             var payload = new PortableKnowledgeRelationship
             {

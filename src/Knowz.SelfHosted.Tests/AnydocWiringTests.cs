@@ -10,7 +10,6 @@ namespace Knowz.SelfHosted.Tests;
 
 /// <summary>
 /// DI ordering, ConfigurationProbe surfacing and optional-list wiring for the anydoc extractor.
-/// WorkGroupID: kc-feat-anydoc-portable-tools-20260913-152433 — NodeID SH_AnydocContentExtractor (R7/R11/R12).
 /// </summary>
 public class AnydocWiringTests
 {

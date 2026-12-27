@@ -61,6 +61,8 @@ public class KnowledgeService
         Guid? createdByUserId = null, bool queueProcessingAfterCommit = false)
     {
         var tenantId = _tenantProvider.TenantId;
+        if (!await TenantMembershipResolver.IsTenantNotSuspendedAsync(_db, tenantId, ct))
+            throw new UnauthorizedAccessException("Tenant is inactive.");
 
         var item = new Knowledge
         {
@@ -74,39 +76,12 @@ public class KnowledgeService
 
         _db.KnowledgeItems.Add(item);
 
-        Guid? vaultId = ParseGuid(vaultIdStr);
-        if (!vaultId.HasValue)
+        Guid? vaultId = await ResolveCreateTargetVaultIdAsync(vaultIdStr, ct);
+        if (vaultId.HasValue && !ParseGuid(vaultIdStr).HasValue)
         {
-            // Fallback 1: tenant's IsDefault vault
-            var defaultVaultId = await _db.Vaults
-                .Where(v => v.TenantId == tenantId && !v.IsDeleted && v.IsDefault)
-                .Select(v => v.Id)
-                .FirstOrDefaultAsync(ct);
-
-            if (defaultVaultId != Guid.Empty)
-            {
-                vaultId = defaultVaultId;
-                _logger.LogInformation(
-                    "CreateKnowledge: no VaultId provided, falling back to default vault {VaultId} for tenant {TenantId}",
-                    vaultId, tenantId);
-            }
-            else
-            {
-                // Fallback 2: sole non-deleted vault for the tenant
-                var tenantVaultIds = await _db.Vaults
-                    .Where(v => v.TenantId == tenantId && !v.IsDeleted)
-                    .Select(v => v.Id)
-                    .Take(2)
-                    .ToListAsync(ct);
-
-                if (tenantVaultIds.Count == 1)
-                {
-                    vaultId = tenantVaultIds[0];
-                    _logger.LogInformation(
-                        "CreateKnowledge: no VaultId provided, falling back to default vault {VaultId} for tenant {TenantId}",
-                        vaultId, tenantId);
-                }
-            }
+            _logger.LogInformation(
+                "CreateKnowledge: no VaultId provided, falling back to default vault {VaultId} for tenant {TenantId}",
+                vaultId, tenantId);
         }
 
         if (vaultId.HasValue)
@@ -248,6 +223,9 @@ public class KnowledgeService
         List<string>? tagNames, string? vaultIdStr, CancellationToken ct,
         Guid? updatedByUserId = null, string? summaryRefinementGuidance = null)
     {
+        if (!await TenantMembershipResolver.IsTenantNotSuspendedAsync(_db, _tenantProvider.TenantId, ct))
+            return null;
+
         var item = await _knowledgeRepo.FirstOrDefaultAsync(new KnowledgeByIdWithRelationsSpec(id), ct);
 
         if (item == null)
@@ -456,6 +434,9 @@ public class KnowledgeService
 
     public async Task<KnowledgeItemResponse?> GetKnowledgeItemAsync(Guid id, CancellationToken ct)
     {
+        if (!await TenantMembershipResolver.IsTenantNotSuspendedAsync(_db, _tenantProvider.TenantId, ct))
+            return null;
+
         var item = await _knowledgeRepo.FirstOrDefaultAsync(new KnowledgeByIdWithRelationsSpec(id), ct);
 
         if (item == null)
@@ -466,6 +447,9 @@ public class KnowledgeService
 
     public async Task<DeleteResult?> DeleteKnowledgeAsync(Guid id, CancellationToken ct)
     {
+        if (!await TenantMembershipResolver.IsTenantNotSuspendedAsync(_db, _tenantProvider.TenantId, ct))
+            return null;
+
         var item = await _knowledgeRepo.GetByIdAsync(id, ct);
         if (item == null)
             return null;
@@ -489,11 +473,17 @@ public class KnowledgeService
 
     public async Task<ReprocessResult?> ReprocessKnowledgeAsync(Guid id, CancellationToken ct)
     {
+        if (!await TenantMembershipResolver.IsTenantNotSuspendedAsync(_db, _tenantProvider.TenantId, ct))
+            return null;
+
         var item = await _knowledgeRepo.FirstOrDefaultAsync(new KnowledgeByIdWithRelationsSpec(id), ct);
         if (item == null)
             return null;
 
         await EnsurePlaintextMutableAsync(id, ct);
+        await OrdinaryWriteCustody.RequireAsync(_db, [id], null, ct);
+        if (!await (await OrdinaryKnowledgeAsync(_db, ct)).AnyAsync(k => k.Id == id, ct))
+            throw SealedItemLockedException.OrdinaryWriteUnavailable();
 
         await ReindexAndEnrichAsync(item, ct, forceReset: true);
 
@@ -506,6 +496,9 @@ public class KnowledgeService
 
     public async Task<BulkGetResponse> BulkGetKnowledgeItemsAsync(List<Guid> ids, CancellationToken ct)
     {
+        if (!await TenantMembershipResolver.IsTenantNotSuspendedAsync(_db, _tenantProvider.TenantId, ct))
+            return new BulkGetResponse([], ids.Count, 0);
+
         var items = await _knowledgeRepo.ListAsync(new KnowledgeByIdsSpec(ids), ct);
 
         var sealedIds = (await _db.ShSealedKnowledge.Where(s => ids.Contains(s.KnowledgeId)).Select(s => s.KnowledgeId).ToListAsync(ct)).ToHashSet();
@@ -520,12 +513,16 @@ public class KnowledgeService
         string? startDateStr, string? endDateStr, CancellationToken ct,
         List<Guid>? accessibleVaultIds = null,
         Guid? filterVaultId = null, Guid? filterCreatedByUserId = null,
-        string? filterTag = null)
+        string? filterTag = null,
+        bool strictVaultScope = false)
     {
+        if (!await TenantMembershipResolver.IsTenantNotSuspendedAsync(_db, _tenantProvider.TenantId, ct))
+            return new KnowledgeListResponse([], page, pageSize, 0, 0);
+
         var query = BuildFilteredQuery(knowledgeType, titlePattern, fileNamePattern, startDateStr, endDateStr);
 
         if (accessibleVaultIds != null)
-            query = ApplyVaultAccessFilter(query, accessibleVaultIds);
+            query = ApplyVaultAccessFilter(query, accessibleVaultIds, includeUnassigned: !strictVaultScope);
 
         if (filterVaultId.HasValue)
             query = query.Where(k => _db.KnowledgeVaults.Any(kv => kv.KnowledgeId == k.Id && kv.VaultId == filterVaultId.Value));
@@ -546,6 +543,16 @@ public class KnowledgeService
             _ => query.OrderByDescending(k => k.CreatedAt)
         };
 
+        List<Guid>? visibleVaultIds = filterVaultId.HasValue
+            ? (accessibleVaultIds == null || accessibleVaultIds.Contains(filterVaultId.Value)
+                ? new List<Guid> { filterVaultId.Value }
+                : new List<Guid>())
+            : accessibleVaultIds;
+
+        var visibleVaultsQuery = visibleVaultIds != null
+            ? _db.KnowledgeVaults.Where(kv => visibleVaultIds.Contains(kv.VaultId))
+            : _db.KnowledgeVaults;
+
         var total = await query.CountAsync(ct);
         var items = await query
             .Skip((page - 1) * pageSize)
@@ -555,12 +562,12 @@ public class KnowledgeService
                 k.Summary ?? (k.Content.Length > 200 ? k.Content.Substring(0, 200) : k.Content),
                 k.Type.ToString(),
                 k.FilePath,
-                _db.KnowledgeVaults
+                visibleVaultsQuery
                     .Where(kv => kv.KnowledgeId == k.Id)
                     .OrderByDescending(kv => kv.IsPrimary)
                     .Select(kv => (Guid?)kv.VaultId)
                     .FirstOrDefault(),
-                _db.KnowledgeVaults
+                visibleVaultsQuery
                     .Where(kv => kv.KnowledgeId == k.Id)
                     .OrderByDescending(kv => kv.IsPrimary)
                     .Join(_db.Vaults, kv => kv.VaultId, v => v.Id, (kv, v) => v.Name)
@@ -584,16 +591,40 @@ public class KnowledgeService
         string? knowledgeType, string? titlePattern, string? fileNamePattern,
         string? startDateStr, string? endDateStr, CancellationToken ct)
     {
+        if (!await TenantMembershipResolver.IsTenantNotSuspendedAsync(_db, _tenantProvider.TenantId, ct))
+            return new CountResponse(0);
+
         var query = BuildFilteredQuery(knowledgeType, titlePattern, fileNamePattern, startDateStr, endDateStr);
         var count = await query.CountAsync(ct);
         return new CountResponse(count);
     }
 
-    public async Task<KnowledgeStatsResponse> GetStatisticsAsync(CancellationToken ct, List<Guid>? accessibleVaultIds = null)
+    public async Task<KnowledgeStatsResponse> GetStatisticsAsync(
+        CancellationToken ct,
+        List<Guid>? accessibleVaultIds = null,
+        Guid? filterVaultId = null,
+        bool strictVaultScope = false)
     {
+        if (!await TenantMembershipResolver.IsTenantNotSuspendedAsync(_db, _tenantProvider.TenantId, ct))
+            return new KnowledgeStatsResponse(0, [], [], null);
+
+        List<Guid>? effectiveVaultIds;
+        if (filterVaultId.HasValue)
+        {
+            effectiveVaultIds = accessibleVaultIds == null || accessibleVaultIds.Contains(filterVaultId.Value)
+                ? new List<Guid> { filterVaultId.Value }
+                : new List<Guid>();
+        }
+        else
+        {
+            effectiveVaultIds = accessibleVaultIds;
+        }
+
+        var includeUnassigned = !strictVaultScope && !filterVaultId.HasValue;
+
         var query = _db.KnowledgeItems.AsQueryable();
-        if (accessibleVaultIds != null)
-            query = ApplyVaultAccessFilter(query, accessibleVaultIds);
+        if (effectiveVaultIds != null)
+            query = ApplyVaultAccessFilter(query, effectiveVaultIds, includeUnassigned: includeUnassigned);
 
         var total = await query.CountAsync(ct);
 
@@ -605,8 +636,12 @@ public class KnowledgeService
             .ToList();
 
         var filteredKnowledgeIds = query.Select(k => k.Id);
-        var byVault = (await _db.KnowledgeVaults
-            .Where(kv => filteredKnowledgeIds.Contains(kv.KnowledgeId))
+        var vaultLinksQuery = _db.KnowledgeVaults
+            .Where(kv => filteredKnowledgeIds.Contains(kv.KnowledgeId));
+        if (effectiveVaultIds != null)
+            vaultLinksQuery = vaultLinksQuery.Where(kv => effectiveVaultIds.Contains(kv.VaultId));
+
+        var byVault = (await vaultLinksQuery
             .Join(_db.Vaults, kv => kv.VaultId, v => v.Id, (kv, v) => v.Name)
             .GroupBy(name => name)
             .Select(g => new { Name = g.Key, Count = g.Count() })
@@ -648,22 +683,57 @@ public class KnowledgeService
     /// Authorization (vault-access gate) is the endpoint's responsibility,
     /// not this method.
     ///
-    /// WorkGroupID: kc-feat-commit-knowledge-link-20260410-230500
-    /// NodeID: SelfHostedKnowledgeCommitHistoryQuery
     /// </summary>
     public async Task<(IReadOnlyList<CommitHistoryEntry> items, int total)> GetCommitHistoryForItemAsync(
         Guid knowledgeId,
         int page,
         int pageSize,
-        CancellationToken ct)
+        CancellationToken ct,
+        Guid? vaultId = null,
+        IReadOnlyCollection<Guid>? accessibleVaultIds = null)
     {
+        var tenantId = _db.CurrentTenantId;
+        if (await _db.Tenants.AsNoTracking().AnyAsync(t => t.Id == tenantId && !t.IsActive, ct))
+        {
+            return (Array.Empty<CommitHistoryEntry>(), 0);
+        }
+
+        // B4-R8-02: Pre-materialize ProtectedVaultIds so no nested IgnoreQueryFilters()
+        // disables global filters on KnowledgeRelationships or KnowledgeItems.
+        var ordinaryCommits = await PortableProcessingPolicy.AllowedOrdinaryKnowledgeAsync(_db, ct);
+
+        if (!await ordinaryCommits.AsNoTracking().AnyAsync(k => k.Id == knowledgeId, ct))
+        {
+            return (Array.Empty<CommitHistoryEntry>(), 0);
+        }
+
+        var commitQuery = ordinaryCommits.Where(k => k.Type == KnowledgeType.Commit);
+
+        if (vaultId.HasValue)
+        {
+            var requiredVaultId = vaultId.Value;
+            commitQuery = commitQuery.Where(k =>
+                _db.KnowledgeVaults.Any(kv => kv.KnowledgeId == k.Id && kv.VaultId == requiredVaultId));
+        }
+
+        if (accessibleVaultIds != null)
+        {
+            if (accessibleVaultIds.Count == 0)
+            {
+                return (Array.Empty<CommitHistoryEntry>(), 0);
+            }
+
+            commitQuery = commitQuery.Where(k =>
+                _db.KnowledgeVaults.Any(kv => kv.KnowledgeId == k.Id && accessibleVaultIds.Contains(kv.VaultId)));
+        }
+
         var baseQuery =
             from rel in _db.KnowledgeRelationships
-            where rel.TargetKnowledgeId == knowledgeId
+            where rel.TenantId == tenantId
+                && rel.TargetKnowledgeId == knowledgeId
                 && rel.RelationshipType == KnowledgeRelationshipType.References
                 && !rel.IsDeleted
-            join k in _db.KnowledgeItems on rel.SourceKnowledgeId equals k.Id
-            where k.Type == KnowledgeType.Commit && !k.IsDeleted
+            join k in commitQuery on rel.SourceKnowledgeId equals k.Id
             select k;
 
         var total = await baseQuery.CountAsync(ct);
@@ -671,7 +741,6 @@ public class KnowledgeService
         // NODE-2: Sort by CommittedAt column first (true commit timestamp) with
         // CreatedAt as the fallback when the column is NULL (pre-NODE-2 rows).
         // COALESCE translates to ORDER BY COALESCE(CommittedAt, CreatedAt) DESC in SQL.
-        // WorkGroupID: kc-feat-commit-history-polish-20260411-051000
         var rows = await baseQuery
             .OrderByDescending(k => k.CommittedAt ?? k.CreatedAt)
             .Skip((page - 1) * pageSize)
@@ -688,7 +757,6 @@ public class KnowledgeService
         string authorName = string.Empty;
         // R-5 NODE-2 precedence: column wins > JSON > CreatedAt final fallback.
         // Start with column-or-CreatedAt; JSON only overrides when the column is NULL.
-        // WorkGroupID: kc-feat-commit-history-polish-20260411-051000
         DateTime committedAt = k.CommittedAt ?? k.CreatedAt;
         int changedFileCount = 0;
         int linesAdded = 0;
@@ -753,13 +821,113 @@ public class KnowledgeService
             Content: k.Content);
     }
 
-    public async Task<List<CreatorRef>> GetKnowledgeCreatorsAsync(CancellationToken ct)
+    /// <summary>
+    /// Resolves the effective destination vault for a knowledge creation request,
+    /// mirroring <see cref="CreateKnowledgeAsync"/>'s default / sole-vault fallback
+    /// so endpoints can authorize the exact target vault BEFORE writing.
+    /// </summary>
+    public async Task<Guid?> ResolveCreateTargetVaultIdAsync(string? vaultIdStr, CancellationToken ct)
     {
-        return await _db.KnowledgeItems
-            .Where(k => k.CreatedByUserId.HasValue)
+        var explicitVaultId = ParseGuid(vaultIdStr);
+        if (explicitVaultId.HasValue)
+            return explicitVaultId;
+
+        var tenantId = _tenantProvider.TenantId;
+
+        var defaultVaultId = await _db.Vaults
+            .Where(v => v.TenantId == tenantId && !v.IsDeleted && v.IsDefault)
+            .Select(v => v.Id)
+            .FirstOrDefaultAsync(ct);
+
+        if (defaultVaultId != Guid.Empty)
+            return defaultVaultId;
+
+        var tenantVaultIds = await _db.Vaults
+            .Where(v => v.TenantId == tenantId && !v.IsDeleted)
+            .Select(v => v.Id)
+            .Take(2)
+            .ToListAsync(ct);
+
+        return tenantVaultIds.Count == 1 ? tenantVaultIds[0] : null;
+    }
+
+    public static Task RequireOrdinaryWriteCustodyAsync(
+        SelfHostedDbContext db,
+        IReadOnlyCollection<Guid> ownerIds,
+        Guid? destination,
+        CancellationToken ct,
+        Guid? fileId = null,
+        Guid? commentId = null)
+        => OrdinaryWriteCustody.RequireAsync(db, ownerIds, destination, ct, fileId, commentId);
+
+    public static Task SaveOrdinaryWriteCustodyAsync(
+        SelfHostedDbContext db,
+        IReadOnlyCollection<Guid> owners,
+        Guid? destination,
+        CancellationToken ct,
+        Guid? fileId = null,
+        Guid? commentId = null)
+        => OrdinaryWriteCustody.SaveAsync(db, owners, destination, ct, fileId, commentId);
+
+    /// <summary>
+    /// Canonical ordinary plaintext knowledge query for Self-Hosted read and projection surfaces:
+    /// enforces PortableProcessingPolicy.AllowedKnowledge (excludes sealed, recovery-state, inactive-tenant),
+    /// excludes field-encrypted items, body payload key references, and items linked to any pre-materialized
+    /// protected vault. Accepts pre-materialized <paramref name="protectedVaultIds"/> so EF Core 10 never
+    /// propagates nested <c>IgnoreQueryFilters()</c> onto composed outer query trees.
+    /// </summary>
+    public static IQueryable<Knowledge> OrdinaryKnowledge(
+        SelfHostedDbContext db,
+        IReadOnlyCollection<Guid> protectedVaultIds)
+    {
+        var tenantId = db.CurrentTenantId;
+        var query = PortableProcessingPolicy.AllowedKnowledge(db)
+            .Where(k => k.TenantId == tenantId
+                && !k.IsDeleted
+                && k.EncryptedFieldsJson == null
+                && !db.ShPayloadKeyReferences.Any(r =>
+                    r.TenantId == tenantId && !r.IsDeleted && r.OwnerKind == "knowledge" && r.Role == "body" && r.OwnerId == k.Id));
+
+        if (protectedVaultIds.Count > 0)
+        {
+            query = query.Where(k => !db.KnowledgeVaults.Any(kv =>
+                kv.TenantId == tenantId && kv.KnowledgeId == k.Id && protectedVaultIds.Contains(kv.VaultId)));
+        }
+
+        return query;
+    }
+
+    /// <summary>
+    /// Async helper that pre-materializes protected vault IDs via
+    /// <see cref="SelfHostedInlineSyncPolicy.GetProtectedVaultIdsAsync"/> before composing
+    /// <see cref="OrdinaryKnowledge(SelfHostedDbContext, IReadOnlyCollection{Guid})"/>.
+    /// </summary>
+    public static async Task<IQueryable<Knowledge>> OrdinaryKnowledgeAsync(
+        SelfHostedDbContext db,
+        CancellationToken ct = default)
+    {
+        var protectedVaultIds = await SelfHostedInlineSyncPolicy.GetProtectedVaultIdsAsync(db, db.CurrentTenantId, ct);
+        return OrdinaryKnowledge(db, protectedVaultIds);
+    }
+
+    public async Task<List<CreatorRef>> GetKnowledgeCreatorsAsync(
+        CancellationToken ct,
+        List<Guid>? accessibleVaultIds = null,
+        bool strictVaultScope = false)
+    {
+        var tenantId = _tenantProvider.TenantId;
+        if (!await TenantMembershipResolver.IsTenantNotSuspendedAsync(_db, tenantId, ct))
+            return [];
+        var query = (await OrdinaryKnowledgeAsync(_db, ct))
+            .Where(k => k.CreatedByUserId.HasValue);
+
+        if (accessibleVaultIds != null)
+            query = ApplyVaultAccessFilter(query, accessibleVaultIds, includeUnassigned: !strictVaultScope);
+
+        return await query
             .Select(k => k.CreatedByUserId!.Value)
             .Distinct()
-            .Join(_db.Users, uid => uid, u => u.Id, (uid, u) => new { u.Id, Name = u.DisplayName ?? u.Username })
+            .Join(_db.Users.Where(u => u.TenantId == tenantId), uid => uid, u => u.Id, (uid, u) => new { u.Id, Name = u.DisplayName ?? u.Username })
             .OrderBy(c => c.Name)
             .Select(c => new CreatorRef(c.Id, c.Name))
             .ToListAsync(ct);
@@ -768,17 +936,34 @@ public class KnowledgeService
     // --- Helpers ---
 
     /// <summary>
-    /// Filters a knowledge query to only include items in the given vaults (or items with no vault).
+    /// Filters a knowledge query to only include items in the given vaults
+    /// (and optionally items with no vault when <paramref name="includeUnassigned"/> is true).
     /// </summary>
-    private IQueryable<Knowledge> ApplyVaultAccessFilter(IQueryable<Knowledge> query, List<Guid> accessibleVaultIds)
+    private IQueryable<Knowledge> ApplyVaultAccessFilter(
+        IQueryable<Knowledge> query,
+        List<Guid> accessibleVaultIds,
+        bool includeUnassigned = true)
     {
+        var tenantId = _tenantProvider.TenantId;
+        if (!includeUnassigned)
+        {
+            return query.Where(k =>
+                _db.KnowledgeVaults.Any(kv => kv.TenantId == tenantId && kv.KnowledgeId == k.Id && accessibleVaultIds.Contains(kv.VaultId)));
+        }
+
         return query.Where(k =>
-            _db.KnowledgeVaults.Any(kv => kv.KnowledgeId == k.Id && accessibleVaultIds.Contains(kv.VaultId))
-            || !_db.KnowledgeVaults.Any(kv => kv.KnowledgeId == k.Id));
+            _db.KnowledgeVaults.Any(kv => kv.TenantId == tenantId && kv.KnowledgeId == k.Id && accessibleVaultIds.Contains(kv.VaultId))
+            || !_db.KnowledgeVaults.Any(kv => kv.TenantId == tenantId && kv.KnowledgeId == k.Id));
     }
 
     private async Task ReindexAndEnrichAsync(Knowledge item, CancellationToken ct, bool forceReset = false)
     {
+        // B4-R6-03: Enforce ordinary custody BEFORE deleting index entries, generating external
+        // embeddings, indexing documents, or enqueuing background enrichment.
+        await OrdinaryWriteCustody.RequireAsync(_db, [item.Id], null, ct);
+        if (!await (await OrdinaryKnowledgeAsync(_db, ct)).AnyAsync(k => k.Id == item.Id, ct))
+            throw SealedItemLockedException.OrdinaryWriteUnavailable();
+
         try
         {
             var primaryKv = await _db.KnowledgeVaults
@@ -907,7 +1092,10 @@ public class KnowledgeService
             item.IndexedAt = DateTime.UtcNow;
             await OrdinaryWriteCustody.SaveAsync(_db, [item.Id], null, ct);
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is not SealedItemLockedException
+            and not OperationCanceledException
+            && !(ex is InvalidOperationException ioe && (ioe.Message == PortableProcessingPolicy.BlockedMessage
+                || ioe.Message.Contains("ordinary", StringComparison.OrdinalIgnoreCase))))
         {
             _logger.LogWarning(ex, "Failed to re-index knowledge item {Id}", item.Id);
         }
@@ -921,7 +1109,10 @@ public class KnowledgeService
                 _logger.LogDebug("Enqueued knowledge {Id} for re-enrichment (forceReset={ForceReset})", item.Id, forceReset);
             }
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is not SealedItemLockedException
+            and not OperationCanceledException
+            && !(ex is InvalidOperationException ioe && (ioe.Message == PortableProcessingPolicy.BlockedMessage
+                || ioe.Message.Contains("ordinary", StringComparison.OrdinalIgnoreCase))))
         {
             _logger.LogWarning(ex, "Failed to enqueue knowledge {Id} for re-enrichment", item.Id);
         }

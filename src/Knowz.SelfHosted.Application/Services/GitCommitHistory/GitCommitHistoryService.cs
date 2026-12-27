@@ -5,6 +5,7 @@ using Knowz.Core.Interfaces;
 using Knowz.SelfHosted.Application.Services.Shared;
 using Knowz.SelfHosted.Infrastructure.Data;
 using Knowz.SelfHosted.Infrastructure.Interfaces;
+using Knowz.SelfHosted.Infrastructure.Services;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
 
@@ -38,8 +39,6 @@ namespace Knowz.SelfHosted.Application.Services.GitCommitHistory;
 /// Selfhosted deviation from platform: selfhosted has no <c>AiServiceQuotaService</c>.
 /// The fallback is the concurrency semaphore + depth cap + NoOp short-circuit.
 ///
-/// WorkGroupID: kc-feat-git-commit-knowledge-sync-20260410
-/// NodeID: SelfHostedCommitHistoryParity (NODE-4)
 /// </summary>
 public sealed class GitCommitHistoryService : IGitCommitHistoryService
 {
@@ -107,15 +106,37 @@ public sealed class GitCommitHistoryService : IGitCommitHistoryService
 
         var tenantId = _tenantProvider.TenantId;
 
-        // IgnoreQueryFilters is only safe here because we explicitly match TenantId AND
-        // only for LOOKUPS, not writes — the write path flows through _db without filter bypass.
+        // B4-R7-03: Enforce active tenant and ordinary (non-protected) target vault before reading/mutating or calling LLM.
+        if (await _db.Tenants.AsNoTracking().AnyAsync(t => t.Id == tenantId && !t.IsActive, ct))
+        {
+            throw SealedItemLockedException.OrdinaryWriteUnavailable();
+        }
+
+        // IgnoreQueryFilters is only safe here because we explicitly match TenantId + !IsDeleted.
         var repo = await _db.GitRepositories
             .IgnoreQueryFilters()
-            .FirstOrDefaultAsync(g => g.Id == repositoryId && g.TenantId == tenantId, ct);
+            .FirstOrDefaultAsync(g => g.Id == repositoryId && g.TenantId == tenantId && !g.IsDeleted, ct);
 
-        if (repo == null)
+        if (repo == null || repo.VaultId != vaultId)
         {
             throw new InvalidOperationException($"GitRepository {repositoryId} not found");
+        }
+
+        var vaultLive = await _db.Vaults
+            .IgnoreQueryFilters()
+            .AsNoTracking()
+            .AnyAsync(v => v.Id == vaultId && v.TenantId == tenantId && !v.IsDeleted, ct);
+        if (!vaultLive)
+        {
+            throw new InvalidOperationException($"Vault {vaultId} not found");
+        }
+
+        var protectedVaultSet = (await SelfHostedInlineSyncPolicy.ProtectedVaultIds(_db, tenantId)
+            .Distinct()
+            .ToListAsync(ct)).ToHashSet();
+        if (protectedVaultSet.Contains(vaultId))
+        {
+            throw SealedItemLockedException.OrdinaryWriteUnavailable();
         }
 
         if (!repo.TrackCommitHistory)
@@ -144,6 +165,23 @@ public sealed class GitCommitHistoryService : IGitCommitHistoryService
         var newestShaInBatch = descriptors[0].Sha;
         var parent = await LoadOrCreateParentAsync(repo, vaultId, tenantId, ct);
 
+        // Pre-load existing commit sources scoped to this vault so two vaults tracking the same
+        // repo/branch do not collide or suppress each other's ingestion.
+        var candidateSources = descriptors.Select(d => BuildChildSource(repo, d.Sha)).ToHashSet(StringComparer.Ordinal);
+        var existingSources = (await (
+            from k in _db.KnowledgeItems.IgnoreQueryFilters().AsNoTracking()
+            join kv in _db.KnowledgeVaults.IgnoreQueryFilters().AsNoTracking()
+                on k.Id equals kv.KnowledgeId
+            where k.TenantId == tenantId
+                && kv.TenantId == tenantId
+                && kv.VaultId == vaultId
+                && k.Source != null
+                && candidateSources.Contains(k.Source)
+                && (!k.IsDeleted
+                    || k.PortableRecoveryState != null
+                    || _db.ShSealedKnowledge.IgnoreQueryFilters().Any(s => s.TenantId == tenantId && s.KnowledgeId == k.Id))
+            select k.Source!).ToListAsync(ct)).ToHashSet(StringComparer.Ordinal);
+
         int createdCount = 0;
         int skippedCount = 0;
         var createdChildren = new List<(Knowledge Stub, CommitDescriptor Desc, bool HasSensitive)>();
@@ -153,12 +191,7 @@ public sealed class GitCommitHistoryService : IGitCommitHistoryService
             ct.ThrowIfCancellationRequested();
 
             var childSource = BuildChildSource(repo, desc.Sha);
-            var existing = await _db.KnowledgeItems
-                .IgnoreQueryFilters()
-                .FirstOrDefaultAsync(
-                    k => k.Source == childSource && k.TenantId == tenantId && !k.IsDeleted, ct);
-
-            if (existing != null)
+            if (!existingSources.Add(childSource))
             {
                 skippedCount++;
                 continue;
@@ -219,11 +252,12 @@ public sealed class GitCommitHistoryService : IGitCommitHistoryService
             // ResolveAndLinkChangedFilesAsync so CommitRelinkService can reuse it
             // verbatim against stored paths. Single source of truth — zero drift
             // between ingestion-time and backfill-time linkage semantics.
-            var (_, orphanPaths) = await ResolveAndLinkChangedFilesAsync(
+            var (_, orphanPaths) = await ResolveAndLinkChangedFilesCoreAsync(
                 stub.Id,
                 desc.ChangedFiles.Select(f => f.Path).ToList(),
                 vaultId,
                 tenantId,
+                protectedVaultSet,
                 ct);
 
             if (orphanPaths.Count > 0)
@@ -236,14 +270,13 @@ public sealed class GitCommitHistoryService : IGitCommitHistoryService
             createdChildren.Add((stub, desc, hasSensitive));
         }
 
-        // Persist stubs + relationships before we elaborate. This gives us idempotency-on-crash:
-        // a second call will see existing children and short-circuit.
+        // Persist stubs + relationships before we elaborate under OrdinaryWriteCustody.
         parent.Content = BuildParentRollingWindow(
             parent.Content,
             descriptors.AsEnumerable().Reverse().ToList());
         parent.UpdatedAt = DateTime.UtcNow;
 
-        await _db.SaveChangesAsync(ct);
+        await OrdinaryWriteCustody.SaveAsync(_db, [parent.Id], vaultId, ct);
 
         // ─── In-process elaboration (CRIT-4: SemaphoreSlim-bounded, NoOp fallback) ──
         await ElaborateChildrenAsync(createdChildren, repo, vaultId, tenantId, ct);
@@ -269,6 +302,13 @@ public sealed class GitCommitHistoryService : IGitCommitHistoryService
             return;
         }
 
+        // B4-R7-03: Re-verify active tenant and non-protected vault before any LLM elaboration or DB mutation.
+        if (await _db.Tenants.AsNoTracking().AnyAsync(t => t.Id == tenantId && !t.IsActive, ct)
+            || await SelfHostedInlineSyncPolicy.IsProtectedVaultAsync(_db, tenantId, vaultId, ct))
+        {
+            throw SealedItemLockedException.OrdinaryWriteUnavailable();
+        }
+
         if (!_llm.IsAvailable)
         {
             _logger.LogInformation(
@@ -276,6 +316,7 @@ public sealed class GitCommitHistoryService : IGitCommitHistoryService
                 "Marking {Count} commit children as elaborationSkipped=platform-ai-unavailable.",
                 toElaborate.Count);
 
+            var skippedIds = new List<Guid>();
             foreach (var (stub, desc, hasSensitive) in toElaborate)
             {
                 if (hasSensitive)
@@ -285,21 +326,65 @@ public sealed class GitCommitHistoryService : IGitCommitHistoryService
 
                 stub.PlatformData = MergeMetadata(stub.PlatformData, "elaborationSkipped", "platform-ai-unavailable");
                 stub.UpdatedAt = DateTime.UtcNow;
+                skippedIds.Add(stub.Id);
             }
-            await _db.SaveChangesAsync(ct);
+            await OrdinaryWriteCustody.SaveAsync(_db, skippedIds, vaultId, ct);
+            return;
+        }
+
+        // Batch-verify stub eligibility in O(1) DB queries before fanning out LLM tasks
+        // (DbContext is not thread-safe across concurrent tasks, and per-item loops are O(N^2) at depth=2000).
+        var candidateStubIds = toElaborate
+            .Where(x => !x.HasSensitive)
+            .Select(x => x.Stub.Id)
+            .ToHashSet();
+        if (candidateStubIds.Count == 0)
+        {
+            return;
+        }
+
+        var allowedStubIds = (await PortableProcessingPolicy.AllowedKnowledge(_db)
+            .AsNoTracking()
+            .Where(k => k.TenantId == tenantId && !k.IsDeleted && candidateStubIds.Contains(k.Id))
+            .Select(k => k.Id)
+            .ToListAsync(ct)).ToHashSet();
+
+        var protectedVaultIds = (await PortableProcessingPolicy.ProtectedVaultIds(_db, tenantId)
+            .Distinct()
+            .ToListAsync(ct)).ToHashSet();
+        if (protectedVaultIds.Count > 0 && allowedStubIds.Count > 0)
+        {
+            var blockedByVault = await _db.KnowledgeVaults
+                .IgnoreQueryFilters()
+                .AsNoTracking()
+                .Where(kv => kv.TenantId == tenantId && allowedStubIds.Contains(kv.KnowledgeId) && protectedVaultIds.Contains(kv.VaultId))
+                .Select(kv => kv.KnowledgeId)
+                .ToListAsync(ct);
+            foreach (var blockedId in blockedByVault)
+                allowedStubIds.Remove(blockedId);
+        }
+
+        var eligible = new List<(Knowledge Stub, CommitDescriptor Desc)>();
+        foreach (var (stub, desc, hasSensitive) in toElaborate)
+        {
+            if (hasSensitive || !allowedStubIds.Contains(stub.Id))
+            {
+                continue; // CRIT-2 / B4-R7-03: never elaborate sensitive or protected commits
+            }
+
+            eligible.Add((stub, desc));
+        }
+
+        if (eligible.Count == 0)
+        {
             return;
         }
 
         var semaphore = new SemaphoreSlim(DefaultElaborationConcurrency);
         var tasks = new List<Task>();
 
-        foreach (var (stub, desc, hasSensitive) in toElaborate)
+        foreach (var (stub, desc) in eligible)
         {
-            if (hasSensitive)
-            {
-                continue; // CRIT-2: never elaborate commits touching sensitive files
-            }
-
             await semaphore.WaitAsync(ct);
             tasks.Add(Task.Run(async () =>
             {
@@ -322,9 +407,8 @@ public sealed class GitCommitHistoryService : IGitCommitHistoryService
 
         await Task.WhenAll(tasks);
 
-        // Persist elaboration results — saved on the OUTER db context. Child tasks mutate
-        // the tracked entities directly (safe because SemaphoreSlim + awaited SaveChangesAsync).
-        await _db.SaveChangesAsync(ct);
+        // Persist elaboration results under OrdinaryWriteCustody.
+        await OrdinaryWriteCustody.SaveAsync(_db, eligible.Select(e => e.Stub.Id).ToList(), vaultId, ct);
     }
 
     private async Task ElaborateOneAsync(
@@ -414,14 +498,38 @@ public sealed class GitCommitHistoryService : IGitCommitHistoryService
     /// of the write-time filter in <see cref="BuildInitialChildMetadataJson"/>.
     /// </para>
     ///
-    /// WorkGroupID: kc-feat-commit-history-polish-20260411-051000
-    /// NodeID: NODE-3 CommitBackfillEndpoint
     /// </summary>
     internal async Task<(int linked, List<string> orphans)> ResolveAndLinkChangedFilesAsync(
         Guid commitKnowledgeId,
         IReadOnlyList<string> changedFilePaths,
         Guid vaultId,
         Guid tenantId,
+        CancellationToken ct)
+    {
+        // B4-R7-03: Never create graph links in an inactive tenant or protected vault.
+        if (await _db.Tenants.AsNoTracking().AnyAsync(t => t.Id == tenantId && !t.IsActive, ct))
+        {
+            throw SealedItemLockedException.OrdinaryWriteUnavailable();
+        }
+
+        var protectedVaultSet = (await SelfHostedInlineSyncPolicy.ProtectedVaultIds(_db, tenantId)
+            .Distinct()
+            .ToListAsync(ct)).ToHashSet();
+        if (protectedVaultSet.Contains(vaultId))
+        {
+            throw SealedItemLockedException.OrdinaryWriteUnavailable();
+        }
+
+        return await ResolveAndLinkChangedFilesCoreAsync(
+            commitKnowledgeId, changedFilePaths, vaultId, tenantId, protectedVaultSet, ct);
+    }
+
+    private async Task<(int linked, List<string> orphans)> ResolveAndLinkChangedFilesCoreAsync(
+        Guid commitKnowledgeId,
+        IReadOnlyList<string> changedFilePaths,
+        Guid vaultId,
+        Guid tenantId,
+        HashSet<Guid> protectedVaultSet,
         CancellationToken ct)
     {
         var linked = 0;
@@ -443,15 +551,35 @@ public sealed class GitCommitHistoryService : IGitCommitHistoryService
                 continue;
             }
 
+            // Explicitly restate TenantId & !IsDeleted on every set and exclude sealed,
+            // recovery-state, field-encrypted, key-ref, and protected-vault file targets.
             var targetFile = await (
                 from k in _db.KnowledgeItems.IgnoreQueryFilters()
                 join kv in _db.KnowledgeVaults.IgnoreQueryFilters()
                     on k.Id equals kv.KnowledgeId
                 where k.TenantId == tenantId
                     && !k.IsDeleted
+                    && k.PortableRecoveryState == null
+                    && k.EncryptedFieldsJson == null
                     && k.FilePath == path
+                    && kv.TenantId == tenantId
                     && kv.VaultId == vaultId
+                    && !_db.ShSealedKnowledge.IgnoreQueryFilters().Any(s => s.TenantId == tenantId && s.KnowledgeId == k.Id)
+                    && !_db.ShPayloadKeyReferences.IgnoreQueryFilters().Any(r =>
+                        r.TenantId == tenantId && !r.IsDeleted && r.OwnerKind == "knowledge" && r.Role == "body" && r.OwnerId == k.Id)
                 select k).FirstOrDefaultAsync(ct);
+
+            if (targetFile != null && protectedVaultSet.Count > 0)
+            {
+                var targetInProtectedVault = await _db.KnowledgeVaults
+                    .IgnoreQueryFilters()
+                    .AsNoTracking()
+                    .AnyAsync(p => p.TenantId == tenantId && p.KnowledgeId == targetFile.Id && protectedVaultSet.Contains(p.VaultId), ct);
+                if (targetInProtectedVault)
+                {
+                    targetFile = null;
+                }
+            }
 
             if (targetFile == null)
             {
@@ -482,13 +610,23 @@ public sealed class GitCommitHistoryService : IGitCommitHistoryService
         CancellationToken ct)
     {
         var parentSource = BuildParentSource(repo);
-        var existing = await _db.KnowledgeItems
-            .IgnoreQueryFilters()
-            .FirstOrDefaultAsync(
-                k => k.Source == parentSource && k.TenantId == tenantId && !k.IsDeleted, ct);
+        // B4-R7-03: Require KnowledgeVaults membership in vaultId so an admin restricted to V_ord
+        // cannot hijack or overwrite a CommitHistory parent belonging to another vault sharing the same repo/branch.
+        var existing = await (
+            from k in _db.KnowledgeItems.IgnoreQueryFilters()
+            join kv in _db.KnowledgeVaults.IgnoreQueryFilters()
+                on k.Id equals kv.KnowledgeId
+            where k.Source == parentSource
+                && k.TenantId == tenantId
+                && !k.IsDeleted
+                && kv.TenantId == tenantId
+                && kv.VaultId == vaultId
+            select k).FirstOrDefaultAsync(ct);
 
         if (existing != null)
         {
+            // B4-R7-03: Never mutate a sealed, recovery-state, encrypted, or protected-vault parent item.
+            await OrdinaryWriteCustody.RequireAsync(_db, [existing.Id], vaultId, ct);
             return existing;
         }
 
@@ -515,7 +653,7 @@ public sealed class GitCommitHistoryService : IGitCommitHistoryService
             IsPrimary = true
         });
 
-        await _db.SaveChangesAsync(ct);
+        await OrdinaryWriteCustody.SaveAsync(_db, [], vaultId, ct);
         return parent;
     }
 
@@ -621,7 +759,6 @@ public sealed class GitCommitHistoryService : IGitCommitHistoryService
             // are created AFTER the commit, or when the edge was never written).
             // CRIT-2 write-time filter: sensitive paths are filtered here AND again
             // at read time inside ResolveAndLinkChangedFilesAsync — double gate.
-            // WorkGroupID: kc-feat-commit-history-polish-20260411-051000
             ["changedFilePaths"] = desc.ChangedFiles
                 .Where(f => !IsSensitiveFile(f.Path))
                 .Select(f => f.Path)

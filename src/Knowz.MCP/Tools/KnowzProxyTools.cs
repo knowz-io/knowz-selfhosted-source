@@ -2,6 +2,7 @@ using System.ComponentModel;
 using System.Diagnostics.CodeAnalysis;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using Knowz.MCP.Config;
 using Knowz.MCP.Middleware;
 using Knowz.MCP.Services;
 using Knowz.MCP.Services.Session;
@@ -30,7 +31,13 @@ public class KnowzProxyTools
         [JsonStringEnumMemberName("surprising-connections")] SurprisingConnections,
         [JsonStringEnumMemberName("impact_radius")] ImpactRadius,
         [JsonStringEnumMemberName("endpoints")] Endpoints,
-        [JsonStringEnumMemberName("endpoint-orphans")] EndpointOrphans
+        [JsonStringEnumMemberName("endpoint-orphans")] EndpointOrphans,
+        [JsonStringEnumMemberName("overview")] Overview,
+        [JsonStringEnumMemberName("explore")] Explore,
+        [JsonStringEnumMemberName("impact")] Impact,
+        [JsonStringEnumMemberName("health")] Health,
+        // Answered by this server from ToolText/mcp-tool-text.json; never forwarded.
+        [JsonStringEnumMemberName("help")] Help
     }
 
     private readonly IToolBackend _backend;
@@ -58,7 +65,7 @@ public class KnowzProxyTools
         return httpContext;
     }
 
-    private static CallToolResult CreateInvalidArgumentsResult(string parameterName)
+    private static CallToolResult CreateInvalidArgumentsResult(string parameterName, string? message = null)
     {
         return new CallToolResult
         {
@@ -68,7 +75,7 @@ public class KnowzProxyTools
                 {
                     Text = JsonSerializer.Serialize(new
                     {
-                        error = $"The '{parameterName}' argument is required.",
+                        error = message ?? $"The '{parameterName}' argument is required.",
                         code = "invalid_arguments"
                     })
                 }
@@ -169,12 +176,35 @@ public class KnowzProxyTools
         return true;
     }
 
+    private const string ResearchVaultDescription =
+        "Omit for authorized discovery across accessible tenant vaults. A connection default or sandbox can narrow scope. " +
+        "Respect explicit and project routing. For one vault pass its GUID and set includeChildVaults to false.";
+
+    private bool TryResolveResearchVault(
+        string? requestedId,
+        out string? effectiveId,
+        [NotNullWhen(false)] out CallToolResult? error)
+    {
+        var context = GetHttpContext();
+        if (!TryResolveStrictSandboxVaultArg(requestedId, "vaultId", out effectiveId, out error)) return false;
+        effectiveId ??= context.GetDefaultVaultId();
+
+        // A blank or malformed restriction must never turn into tenant-wide discovery.
+        if ((requestedId is not null && string.IsNullOrWhiteSpace(requestedId)) ||
+            (effectiveId is not null && (!Guid.TryParse(effectiveId, out var id) || id == Guid.Empty)))
+        {
+            error = CreateInvalidArgumentsResult("vaultId", "Supply a valid vaultId GUID or check the connection scope.");
+            return false;
+        }
+        return true;
+    }
+
     [McpServerTool(Name = "search_knowledge", Title = "Search Knowledge", ReadOnly = true, Destructive = false, OpenWorld = false)]
-    [Description("Find, search, look up, locate, or retrieve any information, code, documentation, specs, notes, files, transcripts, or content in the knowledge base. Use this for any query about what exists, what was written, what was saved, or to find something by keyword, topic, or concept. Supports filtering by tags and date range. Status, current, board, and ops questions are recency-prioritized server-side; pass startDate only when the user asked for a date range.")]
+    [Description("Search Knowz for decisions, architecture, implementation history, notes, files and prior work. Respect privacy, offline rules and agent consent. For authorized cross-project discovery, search directly without setup or listing vaults. Cite source vaults and focus follow-ups with vaultId. Search grants no write access. Supports filtering by tags and date range. Status, current, board, and ops questions are recency-prioritized server-side; pass startDate only when the user asked for a date range.")]
     public async Task<object> SearchKnowledge(
-        [Description("Natural language search query")] string? query = null,
+        [Description("Short, authorized search terms. Never include credentials. Send private source code only with authorization.")] string? query = null,
         [Description("Maximum number of results (default: 10)")] int limit = 10,
-        [Description("Vault ID to scope the search. RECOMMENDED: without this, results from ALL vaults are mixed together which may produce blended answers across unrelated projects. Pass the vault ID when the user is working within a specific vault or project.")] string? vaultId = null,
+        [Description(ResearchVaultDescription)] string? vaultId = null,
         [Description("When searching within a vault, also include results from child vaults (default: true)")] bool includeChildVaults = true,
         [Description("Optional array of tag names to filter results")] string[]? tags = null,
         [Description("If true, require all tags (AND); if false, match any tag (OR). Default: false")] bool requireAllTags = false,
@@ -185,12 +215,11 @@ public class KnowzProxyTools
     {
         if (!TryRequireArg(query, "query", out var missing)) return missing;
 
-        var httpContext = GetHttpContext();
-        var effectiveVaultId = httpContext.ResolveVaultId(vaultId);
+        if (!TryResolveResearchVault(vaultId, out var effectiveVaultId, out var error)) return error;
         var effectiveLimit = ClampLimit(limit, 10, 100);
 
-        _logger.LogInformation("SDK Tool: search_knowledge - query='{Query}', limit={Limit}, vault={VaultId}, includeChildren={IncludeChildren}, includeShared={IncludeShared}, tags={Tags}",
-            query, effectiveLimit, effectiveVaultId ?? "all", includeChildVaults, includeSharedVaults, tags != null ? string.Join(",", tags) : "none");
+        _logger.LogInformation("SDK Tool: search_knowledge - query length={Length}, limit={Limit}, vault={VaultId}, includeChildren={IncludeChildren}, includeShared={IncludeShared}, tags={Tags}",
+            query.Length, effectiveLimit, effectiveVaultId ?? "accessible", includeChildVaults, includeSharedVaults, tags != null ? string.Join(",", tags) : "none");
 
         var args = new Dictionary<string, object>
         {
@@ -220,13 +249,13 @@ public class KnowzProxyTools
         return await _backend.ExecuteToolAsync("search_knowledge", args, cancellationToken);
     }
 
+    // Description and parameter text: ToolText/mcp-tool-text.json (Config/McpToolText.cs), the one source.
     [McpServerTool(Name = "git_code_graph_scope", Title = "Git Code Graph Scope", ReadOnly = false, Destructive = false, OpenWorld = false)]
-    [Description("Read/update graph-only scope settings or preview files and estimated links before saving. Saving queues a graph-only rebuild; chunks and embeddings are unaffected. Version 2 has independent skip switches, case-insensitive include/exclude/always-include globs, externalReferences and maxLinksPerFile.")]
     public async Task<object> GitCodeGraphScope(
-        [Description("settings or preview")] string? op = null,
-        [Description("Repository GUID")] string? repositoryId = null,
-        [Description("CodeGraphScopeOptions; version 2, mode Custom, category skip switches, externalReferences Drop|NamesOnly|KeepEveryCallSite, maxLinksPerFile default 5000")] JsonElement? options = null,
-        [Description("Preview nextAfterId cursor")] string? afterId = null,
+        string? op = null,
+        string? repositoryId = null,
+        JsonElement? options = null,
+        string? afterId = null,
         CancellationToken cancellationToken = default)
     {
         if (!TryRequireArg(op, "op", out var missing)) return missing;
@@ -239,12 +268,12 @@ public class KnowzProxyTools
         return await _backend.ExecuteToolAsync("git_code_graph_scope", arguments, cancellationToken);
     }
 
+    // Description and parameter text: ToolText/mcp-tool-text.json (Config/McpToolText.cs), the one source.
     [McpServerTool(Name = "git_hub_summaries", Title = "Git Hub Summaries", ReadOnly = false, Destructive = false, OpenWorld = false)]
-    [Description("Read/update hub summary settings or estimate/start a bounded paid pass for a repository. Hub summaries default Off. Show the cost estimate before start; run options override repository settings. Requires the platform hub-summary capability.")]
     public async Task<object> GitHubSummaries(
-        [Description("settings, estimate or start")] string? op = null,
-        [Description("Repository GUID")] string? repositoryId = null,
-        [Description("Hub settings: mode Off|TopPercent|TopCount, topPercent (default 5), topCount, maxFiles (default 2000), budgetUsd (optional)")] JsonElement? options = null,
+        string? op = null,
+        string? repositoryId = null,
+        JsonElement? options = null,
         CancellationToken cancellationToken = default)
     {
         if (!TryRequireArg(op, "op", out var missing)) return missing;
@@ -256,37 +285,47 @@ public class KnowzProxyTools
         return await _backend.ExecuteToolAsync("git_hub_summaries", arguments, cancellationToken);
     }
 
+    // Description and parameter text: ToolText/mcp-tool-text.json (Config/McpToolText.cs), the one source.
     [McpServerTool(Name = "graph_query", Title = "Graph Query", ReadOnly = true, Destructive = false, OpenWorld = false)]
-    [Description("Query the tenant- and vault-scoped code and knowledge graph. Returns bounded structural evidence and opaque graph intelligence identifiers; results are not a completeness proof.")]
     public async Task<object> GraphQuery(
-        [Description("Graph operation")] GraphQueryOperation? op = null,
-        [Description("Optional vault GUID. A connection sandbox overrides this value.")] string? vaultId = null,
-        [Description("Repository GUID for scope or cross-repo operations")] string? repositoryId = null,
-        [Description("Repository-relative folder filter for scope")] string? path = null,
-        [Description("Traversal depth")] int? depth = null,
-        [Description("Comma-separated node types")] string? types = null,
-        [Description("Comma-separated additive node types")] string? includeNodeTypes = null,
-        [Description("Include code-symbol nodes")] bool? includeCode = null,
-        [Description("Comma-separated additive graph kinds")] string? includeKinds = null,
-        [Description("Node GUID for neighbors")] string? nodeId = null,
-        [Description("Search text")] string? q = null,
-        [Description("Result limit")] int? limit = null,
-        [Description("Source node GUID for path")] string? fromId = null,
-        [Description("Target node GUID for path")] string? toId = null,
-        [Description("Maximum path hops")] int? maxHops = null,
-        [Description("Impact-radius entity GUID")] string? entityId = null,
-        [Description("Impact-radius file GUIDs")] string[]? fileIds = null,
-        [Description("Impact-radius sync run GUID")] string? runId = null,
-        [Description("Optional response token budget")] int? budgetTokens = null,
-        [Description("HTTP endpoint verb filter")] string? verb = null,
-        [Description("HTTP endpoint method filter")] string? method = null,
-        [Description("HTTP endpoint route filter")] string? route = null,
-        [Description("Return only orphaned endpoints")] bool? orphansOnly = null,
+        GraphQueryOperation? op = null,
+        string? vaultId = null,
+        string? repositoryId = null,
+        string? path = null,
+        int? depth = null,
+        string? types = null,
+        string? includeNodeTypes = null,
+        bool? includeCode = null,
+        string? includeKinds = null,
+        string? nodeId = null,
+        string? q = null,
+        int? limit = null,
+        string? fromId = null,
+        string? toId = null,
+        int? maxHops = null,
+        string? entityId = null,
+        string[]? fileIds = null,
+        string? runId = null,
+        int? budgetTokens = null,
+        string? verb = null,
+        string? method = null,
+        string? route = null,
+        bool? orphansOnly = null,
+        string? symbol = null,
+        string? kind = null,
+        string? confidence = null,
+        int? maxChars = null,
         CancellationToken cancellationToken = default)
     {
         if (!op.HasValue)
         {
             return CreateInvalidArgumentsResult("op");
+        }
+
+        if (op.Value == GraphQueryOperation.Help)
+        {
+            // The parameter reference the short tool text leaves out, on demand.
+            return JsonSerializer.Serialize(new { op = "help", text = McpToolText.Help("graph_query") });
         }
 
         var httpContext = GetHttpContext();
@@ -316,6 +355,10 @@ public class KnowzProxyTools
         AddPresent(args, "method", method);
         AddPresent(args, "route", route);
         AddPresent(args, "orphansOnly", orphansOnly);
+        AddPresent(args, "symbol", symbol);
+        AddPresent(args, "kind", kind);
+        AddPresent(args, "confidence", confidence);
+        AddPresent(args, "maxChars", maxChars);
 
         var result = await _backend.ExecuteToolAsync("graph_query", args, cancellationToken);
         return NormalizeGraphUnavailable(result, GraphOperationName(op.Value));
@@ -340,6 +383,11 @@ public class KnowzProxyTools
         GraphQueryOperation.ImpactRadius => "impact_radius",
         GraphQueryOperation.Endpoints => "endpoints",
         GraphQueryOperation.EndpointOrphans => "endpoint-orphans",
+        GraphQueryOperation.Overview => "overview",
+        GraphQueryOperation.Explore => "explore",
+        GraphQueryOperation.Impact => "impact",
+        GraphQueryOperation.Health => "health",
+        GraphQueryOperation.Help => "help",
         _ => throw new ArgumentOutOfRangeException(nameof(op))
     };
 
@@ -372,15 +420,14 @@ public class KnowzProxyTools
     public async Task<object> AdvancedSearch(
         [Description("Natural language or exact search query")] string? query = null,
         [Description("Maximum number of results (default: 10)")] int limit = 10,
-        [Description("Vault ID to scope the search. May be overridden by connection settings.")] string? vaultId = null,
+        [Description(ResearchVaultDescription)] string? vaultId = null,
         [Description("When searching within a vault, also include child vaults (default: true)")] bool includeChildVaults = true,
         [Description("Include shared vaults only when the user explicitly asks for them.")] bool includeSharedVaults = false,
         CancellationToken cancellationToken = default)
     {
         if (!TryRequireArg(query, "query", out var missing)) return missing;
 
-        var httpContext = GetHttpContext();
-        var effectiveVaultId = httpContext.ResolveVaultId(vaultId);
+        if (!TryResolveResearchVault(vaultId, out var effectiveVaultId, out var error)) return error;
 
         var args = new Dictionary<string, object>
         {
@@ -399,17 +446,16 @@ public class KnowzProxyTools
 
     [McpServerTool(Name = "list_matching_items", Title = "List Matching Items", ReadOnly = true, Destructive = false, OpenWorld = false)]
     [Description("List or search matching knowledge items for Agentic collection workflows.")]
-    public async Task<string> ListMatchingItems(
+    public async Task<object> ListMatchingItems(
         [Description("Optional search query. When supplied, behaves like advanced_search.")] string? query = null,
         [Description("Page number when listing (default: 1)")] int page = 1,
         [Description("Items per page when listing (default: 20)")] int pageSize = 20,
         [Description("Maximum search results when query is supplied (default: 10)")] int limit = 10,
-        [Description("Vault ID to scope results. May be overridden by connection settings.")] string? vaultId = null,
+        [Description(ResearchVaultDescription)] string? vaultId = null,
         [Description("When scoped to a vault, include child vaults (default: true)")] bool includeChildVaults = true,
         CancellationToken cancellationToken = default)
     {
-        var httpContext = GetHttpContext();
-        var effectiveVaultId = httpContext.ResolveVaultId(vaultId);
+        if (!TryResolveResearchVault(vaultId, out var effectiveVaultId, out var error)) return error;
 
         var args = new Dictionary<string, object>
         {
@@ -868,8 +914,8 @@ public class KnowzProxyTools
     [Description("Answer any question, explain something, help understand, analyze, summarize, compare, or reason about code, documentation, architecture, decisions, or knowledge. Use for 'what is', 'how does', 'why', 'explain', 'tell me about', 'help me understand', or any inquiry requiring AI-powered reasoning with source references. Enable researchMode for complex questions needing thorough analysis.")]
     public async Task<object> AskQuestion(
         [Description("The question to ask about your knowledge base (required)")] string? question = null,
-        [Description("Optional vault name to limit search scope (may be overridden by connection settings)")] string? vaultName = null,
-        [Description("Vault ID to scope the answer. RECOMMENDED: without this, the AI searches ALL vaults and may blend answers from unrelated projects. Use list_vaults first to find the right vault ID if needed.")] string? vaultId = null,
+        [Description("Hosted only, instead of vaultId. Use a vaultId on self-hosted or sandboxed connections.")] string? vaultName = null,
+        [Description(ResearchVaultDescription)] string? vaultId = null,
         [Description("When scoped to a vault, also search child vaults (default: true)")] bool includeChildVaults = true,
         [Description("Optional conversation ID for multi-turn dialogue")] string? conversationId = null,
         [Description("Enable creative/adaptive reasoning mode")] bool creativeMode = false,
@@ -884,8 +930,15 @@ public class KnowzProxyTools
         // tool error instead -- never throw for a missing client argument.
         if (!TryRequireArg(question, "question", out var missing)) return missing;
 
-        var httpContext = GetHttpContext();
-        var effectiveVaultId = httpContext.ResolveVaultId(vaultId);
+        string? effectiveVaultId = null;
+        if (vaultName is not null)
+        {
+            if (string.IsNullOrWhiteSpace(vaultName) || vaultId is not null)
+                return CreateInvalidArgumentsResult("vaultName", "Supply either a vaultId or a non-empty vaultName.");
+            if (GetSandboxVaultIdOrNull() is not null)
+                return CreateSandboxViolationResult("Use the connection sandbox vaultId instead of a vault name.");
+        }
+        else if (!TryResolveResearchVault(vaultId, out effectiveVaultId, out var error)) return error;
 
         _logger.LogInformation("SDK Tool: ask_question - question length={Length}, vaultName={VaultName}, vaultId={VaultId}, includeChildren={IncludeChildren}, includeShared={IncludeShared}, researchMode={ResearchMode}",
             question.Length, vaultName, effectiveVaultId, includeChildVaults, includeSharedVaults, researchMode);

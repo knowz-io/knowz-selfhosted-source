@@ -49,6 +49,7 @@ public class McpSSOCallbackResult
     public string? ErrorMessage { get; set; }
     public string? RequestId { get; set; }
     public string? ApiKey { get; set; }
+    public string? DelegatedCode { get; set; }
     public string? Email { get; set; }
     public bool EmailVerified { get; set; }
     public string? UserId { get; set; }

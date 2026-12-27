@@ -43,6 +43,7 @@ export default function ChatPage() {
   const messagesEndRef = useRef<HTMLDivElement>(null)
   const textareaRef = useRef<HTMLTextAreaElement>(null)
   const abortControllerRef = useRef<AbortController | null>(null)
+  const scopeSwitchAbortRef = useRef<boolean>(false)
   const lastEscapeRef = useRef<number>(0)
 
   // Multi-select state
@@ -97,10 +98,40 @@ export default function ChatPage() {
 
   // Sync vault selector when switching conversations
   useEffect(() => {
-    if (activeConversation?.vaultId) {
-      setSelectedVaultId(activeConversation.vaultId)
+    if (activeConversation) {
+      setSelectedVaultId(activeConversation.vaultId ?? '')
     }
   }, [activeConversation?.id, activeConversation?.vaultId])
+
+  const abortInFlightForScopeChange = () => {
+    if (abortControllerRef.current) {
+      scopeSwitchAbortRef.current = true
+      abortControllerRef.current.abort()
+      abortControllerRef.current = null
+      setStreamingMessage(null)
+      setIsStreaming(false)
+    }
+  }
+
+  const handleVaultChange = (nextVaultId: string) => {
+    if (nextVaultId === selectedVaultId) return
+    abortInFlightForScopeChange()
+    setStreamError(null)
+    setAiUnavailable(false)
+    setSelectedVaultId(nextVaultId)
+    if (activeConversation) {
+      createConversation(nextVaultId || undefined)
+    }
+  }
+
+  const handleSelectConversation = (id: string) => {
+    if (activeConversation?.id !== id) {
+      abortInFlightForScopeChange()
+      setStreamError(null)
+      setAiUnavailable(false)
+    }
+    selectConversation(id)
+  }
 
   // Double-Escape handler to abort streaming
   useEffect(() => {
@@ -124,7 +155,7 @@ export default function ChatPage() {
     if (!trimmed || isStreaming) return
 
     let conv = activeConversation
-    if (!conv) {
+    if (!conv || (conv.vaultId ?? '') !== selectedVaultId) {
       conv = createConversation(selectedVaultId || undefined)
     }
 
@@ -151,6 +182,7 @@ export default function ChatPage() {
     }
 
     const controller = new AbortController()
+    scopeSwitchAbortRef.current = false
     abortControllerRef.current = controller
     setIsStreaming(true)
     setStreamError(null)
@@ -207,7 +239,7 @@ export default function ChatPage() {
       // Add the final message to conversation.
       // SH_OfflineAiHonesty R5: when AI is unavailable there is no content, so
       // nothing is ever appended to history — the notice lives outside it.
-      if (content && !unavailable) {
+      if (content && !unavailable && !scopeSwitchAbortRef.current) {
         const assistantMsg: ChatMessage = {
           id: crypto.randomUUID(),
           role: 'assistant',
@@ -218,9 +250,11 @@ export default function ChatPage() {
         }
         addMessage(conv!.id, assistantMsg)
       }
-      setStreamingMessage(null)
-      setIsStreaming(false)
-      abortControllerRef.current = null
+      if (abortControllerRef.current === controller) {
+        setStreamingMessage(null)
+        setIsStreaming(false)
+        abortControllerRef.current = null
+      }
     }
   }
 
@@ -356,7 +390,7 @@ export default function ChatPage() {
                     ? 'bg-white/8 text-sidebar-foreground'
                     : 'text-sidebar-foreground/72 hover:bg-white/6 hover:text-sidebar-foreground'
               }`}
-              onClick={() => (selectMode ? toggleSelectConv(conv.id) : selectConversation(conv.id))}
+              onClick={() => (selectMode ? toggleSelectConv(conv.id) : handleSelectConversation(conv.id))}
             >
               {selectMode ? (
                 <input
@@ -407,7 +441,7 @@ export default function ChatPage() {
         <div className="flex items-center gap-3 border-b border-border bg-card px-5 py-4">
           <select
             value={selectedVaultId}
-            onChange={(e) => setSelectedVaultId(e.target.value)}
+            onChange={(e) => handleVaultChange(e.target.value)}
             className="rounded-2xl border border-input bg-card/90 px-3 py-2 text-sm shadow-sm focus:outline-none focus:ring-2 focus:ring-ring/20"
           >
             <option value="">All Vaults</option>

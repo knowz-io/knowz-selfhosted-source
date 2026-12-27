@@ -54,7 +54,6 @@ public record FileAttachmentDto(
 /// Result of detaching a file from a knowledge item.
 /// Reports whether the link was removed and how many underlying files were preserved
 /// (kept in storage) vs deleted. Self-hosted deletes blobs IMMEDIATELY (no grace period).
-/// WorkGroupID: kc-feat-file-delete-orphan-policy-20260616-140729 — FEAT_SelfHostedFileCleanupPolicy (N6).
 /// </summary>
 public record DetachResult
 {

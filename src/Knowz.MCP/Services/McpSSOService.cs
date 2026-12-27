@@ -33,6 +33,7 @@ public class McpSSOService : IMcpSSOService
     private readonly IHttpClientFactory _httpClientFactory;
     private readonly ILogger<McpSSOService> _logger;
     private readonly bool _isSelfHosted;
+    private readonly IOAuthService? _oauthService;
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
 
     // Shared SSO state + OIDC discovery cache (see class remarks). Keys live under the
@@ -45,12 +46,15 @@ public class McpSSOService : IMcpSSOService
     internal const string OidcKeyPrefix = "sso:oidc:";
     private const int StateExpirationMinutes = 10;
     private const int OidcCacheTtlMinutes = 60;
+    private const string MicrosoftConsumerTenantId = "9188040d-6c67-4c5b-b112-36a304b66dad";
+    private const string EmailUnverifiedErrorMessage =
+        "Authentication failed. Your email address could not be verified with the identity provider.";
 
     // Fallback used only while the distributed cache throws (Redis unreachable).
     private readonly ConcurrentDictionary<string, (McpSSOState Data, DateTime ExpiresAt)> _fallbackStates = new();
 
     // Self-hosted SSO config cache (fetched from self-hosted API)
-    private static (List<SelfHostedSSOProviderConfig> Providers, DateTime FetchedAt)? _selfHostedSSOConfigCache;
+    private (List<SelfHostedSSOProviderConfig> Providers, DateTime FetchedAt)? _selfHostedSSOConfigCache;
     private const int SelfHostedConfigCacheTtlMinutes = 5;
 
     // Platform MCP auth config cache (fetched from platform API)
@@ -62,9 +66,11 @@ public class McpSSOService : IMcpSSOService
         IHttpClientFactory httpClientFactory,
         ILogger<McpSSOService> logger,
         IDistributedCache? cache = null,
-        IConnectionMultiplexer? redis = null)
+        IConnectionMultiplexer? redis = null,
+        IOAuthService? oauthService = null)
     {
         _redis = redis;
+        _oauthService = oauthService;
         _configuration = configuration;
         _httpClientFactory = httpClientFactory;
         _logger = logger;
@@ -280,15 +286,41 @@ public class McpSSOService : IMcpSSOService
             return new McpSSOCallbackResult { Success = false, ErrorMessage = "No ID token returned" };
         }
 
-        // 3. Validate ID token and extract email
-        var email = await ValidateAndExtractEmailAsync(
+        // 3. Validate ID token, enforce email verification, and extract email
+        var validated = await ValidateAndExtractEmailAsync(
             idTokenEl.GetString()!, providerConfig, ssoState.Nonce);
 
-        if (string.IsNullOrEmpty(email))
-            return new McpSSOCallbackResult { Success = false, ErrorMessage = "No email found in ID token" };
+        if (string.IsNullOrEmpty(validated.Email) || !validated.EmailVerified)
+            return new McpSSOCallbackResult
+            {
+                Success = false,
+                ErrorMessage = validated.ErrorMessage ?? "No email found in ID token"
+            };
+
+        var email = validated.Email;
+
+        if (McpDelegatedOAuthClient.IsEnabled(_configuration))
+        {
+            var grantRequest = _oauthService?.GetAuthorizationRequest(ssoState.RequestId);
+            var delegated = new McpDelegatedOAuthClient(_configuration, _httpClientFactory);
+            var grantCode = grantRequest is null ? null : await delegated.SsoCodeAsync(grantRequest, email,
+                ssoState.Provider, validated.EmailVerified, validated.ForcedSsoTrusted, CancellationToken.None);
+            return new McpSSOCallbackResult
+            {
+                Success = grantCode is not null,
+                ErrorMessage = grantCode is null ? "Unable to authorize the SSO session. Please sign in again." : null,
+                RequestId = ssoState.RequestId,
+                DelegatedCode = grantCode?.Code,
+                IssuerBaseUrl = ssoState.IssuerBaseUrl
+            };
+        }
 
         // 4. Resolve email to API key via platform internal endpoint
-        var (apiKey, userId, canonicalEmail, emailVerified) = await ResolveEmailToApiKeyAsync(email, ssoState.Provider);
+        var (apiKey, userId, canonicalEmail, emailVerified) = await ResolveEmailToApiKeyAsync(
+            email,
+            ssoState.Provider,
+            validated.EmailVerified,
+            validated.ForcedSsoTrusted);
 
         if (string.IsNullOrEmpty(apiKey))
             return new McpSSOCallbackResult
@@ -327,7 +359,8 @@ public class McpSSOService : IMcpSSOService
                     ClientId = selfHostedConfig.ClientId,
                     ClientSecret = selfHostedConfig.ClientSecret,
                     RequiresClientSecret = selfHostedConfig.RequiresClientSecret,
-                    Authority = selfHostedConfig.Authority
+                    Authority = selfHostedConfig.Authority,
+                    AllowedTenantIds = new List<string>(selfHostedConfig.AllowedTenantIds)
                 };
         }
 
@@ -509,7 +542,13 @@ public class McpSSOService : IMcpSSOService
         return null;
     }
 
-    private async Task<string?> ValidateAndExtractEmailAsync(
+    private sealed record ValidatedIdTokenEmail(
+        string? Email,
+        bool EmailVerified,
+        bool ForcedSsoTrusted,
+        string? ErrorMessage);
+
+    private async Task<ValidatedIdTokenEmail> ValidateAndExtractEmailAsync(
         string idToken, PlatformMcpSsoProviderConfig providerConfig, string expectedNonce)
     {
         try
@@ -532,9 +571,21 @@ public class McpSSOService : IMcpSSOService
             {
                 validationParameters.IssuerValidator = (issuer, token, parameters) =>
                 {
-                    if (issuer.StartsWith("https://login.microsoftonline.com/") &&
-                        issuer.EndsWith("/v2.0"))
+                    if (issuer.StartsWith("https://login.microsoftonline.com/", StringComparison.OrdinalIgnoreCase) &&
+                        issuer.EndsWith("/v2.0", StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (providerConfig.AllowedTenantIds.Count > 0)
+                        {
+                            var issuerTenant = ExtractMicrosoftTenantSegment(issuer);
+                            if (string.IsNullOrWhiteSpace(issuerTenant) ||
+                                !providerConfig.AllowedTenantIds.Contains(issuerTenant, StringComparer.OrdinalIgnoreCase))
+                            {
+                                throw new SecurityTokenInvalidIssuerException($"Issuer tenant not allowed: {issuer}");
+                            }
+                        }
+
                         return issuer;
+                    }
                     throw new SecurityTokenInvalidIssuerException($"Invalid issuer: {issuer}");
                 };
             }
@@ -553,13 +604,13 @@ public class McpSSOService : IMcpSSOService
             if (tokenNonce != expectedNonce)
             {
                 _logger.LogWarning("MCP SSO nonce mismatch for provider {Provider}", providerConfig.Provider);
-                return null;
+                return new ValidatedIdTokenEmail(null, false, false, "Authentication failed");
             }
 
             if (IsMicrosoftProvider(providerConfig.Provider) &&
                 !ValidateMicrosoftTenantAndRestrictions(jwt, providerConfig))
             {
-                return null;
+                return new ValidatedIdTokenEmail(null, false, false, "Authentication failed");
             }
 
             // Extract email from claims (try multiple claim types)
@@ -567,12 +618,80 @@ public class McpSSOService : IMcpSSOService
                 ?? jwt.Claims.FirstOrDefault(c => c.Type == "preferred_username")?.Value
                 ?? jwt.Claims.FirstOrDefault(c => c.Type == "upn")?.Value;
 
-            return email;
+            if (string.IsNullOrWhiteSpace(email) || !email.Contains('@'))
+            {
+                return new ValidatedIdTokenEmail(null, false, false, "No email found in ID token");
+            }
+
+            // B3-R8-C1: Enforce strict ID token email verification (matching OAuthFlowService semantics).
+            // Prevents Microsoft Entra /common nOAuth and unverified OIDC email spoofing.
+            var emailVerifiedRaw = jwt.Claims.FirstOrDefault(c => c.Type == "email_verified")?.Value;
+            var xmsEdovRaw = jwt.Claims.FirstOrDefault(c => c.Type == "xms_edov")?.Value;
+            var tid = jwt.Claims.FirstOrDefault(c => c.Type == "tid")?.Value;
+
+            var hasEmailVerifiedClaim = !string.IsNullOrWhiteSpace(emailVerifiedRaw);
+            var isEmailVerifiedTrue = bool.TryParse(emailVerifiedRaw, out var parsedEmailVerified) && parsedEmailVerified;
+            var isEmailVerifiedExplicitFalse = hasEmailVerifiedClaim && !isEmailVerifiedTrue;
+
+            var hasXmsEdovClaim = !string.IsNullOrWhiteSpace(xmsEdovRaw);
+            var isXmsEdovTrue = string.Equals(xmsEdovRaw, "1", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(xmsEdovRaw, "true", StringComparison.OrdinalIgnoreCase);
+            var isXmsEdovExplicitFalse = hasXmsEdovClaim && !isXmsEdovTrue;
+
+            // Explicit false/0 on either claim always fails closed, including forced enterprise SSO.
+            if (isEmailVerifiedExplicitFalse || isXmsEdovExplicitFalse)
+            {
+                _logger.LogWarning(
+                    "MCP SSO rejected unverified email token for provider {Provider}: explicit unverified claim",
+                    providerConfig.Provider);
+                return new ValidatedIdTokenEmail(null, false, false, EmailUnverifiedErrorMessage);
+            }
+
+            var isForcedPinnedMicrosoftTenant = IsMicrosoftProvider(providerConfig.Provider)
+                && providerConfig.IsForcedDefault
+                && providerConfig.AllowedTenantIds.Count > 0;
+
+            bool isEmailVerified;
+            if (IsMicrosoftProvider(providerConfig.Provider))
+            {
+                var isConsumerMsa = string.Equals(tid, MicrosoftConsumerTenantId, StringComparison.OrdinalIgnoreCase)
+                    || (!string.IsNullOrEmpty(jwt.Issuer)
+                        && jwt.Issuer.Contains(MicrosoftConsumerTenantId, StringComparison.OrdinalIgnoreCase));
+
+                // Microsoft Entra: require xms_edov == 1/true (domain owner verified),
+                // or explicit email_verified == true on a non-consumer Entra tenant issuer.
+                isEmailVerified = isXmsEdovTrue || (isEmailVerifiedTrue && !isConsumerMsa);
+
+                if (!isEmailVerified && !isForcedPinnedMicrosoftTenant)
+                {
+                    _logger.LogWarning(
+                        "MCP SSO rejected unverified Microsoft Entra email token (missing xms_edov=1 / verified enterprise email claim)");
+                    return new ValidatedIdTokenEmail(null, false, false, EmailUnverifiedErrorMessage);
+                }
+            }
+            else
+            {
+                // Google & all other OIDC providers strictly require email_verified == true.
+                isEmailVerified = isEmailVerifiedTrue;
+                if (!isEmailVerified)
+                {
+                    _logger.LogWarning(
+                        "MCP SSO rejected unverified email token for provider {Provider}",
+                        providerConfig.Provider);
+                    return new ValidatedIdTokenEmail(null, false, false, EmailUnverifiedErrorMessage);
+                }
+            }
+
+            return new ValidatedIdTokenEmail(
+                email,
+                EmailVerified: isEmailVerified || isForcedPinnedMicrosoftTenant,
+                ForcedSsoTrusted: isForcedPinnedMicrosoftTenant,
+                ErrorMessage: null);
         }
         catch (Exception ex)
         {
             _logger.LogWarning(ex, "MCP SSO ID token validation failed for provider {Provider}", providerConfig.Provider);
-            return null;
+            return new ValidatedIdTokenEmail(null, false, false, "Authentication failed");
         }
     }
 
@@ -589,6 +708,16 @@ public class McpSSOService : IMcpSSOService
                 _logger.LogWarning(
                     "MCP SSO rejected Microsoft token because tenant id {TenantId} is not allowed",
                     tid ?? "<missing>");
+                return false;
+            }
+
+            var issuerTenant = ExtractMicrosoftTenantSegment(jwt.Issuer);
+            if (!string.IsNullOrWhiteSpace(issuerTenant) &&
+                !string.Equals(issuerTenant, tid, StringComparison.OrdinalIgnoreCase))
+            {
+                _logger.LogWarning(
+                    "MCP SSO rejected Microsoft token because issuer tenant {IssuerTenant} does not match tid {TenantId}",
+                    issuerTenant, tid);
                 return false;
             }
         }
@@ -644,7 +773,11 @@ public class McpSSOService : IMcpSSOService
         => provider.Equals("Microsoft", StringComparison.OrdinalIgnoreCase) ||
             provider.Equals("MicrosoftEntraId", StringComparison.OrdinalIgnoreCase);
 
-    private async Task<(string? ApiKey, string? UserId, string? Email, bool EmailVerified)> ResolveEmailToApiKeyAsync(string email, string provider)
+    private async Task<(string? ApiKey, string? UserId, string? Email, bool EmailVerified)> ResolveEmailToApiKeyAsync(
+        string email,
+        string provider,
+        bool emailVerified,
+        bool forcedSso)
     {
         var platformUrl = _configuration["Knowz:BaseUrl"]
             ?? throw new InvalidOperationException("Knowz:BaseUrl is not configured");
@@ -659,7 +792,7 @@ public class McpSSOService : IMcpSSOService
         var httpClient = _httpClientFactory.CreateClient("McpApiClient");
         var request = new HttpRequestMessage(HttpMethod.Post, $"{platformUrl}/api/v1/internal/sso/resolve")
         {
-            Content = JsonContent.Create(new { email, provider })
+            Content = JsonContent.Create(new { email, provider, emailVerified, forcedSso })
         };
         request.Headers.Add("X-Service-Key", serviceKey);
 
@@ -684,9 +817,9 @@ public class McpSSOService : IMcpSSOService
                 var canonicalEmail = data.TryGetProperty("email", out var emailEl) && emailEl.ValueKind == JsonValueKind.String
                     ? emailEl.GetString()
                     : null;
-                var emailVerified = data.TryGetProperty("emailVerified", out var verifiedEl)
+                var resolvedEmailVerified = data.TryGetProperty("emailVerified", out var verifiedEl)
                     && verifiedEl.ValueKind == JsonValueKind.True;
-                return (apiKeyEl.GetString(), userId, canonicalEmail, emailVerified);
+                return (apiKeyEl.GetString(), userId, canonicalEmail, resolvedEmailVerified);
             }
 
             return (null, null, null, false);
@@ -822,15 +955,48 @@ public class McpSSOService : IMcpSSOService
             {
                 foreach (var p in providersEl.EnumerateArray())
                 {
+                    var providerName = p.GetProperty("provider").GetString() ?? "";
+                    var authority = p.GetProperty("authority").GetString() ?? "";
+                    var allowedTenantIds = new List<string>();
+
+                    if (p.TryGetProperty("allowedTenantIds", out var allowedEl) &&
+                        allowedEl.ValueKind == JsonValueKind.Array)
+                    {
+                        foreach (var item in allowedEl.EnumerateArray())
+                        {
+                            var tenantId = item.GetString()?.Trim();
+                            if (!string.IsNullOrWhiteSpace(tenantId) &&
+                                !IsWildcardMicrosoftTenant(tenantId) &&
+                                !allowedTenantIds.Contains(tenantId, StringComparer.OrdinalIgnoreCase))
+                            {
+                                allowedTenantIds.Add(tenantId);
+                            }
+                        }
+                    }
+
+                    // Defense-in-depth: if an older self-hosted API omits allowedTenantIds
+                    // but emits a single-tenant Microsoft authority GUID, enforce that tenant ID.
+                    if (allowedTenantIds.Count == 0 && IsMicrosoftProvider(providerName))
+                    {
+                        var pinnedAuthorityTenant = ExtractMicrosoftTenantSegment(authority);
+                        if (!string.IsNullOrWhiteSpace(pinnedAuthorityTenant) &&
+                            !IsWildcardMicrosoftTenant(pinnedAuthorityTenant) &&
+                            Guid.TryParse(pinnedAuthorityTenant, out var parsedGuid))
+                        {
+                            allowedTenantIds.Add(parsedGuid.ToString("D"));
+                        }
+                    }
+
                     providers.Add(new SelfHostedSSOProviderConfig
                     {
-                        Provider = p.GetProperty("provider").GetString() ?? "",
+                        Provider = providerName,
                         DisplayName = p.GetProperty("displayName").GetString() ?? "",
                         ClientId = p.GetProperty("clientId").GetString() ?? "",
                         ClientSecret = p.TryGetProperty("clientSecret", out var cs) ? cs.GetString() : null,
                         RequiresClientSecret = !p.TryGetProperty("requiresClientSecret", out var requiresSecret) ||
                             requiresSecret.GetBoolean(),
-                        Authority = p.GetProperty("authority").GetString() ?? "",
+                        Authority = authority,
+                        AllowedTenantIds = allowedTenantIds,
                     });
                 }
             }
@@ -845,6 +1011,26 @@ public class McpSSOService : IMcpSSOService
         }
     }
 
+    private static bool IsWildcardMicrosoftTenant(string value)
+        => value.Equals("common", StringComparison.OrdinalIgnoreCase) ||
+           value.Equals("organizations", StringComparison.OrdinalIgnoreCase) ||
+           value.Equals("consumers", StringComparison.OrdinalIgnoreCase);
+
+    private static string? ExtractMicrosoftTenantSegment(string? authorityOrIssuer)
+    {
+        if (string.IsNullOrWhiteSpace(authorityOrIssuer) ||
+            !Uri.TryCreate(authorityOrIssuer, UriKind.Absolute, out var uri) ||
+            !uri.Host.Equals("login.microsoftonline.com", StringComparison.OrdinalIgnoreCase))
+        {
+            return null;
+        }
+
+        var segments = uri.AbsolutePath.Trim('/').Split('/', StringSplitOptions.RemoveEmptyEntries);
+        return segments.Length >= 2 && segments[^1].Equals("v2.0", StringComparison.OrdinalIgnoreCase)
+            ? segments[0]
+            : null;
+    }
+
     private class SelfHostedSSOProviderConfig
     {
         public string Provider { get; set; } = string.Empty;
@@ -853,6 +1039,7 @@ public class McpSSOService : IMcpSSOService
         public string? ClientSecret { get; set; }
         public bool RequiresClientSecret { get; set; } = true;
         public string Authority { get; set; } = string.Empty;
+        public List<string> AllowedTenantIds { get; set; } = new();
     }
 
     private class PlatformMcpSsoConfigEnvelope

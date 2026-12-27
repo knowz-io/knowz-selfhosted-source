@@ -9,8 +9,6 @@ namespace Knowz.SelfHosted.Application.Services.GitCommitHistory;
 /// CRIT-2 enforcement at the DTO layer: the shape itself prevents raw diffs from being
 /// carried through the ingestion path.
 ///
-/// WorkGroupID: kc-feat-git-commit-knowledge-sync-20260410
-/// NodeID: SelfHostedCommitHistoryParity (NODE-4)
 /// </summary>
 public sealed record CommitDescriptor(
     string Sha,

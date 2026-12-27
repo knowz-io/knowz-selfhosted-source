@@ -1,3 +1,5 @@
+using System.Net;
+using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -25,6 +27,12 @@ public class GitSyncService : IGitSyncService
     private readonly IEnrichmentOutboxWriter _enrichmentWriter;
     private readonly IGitCommitHistoryService _commitHistoryService;
     private readonly ILogger<GitSyncService> _logger;
+
+    /// <summary>
+    /// Internal test-only flag allowing local temp git repositories in unit tests.
+    /// ALWAYS false in production; HTTP endpoints always enforce strict remote HTTP(S) SSRF validation.
+    /// </summary>
+    internal bool AllowLocalRepositoryUrlsForTests { get; set; }
 
     private static readonly string[] DefaultFilePatterns = new[]
     {
@@ -66,13 +74,25 @@ public class GitSyncService : IGitSyncService
                 $"CommitHistoryDepth must be between 1 and 2000 (got {commitHistoryDepth.Value}).");
         }
 
-        // Verify vault exists
-        var vault = await _db.Vaults.FirstOrDefaultAsync(v => v.Id == vaultId, ct);
+        // B4-R7-03: Enforce active tenant and ordinary (non-protected) target vault before configuring git sync.
+        if (await _db.Tenants.AsNoTracking().AnyAsync(t => t.Id == tenantId && !t.IsActive, ct))
+            throw SealedItemLockedException.OrdinaryWriteUnavailable();
+
+        // Verify vault exists in caller's tenant and is live
+        var vault = await _db.Vaults.FirstOrDefaultAsync(v => v.Id == vaultId && v.TenantId == tenantId && !v.IsDeleted, ct);
         if (vault == null)
             throw new InvalidOperationException($"Vault {vaultId} not found.");
 
+        if (await SelfHostedInlineSyncPolicy.IsProtectedVaultAsync(_db, tenantId, vaultId, ct))
+            throw SealedItemLockedException.OrdinaryWriteUnavailable();
+
+        // B4-R9-C2: Defense-in-depth repository URL validation (forbids local paths, file://, ssh://, SSRF targets).
+        var (urlValid, urlError) = ValidateRepositoryUrl(repoUrl, AllowLocalRepositoryUrlsForTests);
+        if (!urlValid)
+            throw new InvalidOperationException(urlError ?? "Invalid repository URL.");
+
         var existing = await _db.GitRepositories
-            .FirstOrDefaultAsync(g => g.VaultId == vaultId && !g.IsDeleted, ct);
+            .FirstOrDefaultAsync(g => g.TenantId == tenantId && g.VaultId == vaultId && !g.IsDeleted, ct);
 
         if (existing != null)
         {
@@ -96,7 +116,7 @@ public class GitSyncService : IGitSyncService
                 existing.PlatformData = _dataProtector.Protect(pat);
             }
 
-            await _db.SaveChangesAsync(ct);
+            await OrdinaryWriteCustody.SaveAsync(_db, [], vaultId, ct);
             _logger.LogInformation("Updated git sync config for VaultId {VaultId}", vaultId);
             return existing;
         }
@@ -115,7 +135,7 @@ public class GitSyncService : IGitSyncService
         };
 
         _db.GitRepositories.Add(gitRepo);
-        await _db.SaveChangesAsync(ct);
+        await OrdinaryWriteCustody.SaveAsync(_db, [], vaultId, ct);
         _logger.LogInformation("Created git sync config for VaultId {VaultId}", vaultId);
         return gitRepo;
     }
@@ -127,11 +147,29 @@ public class GitSyncService : IGitSyncService
     {
         var tenantId = _tenantProvider.TenantId;
 
+        // B4-R7-03: Enforce active tenant and ordinary (non-protected) vault custody before queuing sync.
+        if (await _db.Tenants.AsNoTracking().AnyAsync(t => t.Id == tenantId && !t.IsActive, ct))
+            throw SealedItemLockedException.OrdinaryWriteUnavailable();
+
+        var vaultExists = await _db.Vaults.AsNoTracking()
+            .AnyAsync(v => v.Id == vaultId && v.TenantId == tenantId && !v.IsDeleted, ct);
+        if (!vaultExists)
+            throw new InvalidOperationException($"Vault {vaultId} not found.");
+
+        if (await SelfHostedInlineSyncPolicy.IsProtectedVaultAsync(_db, tenantId, vaultId, ct))
+            throw SealedItemLockedException.OrdinaryWriteUnavailable();
+
+        await OrdinaryWriteCustody.RequireAsync(_db, [], vaultId, ct);
+
         var gitRepo = await _db.GitRepositories
-            .FirstOrDefaultAsync(g => g.VaultId == vaultId && !g.IsDeleted, ct);
+            .FirstOrDefaultAsync(g => g.TenantId == tenantId && g.VaultId == vaultId && !g.IsDeleted, ct);
 
         if (gitRepo == null)
             throw new InvalidOperationException($"No git sync configuration found for vault {vaultId}.");
+
+        var (urlValid, urlError) = ValidateRepositoryUrl(gitRepo.RepositoryUrl, AllowLocalRepositoryUrlsForTests);
+        if (!urlValid)
+            throw new InvalidOperationException(urlError ?? "Invalid repository URL.");
 
         if (gitRepo.Status == "Syncing")
             throw new InvalidOperationException("A sync is already in progress for this vault.");
@@ -145,8 +183,9 @@ public class GitSyncService : IGitSyncService
     /// </summary>
     public async Task<GitSyncStatusDto?> GetStatusAsync(Guid vaultId, CancellationToken ct = default)
     {
+        var tenantId = _tenantProvider.TenantId;
         var gitRepo = await _db.GitRepositories
-            .FirstOrDefaultAsync(g => g.VaultId == vaultId && !g.IsDeleted, ct);
+            .FirstOrDefaultAsync(g => g.TenantId == tenantId && g.VaultId == vaultId && !g.IsDeleted, ct);
 
         if (gitRepo == null)
             return null;
@@ -173,8 +212,9 @@ public class GitSyncService : IGitSyncService
     /// </summary>
     public async Task<List<GitSyncHistoryDto>> GetHistoryAsync(Guid vaultId, CancellationToken ct = default)
     {
+        var tenantId = _tenantProvider.TenantId;
         var gitRepo = await _db.GitRepositories
-            .FirstOrDefaultAsync(g => g.VaultId == vaultId && !g.IsDeleted, ct);
+            .FirstOrDefaultAsync(g => g.TenantId == tenantId && g.VaultId == vaultId && !g.IsDeleted, ct);
 
         if (gitRepo == null)
             return new List<GitSyncHistoryDto>();
@@ -198,8 +238,9 @@ public class GitSyncService : IGitSyncService
     /// </summary>
     public async Task<bool> RemoveAsync(Guid vaultId, CancellationToken ct = default)
     {
+        var tenantId = _tenantProvider.TenantId;
         var gitRepo = await _db.GitRepositories
-            .FirstOrDefaultAsync(g => g.VaultId == vaultId && !g.IsDeleted, ct);
+            .FirstOrDefaultAsync(g => g.TenantId == tenantId && g.VaultId == vaultId && !g.IsDeleted, ct);
 
         if (gitRepo == null)
             return false;
@@ -216,9 +257,11 @@ public class GitSyncService : IGitSyncService
     /// </summary>
     public async Task ExecuteSyncAsync(Guid vaultId, CancellationToken ct)
     {
+        var ambientTenantId = _tenantProvider.TenantId;
         var gitRepo = await _db.GitRepositories
             .IgnoreQueryFilters()
-            .FirstOrDefaultAsync(g => g.VaultId == vaultId && !g.IsDeleted, ct);
+            .FirstOrDefaultAsync(g => g.VaultId == vaultId && !g.IsDeleted
+                && (ambientTenantId == Guid.Empty || g.TenantId == ambientTenantId), ct);
 
         if (gitRepo == null)
         {
@@ -228,8 +271,40 @@ public class GitSyncService : IGitSyncService
 
         var tenantId = gitRepo.TenantId;
 
+        // B4-R7-03: Refuse syncing for inactive tenants, deleted/missing vaults, or protected vaults.
+        if (await _db.Tenants.AsNoTracking().AnyAsync(t => t.Id == tenantId && !t.IsActive, ct))
+        {
+            _logger.LogWarning("Git sync skipped for VaultId {VaultId}: tenant {TenantId} is inactive.", vaultId, tenantId);
+            return;
+        }
+
+        var vaultLive = await _db.Vaults
+            .IgnoreQueryFilters()
+            .AsNoTracking()
+            .AnyAsync(v => v.Id == vaultId && v.TenantId == tenantId && !v.IsDeleted, ct);
+        if (!vaultLive)
+        {
+            _logger.LogWarning("Git sync skipped for VaultId {VaultId}: vault not found or deleted.", vaultId);
+            return;
+        }
+
+        if (await SelfHostedInlineSyncPolicy.IsProtectedVaultAsync(_db, tenantId, vaultId, ct))
+        {
+            _logger.LogWarning("Git sync refused for VaultId {VaultId}: target vault has protected custody.", vaultId);
+            gitRepo.Status = "Failed";
+            gitRepo.ErrorMessage = SelfHostedInlineSyncPolicy.Message;
+            gitRepo.UpdatedAt = DateTime.UtcNow;
+            await _db.SaveChangesAsync(ct);
+            return;
+        }
+
         try
         {
+            // B4-R9-C2: Re-validate repository URL before touching filesystem or network (defense-in-depth).
+            var (urlValid, urlError) = ValidateRepositoryUrl(gitRepo.RepositoryUrl, AllowLocalRepositoryUrlsForTests);
+            if (!urlValid)
+                throw new InvalidOperationException(urlError ?? "Invalid repository URL.");
+
             // Set status to Syncing
             gitRepo.Status = "Syncing";
             gitRepo.ErrorMessage = null;
@@ -258,39 +333,104 @@ public class GitSyncService : IGitSyncService
             string commitSha;
             if (Directory.Exists(Path.Combine(repoDir, ".git")))
             {
-                commitSha = PullRepository(repoDir, pat, gitRepo.Branch);
+                commitSha = PullRepository(repoDir, pat, gitRepo.Branch, AllowLocalRepositoryUrlsForTests);
             }
             else
             {
                 commitSha = CloneRepository(gitRepo.RepositoryUrl, repoDir, pat, gitRepo.Branch);
             }
 
+            // B4-R9-C2: Collect git tree symlink entries so they are never ingested (even when core.symlinks=false).
+            var gitSymlinkPaths = CollectGitSymlinkPaths(repoDir);
+
             // Parse file patterns
             var patterns = ParseFilePatterns(gitRepo.FilePatterns);
 
-            // Walk files matching patterns
-            var matchedFiles = WalkFiles(repoDir, patterns);
+            // Walk files matching patterns (skipping OS symlinks, reparse points, and git symlink entries)
+            var matchedFiles = WalkFiles(repoDir, patterns, gitSymlinkPaths);
             _logger.LogInformation("Git sync for VaultId {VaultId}: found {Count} matching files", vaultId, matchedFiles.Count);
 
-            // Get existing knowledge items synced from this repo
+            // Get existing knowledge items synced from this repo (explicitly restating TenantId on both sets)
             var existingItems = await _db.KnowledgeItems
                 .IgnoreQueryFilters()
                 .Where(k => k.TenantId == tenantId && k.Source == "git-sync" && !k.IsDeleted)
                 .Join(
-                    _db.KnowledgeVaults.IgnoreQueryFilters().Where(kv => kv.VaultId == vaultId),
+                    _db.KnowledgeVaults.IgnoreQueryFilters().Where(kv => kv.TenantId == tenantId && kv.VaultId == vaultId),
                     k => k.Id,
                     kv => kv.KnowledgeId,
                     (k, kv) => k)
                 .ToListAsync(ct);
 
-            var existingByPath = existingItems.ToDictionary(k => k.FilePath ?? string.Empty, k => k);
-            var processedPaths = new HashSet<string>();
+            // B4-R7-03: Partition out sealed, recovery-state, field-encrypted, key-ref, protected-file, and
+            // protected-vault items so git sync can NEVER overwrite, duplicate, soft-delete, or enrich them.
+            var existingIds = existingItems.Select(k => k.Id).ToList();
+            var sealedIds = existingIds.Count == 0
+                ? new HashSet<Guid>()
+                : (await _db.ShSealedKnowledge.IgnoreQueryFilters().AsNoTracking()
+                    .Where(s => s.TenantId == tenantId && existingIds.Contains(s.KnowledgeId))
+                    .Select(s => s.KnowledgeId)
+                    .ToListAsync(ct)).ToHashSet();
+            var bodyKeyRefIds = existingIds.Count == 0
+                ? new HashSet<Guid>()
+                : (await _db.ShPayloadKeyReferences.IgnoreQueryFilters().AsNoTracking()
+                    .Where(r => r.TenantId == tenantId && !r.IsDeleted && r.OwnerKind == "knowledge" && r.Role == "body" && existingIds.Contains(r.OwnerId))
+                    .Select(r => r.OwnerId)
+                    .ToListAsync(ct)).ToHashSet();
+            var protectedVaultIds = SelfHostedInlineSyncPolicy.ProtectedVaultIds(_db, tenantId);
+            var inProtectedVaultIds = existingIds.Count == 0
+                ? new HashSet<Guid>()
+                : (await _db.KnowledgeVaults.IgnoreQueryFilters().AsNoTracking()
+                    .Where(kv => kv.TenantId == tenantId && existingIds.Contains(kv.KnowledgeId) && protectedVaultIds.Contains(kv.VaultId))
+                    .Select(kv => kv.KnowledgeId)
+                    .ToListAsync(ct)).ToHashSet();
+            var protectedFileOwnerIds = existingIds.Count == 0
+                ? new HashSet<Guid>()
+                : await KnowledgeService.ProtectedFileOwnersAsync(_db, existingIds, ct);
+
+            var protectedPaths = new HashSet<string>(StringComparer.Ordinal);
+            var existingByPath = new Dictionary<string, Knowledge>(StringComparer.Ordinal);
+            foreach (var item in existingItems)
+            {
+                var pathKey = item.FilePath ?? string.Empty;
+                var isProtected = item.PortableRecoveryState != null
+                    || item.EncryptedFieldsJson != null
+                    || sealedIds.Contains(item.Id)
+                    || bodyKeyRefIds.Contains(item.Id)
+                    || inProtectedVaultIds.Contains(item.Id)
+                    || protectedFileOwnerIds.Contains(item.Id);
+                if (isProtected)
+                {
+                    protectedPaths.Add(pathKey);
+                }
+                else
+                {
+                    existingByPath[pathKey] = item;
+                }
+            }
+
+            var processedPaths = new HashSet<string>(StringComparer.Ordinal);
             var changedIds = new List<Guid>();
+            var updatedExistingIds = new List<Guid>();
 
             foreach (var (relativePath, fullPath) in matchedFiles)
             {
                 ct.ThrowIfCancellationRequested();
+
+                // B4-R9-C2: Read-time symlink & canonical containment gate before reading a single byte.
+                if (IsExcludedByGitSymlink(relativePath, gitSymlinkPaths) || !IsSafeContainedRegularFile(repoDir, fullPath))
+                {
+                    _logger.LogWarning("Skipping unsafe or symlinked git-sync path {Path} in VaultId {VaultId}", relativePath, vaultId);
+                    continue;
+                }
+
                 processedPaths.Add(relativePath);
+
+                // Never overwrite or create a plaintext shadow for a protected/sealed/recovery path.
+                if (protectedPaths.Contains(relativePath))
+                {
+                    _logger.LogWarning("Skipping protected git-synced item at path {Path} in VaultId {VaultId}", relativePath, vaultId);
+                    continue;
+                }
 
                 var fileContent = await File.ReadAllTextAsync(fullPath, ct);
                 var contentHash = ComputeSha256(fileContent);
@@ -305,6 +445,7 @@ public class GitSyncService : IGitSyncService
                         existing.Title = DeriveTitleFromPath(relativePath);
                         existing.UpdatedAt = DateTime.UtcNow;
                         changedIds.Add(existing.Id);
+                        updatedExistingIds.Add(existing.Id);
                         _logger.LogDebug("Updated git-synced item: {Path}", relativePath);
                     }
                 }
@@ -339,18 +480,31 @@ public class GitSyncService : IGitSyncService
                 }
             }
 
-            // Soft-delete items whose files were removed from the repo
+            // Collect ordinary items whose files were removed from the repo
+            var itemsToSoftDelete = new List<Knowledge>();
             foreach (var kvp in existingByPath)
             {
                 if (!processedPaths.Contains(kvp.Key))
                 {
-                    kvp.Value.IsDeleted = true;
-                    kvp.Value.UpdatedAt = DateTime.UtcNow;
-                    _logger.LogDebug("Soft-deleted git-synced item (file removed): {Path}", kvp.Key);
+                    itemsToSoftDelete.Add(kvp.Value);
                 }
             }
 
-            await _db.SaveChangesAsync(ct);
+            // Enforce OrdinaryWriteCustody BEFORE mutating/soft-deleting (including active tenant & non-protected vault)
+            var allMutatedExistingIds = updatedExistingIds
+                .Concat(itemsToSoftDelete.Select(x => x.Id))
+                .Distinct()
+                .ToList();
+            await OrdinaryWriteCustody.RequireAsync(_db, allMutatedExistingIds, vaultId, ct);
+
+            foreach (var removed in itemsToSoftDelete)
+            {
+                removed.IsDeleted = true;
+                removed.UpdatedAt = DateTime.UtcNow;
+                _logger.LogDebug("Soft-deleted git-synced item (file removed): {Path}", removed.FilePath);
+            }
+
+            await OrdinaryWriteCustody.SaveAsync(_db, allMutatedExistingIds, vaultId, ct);
 
             // ─── NODE-4: Commit-history ingestion ────────────────────────────
             // Gated on TrackCommitHistory flag (default OFF). Walks commits via LibGit2Sharp,
@@ -393,11 +547,17 @@ public class GitSyncService : IGitSyncService
             gitRepo.UpdatedAt = DateTime.UtcNow;
             await _db.SaveChangesAsync(ct);
 
-            // Queue changed items for enrichment
+            // Queue changed items for enrichment only if still eligible under PortableProcessingPolicy
             foreach (var knowledgeId in changedIds)
             {
                 try
                 {
+                    if (!await PortableProcessingPolicy.CanProcessAsync(_db, knowledgeId, tenantId, ct))
+                    {
+                        _logger.LogInformation("Skipped enrichment enqueue for protected git-synced knowledge {Id}", knowledgeId);
+                        continue;
+                    }
+
                     await _enrichmentWriter.EnqueueAsync(knowledgeId, tenantId, ct);
                 }
                 catch (Exception ex)
@@ -419,7 +579,7 @@ public class GitSyncService : IGitSyncService
                     CommitSha = commitSha,
                     FilesProcessed = matchedFiles.Count,
                     FilesChanged = changedIds.Count,
-                    FilesRemoved = existingByPath.Count(kvp => !processedPaths.Contains(kvp.Key))
+                    FilesRemoved = itemsToSoftDelete.Count
                 })
             });
             await _db.SaveChangesAsync(ct);
@@ -528,7 +688,8 @@ public class GitSyncService : IGitSyncService
         var cloneOptions = new CloneOptions
         {
             BranchName = branch,
-            RecurseSubmodules = false
+            RecurseSubmodules = false,
+            Checkout = false
         };
 
         if (!string.IsNullOrWhiteSpace(pat))
@@ -544,12 +705,20 @@ public class GitSyncService : IGitSyncService
         var repoPath = Repository.Clone(url, path, cloneOptions);
 
         using var repo = new Repository(repoPath);
-        return repo.Head.Tip.Sha;
+        // B4-R9-C2: Never materialize OS symlinks during git checkout.
+        repo.Config.Set("core.symlinks", false);
+        var tip = repo.Head.Tip
+            ?? repo.Branches[branch]?.Tip
+            ?? repo.Branches[$"origin/{branch}"]?.Tip
+            ?? throw new InvalidOperationException($"Branch '{branch}' could not be resolved after clone.");
+        repo.Reset(ResetMode.Hard, tip);
+        return tip.Sha;
     }
 
-    private static string PullRepository(string path, string? pat, string branch)
+    private static string PullRepository(string path, string? pat, string branch, bool allowLocalForTests = false)
     {
         using var repo = new Repository(path);
+        repo.Config.Set("core.symlinks", false);
 
         var fetchOptions = new FetchOptions();
         if (!string.IsNullOrWhiteSpace(pat))
@@ -562,8 +731,12 @@ public class GitSyncService : IGitSyncService
                 };
         }
 
-        // Fetch from origin
+        // Fetch from origin (re-validate remote URL as defense-in-depth)
         var remote = repo.Network.Remotes["origin"];
+        var (remoteValid, remoteError) = ValidateRepositoryUrl(remote.Url, allowLocalForTests);
+        if (!remoteValid)
+            throw new InvalidOperationException(remoteError ?? "Invalid remote repository URL.");
+
         var refSpecs = remote.FetchRefSpecs.Select(rs => rs.Specification);
         Commands.Fetch(repo, remote.Name, refSpecs, fetchOptions, "git-sync fetch");
 
@@ -575,6 +748,185 @@ public class GitSyncService : IGitSyncService
         }
 
         return repo.Head.Tip.Sha;
+    }
+
+    /// <summary>
+    /// Validates a GitSync repository URL against local-path, disallowed-scheme, and SSRF attacks (B4-R9-C2).
+    /// Only remote <c>https://</c> and <c>http://</c> URIs resolving to public routable addresses are permitted.
+    /// </summary>
+    public static (bool IsValid, string? Error) ValidateRepositoryUrl(string? repoUrl, bool allowLocalForTests = false)
+    {
+        if (string.IsNullOrWhiteSpace(repoUrl))
+            return (false, "Repository URL is required.");
+
+        var trimmed = repoUrl.Trim();
+        if (allowLocalForTests)
+            return (true, null);
+
+        if (!Uri.TryCreate(trimmed, UriKind.Absolute, out var uri))
+            return (false, "Repository URL must be a valid absolute https:// or http:// URL.");
+
+        if (!string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase) &&
+            !string.Equals(uri.Scheme, Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase))
+        {
+            return (false, "Repository URL must use https:// or http://.");
+        }
+
+        var host = uri.DnsSafeHost?.Trim().TrimEnd('.');
+        if (string.IsNullOrWhiteSpace(host))
+            return (false, "Repository URL must specify a valid host.");
+
+        if (IsBlockedHostname(host))
+            return (false, "Repository URL host is not permitted.");
+
+        if (IPAddress.TryParse(host, out var literalIp))
+        {
+            if (IsBlockedIpAddress(literalIp))
+                return (false, "Repository URL cannot target loopback, private, link-local, or metadata IP addresses.");
+            return (true, null);
+        }
+
+        try
+        {
+            var resolved = Dns.GetHostAddresses(host);
+            foreach (var addr in resolved)
+            {
+                if (IsBlockedIpAddress(addr))
+                    return (false, "Repository URL resolved to a disallowed loopback, private, link-local, or metadata IP address.");
+            }
+        }
+        catch (SocketException)
+        {
+            // Defer unresolvable hostnames to the outbound clone/fetch step (matches PlatformUrlValidator).
+        }
+
+        return (true, null);
+    }
+
+    private static bool IsBlockedHostname(string host)
+    {
+        if (host.Equals("localhost", StringComparison.OrdinalIgnoreCase) ||
+            host.EndsWith(".localhost", StringComparison.OrdinalIgnoreCase) ||
+            host.Equals("localhost.localdomain", StringComparison.OrdinalIgnoreCase) ||
+            host.Equals("ip6-localhost", StringComparison.OrdinalIgnoreCase) ||
+            host.Equals("ip6-loopback", StringComparison.OrdinalIgnoreCase) ||
+            host.Equals("metadata", StringComparison.OrdinalIgnoreCase) ||
+            host.Equals("metadata.goog", StringComparison.OrdinalIgnoreCase) ||
+            host.Equals("metadata.google.internal", StringComparison.OrdinalIgnoreCase) ||
+            host.Equals("instance-data", StringComparison.OrdinalIgnoreCase) ||
+            host.Equals("instance-data.ec2.internal", StringComparison.OrdinalIgnoreCase) ||
+            host.Equals("host.docker.internal", StringComparison.OrdinalIgnoreCase) ||
+            host.Equals("gateway.docker.internal", StringComparison.OrdinalIgnoreCase) ||
+            host.EndsWith(".internal", StringComparison.OrdinalIgnoreCase) ||
+            host.EndsWith(".local", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        return false;
+    }
+
+    private static bool IsBlockedIpAddress(IPAddress addr)
+    {
+        if (addr.IsIPv4MappedToIPv6)
+            addr = addr.MapToIPv4();
+
+        if (IPAddress.IsLoopback(addr) || addr.Equals(IPAddress.Any) || addr.Equals(IPAddress.IPv6Any))
+            return true;
+
+        var b = addr.GetAddressBytes();
+        if (addr.AddressFamily == AddressFamily.InterNetwork)
+        {
+            // 0.0.0.0/8 (unspecified / local network)
+            if (b[0] == 0) return true;
+            // 10.0.0.0/8 (RFC1918)
+            if (b[0] == 10) return true;
+            // 100.64.0.0/10 (RFC6598 CGNAT + Alibaba IMDS 100.100.100.200)
+            if (b[0] == 100 && (b[1] & 0xC0) == 64) return true;
+            // 127.0.0.0/8 (loopback)
+            if (b[0] == 127) return true;
+            // 169.254.0.0/16 (link-local + AWS/Azure/GCP IMDS)
+            if (b[0] == 169 && b[1] == 254) return true;
+            // 172.16.0.0/12 (RFC1918)
+            if (b[0] == 172 && b[1] >= 16 && b[1] <= 31) return true;
+            // 192.0.0.0/24 (IETF protocol assignments)
+            if (b[0] == 192 && b[1] == 0 && b[2] == 0) return true;
+            // 192.168.0.0/16 (RFC1918)
+            if (b[0] == 192 && b[1] == 168) return true;
+            // 224.0.0.0/4 multicast, 240.0.0.0/4 reserved, 255.255.255.255 broadcast
+            if (b[0] >= 224) return true;
+            return false;
+        }
+
+        if (addr.AddressFamily == AddressFamily.InterNetworkV6)
+        {
+            if (b.All(x => x == 0)) return true;
+            // Unique local fc00::/7 (includes AWS IPv6 IMDS fd00:ec2::254)
+            if ((b[0] & 0xFE) == 0xFC) return true;
+            // Link-local fe80::/10
+            if (b[0] == 0xFE && (b[1] & 0xC0) == 0x80) return true;
+            // Multicast ff00::/8
+            if (b[0] == 0xFF) return true;
+            // NAT64 well-known prefix 64:ff9b::/96 -> inspect embedded IPv4
+            if (b[0] == 0x00 && b[1] == 0x64 && b[2] == 0xFF && b[3] == 0x9B &&
+                b[4] == 0 && b[5] == 0 && b[6] == 0 && b[7] == 0 && b[8] == 0 && b[9] == 0 && b[10] == 0 && b[11] == 0)
+            {
+                return IsBlockedIpAddress(new IPAddress(b[12..16]));
+            }
+            // 6to4 prefix 2002::/16 -> inspect embedded IPv4
+            if (b[0] == 0x20 && b[1] == 0x02)
+            {
+                return IsBlockedIpAddress(new IPAddress(b[2..6]));
+            }
+            return false;
+        }
+
+        return true;
+    }
+
+    private static HashSet<string> CollectGitSymlinkPaths(string repoDir)
+    {
+        var symlinks = new HashSet<string>(StringComparer.Ordinal);
+        if (!Directory.Exists(Path.Combine(repoDir, ".git")))
+            return symlinks;
+
+        using var repo = new Repository(repoDir);
+        var tip = repo.Head.Tip;
+        if (tip?.Tree == null)
+            return symlinks;
+
+        void WalkTree(Tree tree)
+        {
+            foreach (var entry in tree)
+            {
+                var normalized = entry.Path.Replace('\\', '/');
+                if (entry.Mode == Mode.SymbolicLink)
+                {
+                    symlinks.Add(normalized);
+                }
+                else if (entry.TargetType == TreeEntryTargetType.Tree && entry.Target is Tree subTree)
+                {
+                    WalkTree(subTree);
+                }
+            }
+        }
+
+        WalkTree(tip.Tree);
+        return symlinks;
+    }
+
+    private static bool IsExcludedByGitSymlink(string relativePath, HashSet<string>? gitSymlinkPaths)
+    {
+        if (gitSymlinkPaths == null || gitSymlinkPaths.Count == 0)
+            return false;
+        if (gitSymlinkPaths.Contains(relativePath))
+            return true;
+        foreach (var sym in gitSymlinkPaths)
+        {
+            if (relativePath.StartsWith(sym + "/", StringComparison.Ordinal))
+                return true;
+        }
+        return false;
     }
 
     private static string[] ParseFilePatterns(string? filePatterns)
@@ -594,27 +946,185 @@ public class GitSyncService : IGitSyncService
         }
     }
 
-    private static List<(string RelativePath, string FullPath)> WalkFiles(string repoDir, string[] patterns)
+    internal static List<(string RelativePath, string FullPath)> WalkFiles(
+        string repoDir, string[] patterns, HashSet<string>? gitSymlinkPaths = null)
     {
         var results = new List<(string, string)>();
-        var allFiles = Directory.GetFiles(repoDir, "*", SearchOption.AllDirectories);
+        var repoRootFull = Path.TrimEndingDirectorySeparator(Path.GetFullPath(repoDir));
+        if (!Directory.Exists(repoRootFull))
+            return results;
 
-        foreach (var fullPath in allFiles)
+        var pendingDirs = new Queue<string>();
+        pendingDirs.Enqueue(repoRootFull);
+
+        while (pendingDirs.Count > 0)
         {
-            var relativePath = Path.GetRelativePath(repoDir, fullPath).Replace('\\', '/');
+            var currentDir = pendingDirs.Dequeue();
 
-            // Skip .git directory
-            if (relativePath.StartsWith(".git/") || relativePath == ".git")
-                continue;
+            IEnumerable<string> subDirs;
+            try { subDirs = Directory.EnumerateDirectories(currentDir); }
+            catch (IOException) { continue; }
+            catch (UnauthorizedAccessException) { continue; }
 
-            // Match against patterns
-            if (MatchesAnyPattern(relativePath, patterns))
+            foreach (var subDir in subDirs)
             {
-                results.Add((relativePath, fullPath));
+                var dirName = Path.GetFileName(subDir);
+                if (string.Equals(dirName, ".git", StringComparison.Ordinal))
+                    continue;
+
+                var relDir = Path.GetRelativePath(repoRootFull, subDir).Replace('\\', '/');
+                if (IsExcludedByGitSymlink(relDir, gitSymlinkPaths))
+                    continue;
+
+                if (IsSymlinkOrReparsePoint(subDir, isDirectory: true))
+                    continue;
+
+                pendingDirs.Enqueue(subDir);
+            }
+
+            IEnumerable<string> files;
+            try { files = Directory.EnumerateFiles(currentDir); }
+            catch (IOException) { continue; }
+            catch (UnauthorizedAccessException) { continue; }
+
+            foreach (var fullPath in files)
+            {
+                var relativePath = Path.GetRelativePath(repoRootFull, fullPath).Replace('\\', '/');
+                if (relativePath.StartsWith(".git/", StringComparison.Ordinal) || relativePath == ".git")
+                    continue;
+
+                if (IsExcludedByGitSymlink(relativePath, gitSymlinkPaths))
+                    continue;
+
+                if (!IsSafeContainedRegularFile(repoRootFull, fullPath))
+                    continue;
+
+                if (MatchesAnyPattern(relativePath, patterns))
+                {
+                    results.Add((relativePath, fullPath));
+                }
             }
         }
 
         return results;
+    }
+
+    /// <summary>
+    /// B4-R9-C2: Verifies that <paramref name="fullPath"/> is a regular file strictly contained inside
+    /// <paramref name="repoDir"/> with zero symlink/reparse-point components along its relative path
+    /// and a canonical resolved real path strictly beneath the canonical repository root.
+    /// </summary>
+    internal static bool IsSafeContainedRegularFile(string repoDir, string fullPath)
+    {
+        try
+        {
+            var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+            var repoRootFull = Path.TrimEndingDirectorySeparator(Path.GetFullPath(repoDir));
+            var candidateFull = Path.GetFullPath(fullPath);
+            var rootPrefix = repoRootFull + Path.DirectorySeparatorChar;
+
+            if (!candidateFull.StartsWith(rootPrefix, comparison))
+                return false;
+
+            var relative = Path.GetRelativePath(repoRootFull, candidateFull);
+            var segments = relative.Split([Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar]);
+            if (segments.Length == 0)
+                return false;
+
+            var current = repoRootFull;
+            for (var i = 0; i < segments.Length; i++)
+            {
+                var seg = segments[i];
+                if (string.IsNullOrEmpty(seg) || seg == "." || seg == ".." || seg == ".git")
+                    return false;
+
+                current = Path.Combine(current, seg);
+                var isFinal = i == segments.Length - 1;
+                if (isFinal)
+                {
+                    if (!File.Exists(current) || IsSymlinkOrReparsePoint(current, isDirectory: false))
+                        return false;
+                }
+                else
+                {
+                    if (!Directory.Exists(current) || IsSymlinkOrReparsePoint(current, isDirectory: true))
+                        return false;
+                }
+            }
+
+            // Canonical real-path containment verification
+            var canonicalRoot = Path.TrimEndingDirectorySeparator(ResolveCanonicalPath(repoRootFull));
+            var canonicalCandidate = ResolveCanonicalPath(candidateFull);
+            var canonicalPrefix = canonicalRoot + Path.DirectorySeparatorChar;
+            return canonicalCandidate.StartsWith(canonicalPrefix, comparison);
+        }
+        catch (IOException)
+        {
+            return false;
+        }
+        catch (UnauthorizedAccessException)
+        {
+            return false;
+        }
+    }
+
+    private static bool IsSymlinkOrReparsePoint(string path, bool isDirectory)
+    {
+        try
+        {
+            var attrs = File.GetAttributes(path);
+            if (attrs.HasFlag(FileAttributes.ReparsePoint))
+                return true;
+
+            if (isDirectory)
+            {
+                if (new DirectoryInfo(path).LinkTarget != null)
+                    return true;
+                if (Directory.ResolveLinkTarget(path, returnFinalTarget: true) != null)
+                    return true;
+            }
+            else
+            {
+                if (new FileInfo(path).LinkTarget != null)
+                    return true;
+                if (File.ResolveLinkTarget(path, returnFinalTarget: true) != null)
+                    return true;
+            }
+
+            return false;
+        }
+        catch (IOException)
+        {
+            return true; // fail-closed
+        }
+        catch (UnauthorizedAccessException)
+        {
+            return true; // fail-closed
+        }
+    }
+
+    private static string ResolveCanonicalPath(string path)
+    {
+        var full = Path.GetFullPath(path);
+        var root = Path.GetPathRoot(full) ?? string.Empty;
+        var rest = full[root.Length..];
+        var parts = rest.Split([Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar], StringSplitOptions.RemoveEmptyEntries);
+
+        var current = root;
+        for (var i = 0; i < parts.Length; i++)
+        {
+            current = Path.Combine(current, parts[i]);
+            var isLast = i == parts.Length - 1;
+            var target = isLast && File.Exists(current)
+                ? File.ResolveLinkTarget(current, returnFinalTarget: true)
+                : Directory.ResolveLinkTarget(current, returnFinalTarget: true);
+            if (target != null)
+            {
+                current = Path.GetFullPath(target.FullName);
+            }
+        }
+
+        return Path.GetFullPath(current);
     }
 
     internal static bool MatchesAnyPattern(string relativePath, string[] patterns)

@@ -14,7 +14,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react'
-import { api } from '../lib/api-client'
+import { api, ApiError } from '../lib/api-client'
 import { toUserError } from '../lib/toUserError'
 import type {
   CloudRelayShareDto,
@@ -59,10 +59,13 @@ export default function CloudSharePopover({
   const [hostPrompt, setHostPrompt] = useState('')
   const [passcode, setPasscode] = useState('')
   const [allowComments, setAllowComments] = useState(true)
+  const [allowUploads, setAllowUploads] = useState(false)
   const [allowReactions, setAllowReactions] = useState(true)
   const [allowNameOnlyContribution, setAllowNameOnlyContribution] = useState(false)
   const [requireApproval, setRequireApproval] = useState(false)
   const [copiedCode, setCopiedCode] = useState<string | null>(null)
+  /** The share whose last replies could not be copied. Revoking it again deletes them too. */
+  const [uncollectedCode, setUncollectedCode] = useState<string | null>(null)
   const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null)
 
   useEffect(() => {
@@ -114,7 +117,7 @@ export default function CloudSharePopover({
         pageLayout,
         pagePalette: 'auto',
         allowComments,
-        allowUploads: false,
+        allowUploads,
         hostPrompt: hostPrompt.trim() || null,
         requireApproval,
         allowReactions,
@@ -133,12 +136,24 @@ export default function CloudSharePopover({
   })
 
   const revokeMut = useMutation({
-    mutationFn: (shortCode: string) => api.revokeCloudShare(shortCode, knowledgeId),
+    mutationFn: (shortCode: string) =>
+      api.revokeCloudShare(shortCode, knowledgeId, shortCode === uncollectedCode),
     onSuccess: () => {
+      setUncollectedCode(null)
+      queryClient.invalidateQueries({ queryKey: ['comments', knowledgeId] })
       queryClient.invalidateQueries({ queryKey: ['cloud-shares', knowledgeId] })
       setFeedback({ type: 'success', text: 'Share link revoked on Knowz Cloud.' })
     },
-    onError: (err) => {
+    onError: (err, shortCode) => {
+      if (err instanceof ApiError && err.status === 422) {
+        setUncollectedCode(shortCode)
+        queryClient.invalidateQueries({ queryKey: ['cloud-shares', knowledgeId] })
+        setFeedback({
+          type: 'error',
+          text: 'The page is off, but some visitor replies could not be copied yet. Sync them again, or delete them with the share.',
+        })
+        return
+      }
       setFeedback({ type: 'error', text: toUserError(err) })
     },
   })
@@ -148,11 +163,14 @@ export default function CloudSharePopover({
     onSuccess: (res) => {
       queryClient.invalidateQueries({ queryKey: ['comments', knowledgeId] })
       queryClient.invalidateQueries({ queryKey: ['cloud-shares', knowledgeId] })
-      const summary =
+      const left = res.filesLeftOnRelay ?? 0
+      const imported =
         res.importedCount > 0
           ? `Imported ${res.importedCount} visitor ${res.importedCount === 1 ? 'reply' : 'replies'} into local comments.`
-          : 'No new visitor replies to import.'
-      setFeedback({ type: 'success', text: summary })
+          : left > 0 ? '' : 'No new visitor replies to import.'
+      const waiting =
+        left > 0 ? `${left} visitor ${left === 1 ? 'file' : 'files'} could not be copied. Sync again to retry.` : ''
+      setFeedback({ type: 'success', text: [imported, waiting].filter(Boolean).join(' ') })
     },
     onError: (err) => {
       setFeedback({ type: 'error', text: toUserError(err) })
@@ -344,7 +362,7 @@ export default function CloudSharePopover({
                           disabled={revokeMut.isPending}
                           className="inline-flex items-center gap-1 px-2 py-1 rounded border border-red-300 dark:border-red-800 text-red-600 dark:text-red-400 text-xs hover:bg-red-50 dark:hover:bg-red-950/30 disabled:opacity-50 transition-colors ml-auto"
                         >
-                          <Trash2 size={12} /> Revoke
+                          <Trash2 size={12} /> {share.shortCode === uncollectedCode ? 'Delete with replies' : 'Revoke'}
                         </button>
                       </div>
                     </div>
@@ -432,6 +450,14 @@ export default function CloudSharePopover({
                       onChange={(e) => setAllowReactions(e.target.checked)}
                     />
                     <span>Allow reactions</span>
+                  </label>
+                  <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={allowUploads}
+                      onChange={(e) => setAllowUploads(e.target.checked)}
+                    />
+                    <span>Voice and video replies</span>
                   </label>
                   <label className="inline-flex items-center gap-1.5 cursor-pointer">
                     <input

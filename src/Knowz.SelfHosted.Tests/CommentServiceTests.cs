@@ -409,7 +409,6 @@ public class CommentServiceTests : IDisposable
 
     // =============================================
     // SVC_CommentService: DeleteCommentAsync
-    // WorkGroupID: kc-fix-attach-delete-transcript-20260411-080000 — FEAT_CommentDeleteAttachmentChoice
     // =============================================
 
     private async Task<FileRecord> SeedFileRecord(string fileName = "file.txt")

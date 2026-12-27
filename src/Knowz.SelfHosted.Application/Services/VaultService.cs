@@ -4,6 +4,7 @@ using Knowz.SelfHosted.Application.DTOs;
 using Knowz.Core.Interfaces;
 using Knowz.SelfHosted.Application.Specifications;
 using Knowz.SelfHosted.Infrastructure.Data;
+using Knowz.SelfHosted.Infrastructure.Services;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
 
@@ -32,10 +33,32 @@ public class VaultService
         _logger = logger;
     }
 
+    public async Task<bool> VaultExistsAsync(Guid vaultId, CancellationToken ct)
+    {
+        if (!await TenantMembershipResolver.IsTenantNotSuspendedAsync(_db, _tenantProvider.TenantId, ct))
+            return false;
+
+        return await _db.Vaults.AsNoTracking()
+            .AnyAsync(v => v.TenantId == _tenantProvider.TenantId && !v.IsDeleted && v.Id == vaultId, ct);
+    }
+
     public async Task<CreateVaultResult> CreateVaultAsync(
         string name, string? description, string? parentVaultIdStr, string? vaultTypeStr, CancellationToken ct)
     {
-        Guid? parentVaultId = Guid.TryParse(parentVaultIdStr, out var pvid) ? pvid : null;
+        if (!await TenantMembershipResolver.IsTenantNotSuspendedAsync(_db, _tenantProvider.TenantId, ct))
+            throw new UnauthorizedAccessException("Tenant is inactive.");
+
+        Guid? parentVaultId = null;
+        if (!string.IsNullOrWhiteSpace(parentVaultIdStr))
+        {
+            if (!Guid.TryParse(parentVaultIdStr, out var pvid) || pvid == Guid.Empty)
+                throw new ArgumentException("parentVaultId must be a valid GUID.", nameof(parentVaultIdStr));
+
+            if (!await VaultExistsAsync(pvid, ct))
+                throw new KeyNotFoundException("Parent vault not found.");
+
+            parentVaultId = pvid;
+        }
 
         var vault = new Vault
         {
@@ -79,6 +102,9 @@ public class VaultService
 
     public async Task<VaultResponse?> GetVaultAsync(Guid id, CancellationToken ct)
     {
+        if (!await TenantMembershipResolver.IsTenantNotSuspendedAsync(_db, _tenantProvider.TenantId, ct))
+            return null;
+
         var vault = await _db.Vaults
             .Where(v => v.Id == id)
             .Select(v => new VaultResponse(
@@ -96,6 +122,9 @@ public class VaultService
     public async Task<UpdateVaultResult?> UpdateVaultAsync(
         Guid id, string? name, string? description, CancellationToken ct)
     {
+        if (!await TenantMembershipResolver.IsTenantNotSuspendedAsync(_db, _tenantProvider.TenantId, ct))
+            return null;
+
         var vault = await _db.Vaults.FirstOrDefaultAsync(v => v.Id == id, ct);
         if (vault is null)
             return null;
@@ -110,6 +139,9 @@ public class VaultService
 
     public async Task<DeleteVaultResult?> DeleteVaultAsync(Guid id, CancellationToken ct)
     {
+        if (!await TenantMembershipResolver.IsTenantNotSuspendedAsync(_db, _tenantProvider.TenantId, ct))
+            return null;
+
         var vault = await _db.Vaults.FirstOrDefaultAsync(v => v.Id == id, ct);
         if (vault is null)
             return null;
@@ -123,6 +155,9 @@ public class VaultService
 
     public async Task<VaultListResponse> ListVaultsAsync(bool includeStats, CancellationToken ct)
     {
+        if (!await TenantMembershipResolver.IsTenantNotSuspendedAsync(_db, _tenantProvider.TenantId, ct))
+            return new VaultListResponse([]);
+
         if (includeStats)
         {
             var vaults = await _db.Vaults
@@ -154,8 +189,11 @@ public class VaultService
     }
 
     public async Task<VaultContentsResponse> ListVaultContentsAsync(
-        Guid vaultId, bool includeChildVaults, int limit, CancellationToken ct)
+        Guid vaultId, bool includeChildVaults, int limit, CancellationToken ct, List<Guid>? accessibleVaultIds = null)
     {
+        var tenantId = _tenantProvider.TenantId;
+        if (!await TenantMembershipResolver.IsTenantNotSuspendedAsync(_db, tenantId, ct))
+            return new VaultContentsResponse(vaultId, new List<KnowledgeListItem>(), 0);
         var vaultIds = new List<Guid> { vaultId };
         if (includeChildVaults)
         {
@@ -166,16 +204,58 @@ public class VaultService
             vaultIds.AddRange(descendants);
         }
 
-        var totalItems = await _db.KnowledgeVaults
-            .Where(kv => vaultIds.Contains(kv.VaultId))
-            .Select(kv => kv.KnowledgeId)
-            .Distinct()
-            .CountAsync(ct);
+        if (accessibleVaultIds != null)
+        {
+            vaultIds = vaultIds
+                .Where(accessibleVaultIds.Contains)
+                .Distinct()
+                .ToList();
+        }
+        else
+        {
+            vaultIds = vaultIds.Distinct().ToList();
+        }
 
-        var items = await _db.KnowledgeVaults
-            .Where(kv => vaultIds.Contains(kv.VaultId))
-            .Select(kv => kv.Knowledge)
+        if (!vaultIds.Contains(vaultId))
+            return new VaultContentsResponse(vaultId, new List<KnowledgeListItem>(), 0);
+
+        var protectedVaultIds = await SelfHostedInlineSyncPolicy.ProtectedVaultIds(_db, tenantId)
             .Distinct()
+            .ToListAsync(ct);
+        var protectedVaultSet = protectedVaultIds.ToHashSet();
+
+        if (protectedVaultSet.Contains(vaultId))
+            return new VaultContentsResponse(vaultId, new List<KnowledgeListItem>(), 0);
+
+        var nonProtectedVaultIds = vaultIds.Where(v => !protectedVaultSet.Contains(v)).ToList();
+        var allowedVaultIds = await _db.Vaults
+            .AsNoTracking()
+            .Where(v => nonProtectedVaultIds.Contains(v.Id))
+            .Select(v => v.Id)
+            .ToListAsync(ct);
+
+        if (!allowedVaultIds.Contains(vaultId))
+            return new VaultContentsResponse(vaultId, new List<KnowledgeListItem>(), 0);
+
+        var allowedKnowledgeQuery = PortableProcessingPolicy.AllowedKnowledge(_db)
+            .AsNoTracking()
+            .Where(k => k.TenantId == tenantId
+                && k.EncryptedFieldsJson == null
+                && !_db.ShPayloadKeyReferences.Any(r =>
+                    r.TenantId == tenantId && r.OwnerKind == "knowledge" && r.Role == "body" && r.OwnerId == k.Id)
+                && _db.KnowledgeVaults.Any(kv =>
+                    kv.TenantId == tenantId && kv.KnowledgeId == k.Id && allowedVaultIds.Contains(kv.VaultId)));
+
+        if (protectedVaultIds.Count > 0)
+        {
+            allowedKnowledgeQuery = allowedKnowledgeQuery.Where(k =>
+                !_db.KnowledgeVaults.Any(kv =>
+                    kv.TenantId == tenantId && kv.KnowledgeId == k.Id && protectedVaultIds.Contains(kv.VaultId)));
+        }
+
+        var totalItems = await allowedKnowledgeQuery.CountAsync(ct);
+
+        var items = await allowedKnowledgeQuery
             .OrderByDescending(k => k.UpdatedAt)
             .Take(limit)
             .Select(k => new KnowledgeListItem(

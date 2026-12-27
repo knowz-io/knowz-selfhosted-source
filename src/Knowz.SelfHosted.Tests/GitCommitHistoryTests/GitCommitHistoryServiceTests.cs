@@ -16,8 +16,6 @@ namespace Knowz.SelfHosted.Tests.GitCommitHistoryTests;
 /// verification criteria from <c>SVC_CommitHistoryIngestion.md</c>, adapted for the
 /// in-process (no Service Bus) execution model.
 ///
-/// WorkGroupID: kc-feat-git-commit-knowledge-sync-20260410
-/// NodeID: SelfHostedCommitHistoryParity (NODE-4)
 /// </summary>
 public class GitCommitHistoryServiceTests : IDisposable
 {

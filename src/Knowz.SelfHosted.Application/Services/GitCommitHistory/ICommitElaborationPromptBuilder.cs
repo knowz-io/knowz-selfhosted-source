@@ -8,8 +8,6 @@ namespace Knowz.SelfHosted.Application.Services.GitCommitHistory;
 /// untrusted-field sanitization via <see cref="CommitPromptSanitizer"/>).
 /// CRIT-2 mitigation: pre-LLM redaction via <see cref="ICommitSecretScanner"/>.
 ///
-/// WorkGroupID: kc-feat-git-commit-knowledge-sync-20260410
-/// NodeID: SelfHostedCommitHistoryParity (NODE-4)
 /// </summary>
 public interface ICommitElaborationPromptBuilder
 {

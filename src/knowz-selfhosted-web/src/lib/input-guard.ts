@@ -11,7 +11,6 @@
  * Nothing here echoes the raw input, key material, or a stack trace — callers map
  * any throw to a single generic fail-closed message.
  *
- * WorkGroupID: kc-feat-vault-encryption-e2e-20260703-135844 (N5 FEAT_StandaloneDecryptPortal)
  */
 
 import { parsePortableMessage, type PortableEncryptedMessage } from './vendored/portable-message'

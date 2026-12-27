@@ -1,6 +1,9 @@
 using System.Security.Claims;
 using Knowz.SelfHosted.Application.DTOs;
 using Knowz.SelfHosted.Application.Interfaces;
+using Knowz.SelfHosted.Application.Services;
+using Knowz.SelfHosted.Infrastructure.Data;
+using Microsoft.EntityFrameworkCore;
 
 namespace Knowz.SelfHosted.API.Endpoints;
 
@@ -38,10 +41,11 @@ public static class AccountEndpoints
 
         group.MapPost("/change-password", async (
             HttpContext context, IAuthService authSvc, IUserManagementService userSvc,
-            ChangePasswordRequest req) =>
+            SelfHostedDbContext db, ChangePasswordRequest req) =>
         {
             var userId = GetUserId(context);
-            if (userId is null)
+            var callerTenantId = GetTenantId(context);
+            if (userId is null || callerTenantId is null)
                 return Results.Json(new { error = "Unauthorized." }, statusCode: 401);
 
             if (string.IsNullOrWhiteSpace(req.CurrentPassword))
@@ -54,24 +58,37 @@ public static class AccountEndpoints
                     error = "New password must be at least 12 characters with upper/lowercase, a number, and a symbol, and must avoid common password words."
                 });
 
-            var user = await authSvc.GetCurrentUserAsync(userId.Value);
-            if (user is null)
+            var dbUser = await db.Users.AsNoTracking()
+                .FirstOrDefaultAsync(u => u.Id == userId.Value);
+            if (dbUser is null)
                 return Results.NotFound(new { error = "User not found." });
+            if (!dbUser.IsActive)
+                return Results.Json(new { error = "User account is inactive." }, statusCode: 401);
 
-            // Verify current password by attempting login
+            // Verify caller still holds an active membership in the caller's current active tenant
+            var (resolvedMembership, _) = await TenantMembershipResolver.ResolveForSpecificTenantAsync(
+                db, dbUser, callerTenantId.Value);
+            if (resolvedMembership is null)
+                return Results.Json(new { error = "Tenant is inactive or membership has been revoked." }, statusCode: 403);
+
+            // Verify current password without re-issuing a stale home-tenant JWT
+            bool passwordValid;
             try
             {
-                var loginResult = await authSvc.LoginAsync(user.Username, req.CurrentPassword);
+                passwordValid = authSvc.VerifyPassword(req.CurrentPassword, dbUser.PasswordHash);
             }
             catch
             {
-                return Results.BadRequest(new { error = "Current password is incorrect." });
+                passwordValid = false;
             }
+            if (!passwordValid)
+                return Results.BadRequest(new { error = "Current password is incorrect." });
 
             try
             {
                 await userSvc.ResetPasswordAsync(userId.Value, req.NewPassword);
-                var refreshed = await authSvc.LoginAsync(user.Username, req.NewPassword);
+                // Re-issue JWT strictly for the caller's verified active tenant and live membership role
+                var refreshed = await authSvc.SwitchTenantAsync(userId.Value, callerTenantId.Value);
                 return Results.Ok(new
                 {
                     message = "Password changed successfully.",
@@ -84,7 +101,11 @@ public static class AccountEndpoints
             {
                 return Results.NotFound(new { error = "User not found." });
             }
-        }).Produces(200).Produces(400).Produces(401).Produces(404);
+            catch (UnauthorizedAccessException)
+            {
+                return Results.Json(new { error = "Tenant is inactive or membership has been revoked." }, statusCode: 403);
+            }
+        }).Produces(200).Produces(400).Produces(401).Produces(403).Produces(404);
 
         // GET /api/v1/account/preferences — current user's preferences
         group.MapGet("/preferences", async (

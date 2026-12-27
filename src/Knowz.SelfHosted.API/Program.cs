@@ -70,6 +70,7 @@ builder.Services.AddOptions<SelfHostedOptions>()
 builder.Services.AddHttpContextAccessor();
 builder.Services.AddScoped<ITenantProvider, HttpTenantProvider>();
 builder.Services.AddScoped<IPortableActorProvider, HttpPortableActorProvider>();
+builder.Services.AddScoped<IMcpSandboxContext, McpSandboxContext>();
 
 // Azure TokenCredential singleton (SH_ENTERPRISE_MI_SWAP §2.1):
 // single source of truth for Azure SDK auth across the self-hosted stack. Infra-layer
@@ -541,6 +542,7 @@ if (rateLimitingEnabled)
 
 // Auth middleware (replaces legacy ApiKeyAuthMiddleware)
 app.UseMiddleware<AuthenticationMiddleware>();
+app.UseMiddleware<McpSandboxMiddleware>();
 app.Use(async (context, next) =>
 {
     try { await next(); }

@@ -18,10 +18,21 @@ public static class UserMappingExtensions
             TenantName = user.Tenant?.Name,
             IsActive = user.IsActive,
             MustChangePassword = user.MustChangePassword,
-            ApiKey = user.ApiKey,
+            ApiKey = null,
+            HasApiKey = !string.IsNullOrEmpty(user.ApiKey),
+            ApiKeyMask = MaskApiKey(user.ApiKey),
             CreatedAt = user.CreatedAt,
             LastLoginAt = user.LastLoginAt,
             TimeZonePreference = timeZonePreference,
         };
+    }
+
+    public static string? MaskApiKey(string? apiKey)
+    {
+        if (string.IsNullOrEmpty(apiKey))
+            return null;
+        if (apiKey.Length <= 8)
+            return "****";
+        return $"{apiKey[..4]}****{apiKey[^4..]}";
     }
 }

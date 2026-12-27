@@ -6,7 +6,6 @@ namespace Knowz.SelfHosted.Infrastructure.Services;
 /// Post-search retrieval quality policies for self-hosted.
 /// Applies noise detection, recency boost, relevance floor, and adaptive source count.
 /// Mirrors platform pipeline quality improvements at the SearchFacade boundary.
-/// WorkGroupID: kc-feat-selfhosted-retrieval-policy-20260413-030000
 /// </summary>
 public static class SearchResultPolicyProcessor
 {

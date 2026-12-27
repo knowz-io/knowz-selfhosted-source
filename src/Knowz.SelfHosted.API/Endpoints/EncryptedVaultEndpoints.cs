@@ -114,9 +114,8 @@ public static class EncryptedVaultEndpoints
             var write = await ReadWriteAsync(context.Request, ct, allowPlain: true);
             if (write.Error != null)
                 return write.Error;
-            var result = write.Write!.PlainItem == null
-                ? await store.UpdateAsync(id, write.Write, ct, context.Request.Headers.IfMatch.FirstOrDefault())
-                : await RunOrdinaryOwnerWriteAsync(context, id, token => store.UpdateAsync(id, write.Write, token, context.Request.Headers.IfMatch.FirstOrDefault()), ct);
+            // B4-R9-H4: Enforce transactional .All owning-vault write + sandbox check for both sealed and plain item updates.
+            var result = await RunOrdinaryOwnerWriteAsync(context, id, token => store.UpdateAsync(id, write.Write!, token, context.Request.Headers.IfMatch.FirstOrDefault()), ct);
             return await ToWriteResultAsync(context, store, result, "knowledge", ct);
         });
 
@@ -154,7 +153,7 @@ public static class EncryptedVaultEndpoints
 
             if (ack == null)
                 return Results.BadRequest(new { error = "Expected a JSON body." });
-            return ToResult(await store.RecordLocalUnlockAsync(id, ack, ct));
+            return ToResult(await RunOrdinaryOwnerWriteAsync(context, id, token => store.RecordLocalUnlockAsync(id, ack, token), ct));
         });
 
         group.MapPost("/items/{knowledgeId:guid}/comments", async (
@@ -235,9 +234,9 @@ public static class EncryptedVaultEndpoints
     private static Task<SealedStoreResult> RunOrdinaryOwnerWriteAsync(HttpContext http, Guid id, Func<CancellationToken,Task<SealedStoreResult>> write, CancellationToken ct)
         => EncryptedHistoryRestoreOperation.RunAsync(http,http.RequestServices.GetRequiredService<SelfHostedDbContext>(),http.RequestServices.GetRequiredService<IVaultAccessService>(),id,write,ct);
 
-    private static async Task<SealedStoreResult> RunCommentWriteAsync(HttpContext http, Guid id, Func<CancellationToken,Task<SealedStoreResult>> write, CancellationToken ct)
-        => await http.RequestServices.GetRequiredService<SelfHostedDbContext>().ShSealedKnowledge.AnyAsync(k => k.KnowledgeId == id,ct)
-            ? await write(ct) : await RunOrdinaryOwnerWriteAsync(http,id,write,ct);
+    // B4-R9-H4: Both sealed and ordinary parent items require transactional .All owning-vault write + sandbox enforcement.
+    private static Task<SealedStoreResult> RunCommentWriteAsync(HttpContext http, Guid id, Func<CancellationToken,Task<SealedStoreResult>> write, CancellationToken ct)
+        => RunOrdinaryOwnerWriteAsync(http, id, write, ct);
 
     private static IResult ToResult(SealedStoreResult result)
     {

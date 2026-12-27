@@ -125,6 +125,9 @@ public static class CloudShareEndpoints
         if (!AuthorizationHelpers.IsAuthenticatedKnowzUser(context))
             return AuthorizationHelpers.Forbidden();
 
+        if (await IsTenantInactiveAsync(db, ct))
+            return AuthorizationHelpers.Forbidden("Tenant is suspended or inactive.");
+
         HashSet<string>? localShortCodes = null;
         if (knowledgeId.HasValue)
         {
@@ -213,6 +216,9 @@ public static class CloudShareEndpoints
         if (!AuthorizationHelpers.IsAuthenticatedKnowzUser(context))
             return AuthorizationHelpers.Forbidden();
 
+        if (await IsTenantInactiveAsync(db, ct))
+            return AuthorizationHelpers.Forbidden("Tenant is suspended or inactive.");
+
         if (req is null || req.KnowledgeId == Guid.Empty)
             return Results.BadRequest(new { error = "knowledgeId is required." });
 
@@ -227,7 +233,7 @@ public static class CloudShareEndpoints
         if (entity is null)
             return Results.NotFound(new { error = "Knowledge item not found." });
 
-        // Strict encryption & private-key guard — never push encrypted/sealed envelopes or key material.
+        // Strict encryption, protected-vault, payload-key-ref & private-key guard — never push protected items.
         if (knowledge.IsEncrypted
             || knowledge.HasEncryptedFields
             || knowledge.HasEncryptedAttachments
@@ -235,8 +241,21 @@ public static class CloudShareEndpoints
             || !string.IsNullOrWhiteSpace(entity.EncryptedFieldsJson)
             || !string.IsNullOrWhiteSpace(entity.PortableRecoveryState)
             || await knowledgeService.IsSealedAsync(req.KnowledgeId, ct)
+            || await HasProtectedCustodyAsync(db, entity.Id, ct)
             || CloudShareMetadata.ContainsEncryptedOrPrivateKeyMaterial(knowledge.Content)
             || CloudShareMetadata.ContainsEncryptedOrPrivateKeyMaterial(knowledge.Summary))
+        {
+            return Results.BadRequest(new
+            {
+                error = "Encrypted or protected items cannot be shared via Knowz Cloud."
+            });
+        }
+
+        try
+        {
+            await KnowledgeService.RequireOrdinaryWriteCustodyAsync(db, [entity.Id], destination: null, ct);
+        }
+        catch (SealedItemLockedException)
         {
             return Results.BadRequest(new
             {
@@ -317,9 +336,16 @@ public static class CloudShareEndpoints
             return MapRelayError(ex);
         }
 
-        // Persist lightweight shortCode link in Knowledge.PlatformData (zero EF migrations).
+        // Persist lightweight shortCode link in Knowledge.PlatformData under OrdinaryWriteCustody.
         entity.PlatformData = CloudShareMetadata.AddShortCode(entity.PlatformData, created.ShortCode);
-        await db.SaveChangesAsync(ct);
+        try
+        {
+            await KnowledgeService.SaveOrdinaryWriteCustodyAsync(db, [entity.Id], destination: null, ct);
+        }
+        catch (SealedItemLockedException ex)
+        {
+            return Results.Conflict(new { error = ex.Message });
+        }
 
         var responseDto = created.SourceItemId.HasValue
             ? created
@@ -332,16 +358,22 @@ public static class CloudShareEndpoints
     private static async Task<IResult> DeleteShare(
         string shortCode,
         [FromQuery] Guid? knowledgeId,
+        [FromQuery] bool? discardWaiting,
         HttpContext context,
         KnowledgeService knowledgeService,
+        ICommentService commentService,
         IVaultAccessService vaultAccessService,
         IPlatformConnectionService connectionService,
         ICloudShareRelayClient relayClient,
+        ILoggerFactory loggerFactory,
         SelfHostedDbContext db,
         CancellationToken ct)
     {
         if (!AuthorizationHelpers.IsAuthenticatedKnowzUser(context))
             return AuthorizationHelpers.Forbidden();
+
+        if (await IsTenantInactiveAsync(db, ct))
+            return AuthorizationHelpers.Forbidden("Tenant is suspended or inactive.");
 
         if (!CloudShareMetadata.IsValidShortCode(shortCode))
             return Results.BadRequest(new { error = "Invalid share short code." });
@@ -362,12 +394,43 @@ public static class CloudShareEndpoints
         if (!await HasKnowledgeWriteAccessAsync(context, knowledgeService, vaultAccessService, targetKnowledgeId.Value, ct))
             return AuthorizationHelpers.Forbidden("Access denied. Write permission required.");
 
+        // B4-R8-05: Strictly bind shortCode ownership to the authorized knowledge item before calling relay.
+        if (!CloudShareMetadata.ReadShortCodes(entity.PlatformData).Contains(shortCode))
+            return Results.NotFound(new { error = "Cloud share not found for this knowledge item." });
+
         var (credential, credError) = await ResolveOutboundCredentialAsync(connectionService, ct);
         if (credError is not null)
             return credError;
 
         try
         {
+            if (discardWaiting != true)
+            {
+                // Deleting the share drops what visitors left there. So the page goes off, and then that is collected first.
+                await relayClient.DeactivateShareAsync(credential!.Value.Url, credential.Value.ApiKey, shortCode, ct);
+                int waiting;
+                if (await RefusesPlaintextAsync(knowledgeService, db, entity, ct))
+                {
+                    waiting = (await relayClient.ListContributionsAsync(credential.Value.Url, credential.Value.ApiKey, shortCode, ct))
+                        .Count(c => !string.Equals(c.Kind, "reaction", StringComparison.OrdinalIgnoreCase));
+                }
+                else
+                {
+                    var collected = await CollectContributionsAsync(
+                        entity.Id, shortCode, credential.Value, commentService, relayClient, loggerFactory, ct);
+                    if (collected.Failure is not null)
+                        return collected.Failure;
+                    waiting = collected.StillWaiting;
+                }
+
+                if (waiting > 0)
+                    return Results.UnprocessableEntity(new
+                    {
+                        error = "The page is off, but some visitor replies could not be copied here yet. Pull them again, or delete the share with discardWaiting=true to lose them.",
+                        waiting
+                    });
+            }
+
             await relayClient.DeleteShareAsync(credential!.Value.Url, credential.Value.ApiKey, shortCode, ct);
         }
         catch (CloudShareRelayException ex)
@@ -375,8 +438,20 @@ public static class CloudShareEndpoints
             return MapRelayError(ex);
         }
 
+        // Collecting saves on this context, and starts it afresh when something fails.
+        entity = await db.KnowledgeItems.FirstOrDefaultAsync(k => k.Id == targetKnowledgeId.Value, ct);
+        if (entity is null)
+            return Results.NoContent();
+
         entity.PlatformData = CloudShareMetadata.RemoveShortCode(entity.PlatformData, shortCode);
-        await db.SaveChangesAsync(ct);
+        try
+        {
+            await KnowledgeService.SaveOrdinaryWriteCustodyAsync(db, [entity.Id], destination: null, ct);
+        }
+        catch (SealedItemLockedException ex)
+        {
+            return Results.Conflict(new { error = ex.Message });
+        }
 
         return Results.NoContent();
     }
@@ -390,10 +465,15 @@ public static class CloudShareEndpoints
         IVaultAccessService vaultAccessService,
         IPlatformConnectionService connectionService,
         ICloudShareRelayClient relayClient,
+        ILoggerFactory loggerFactory,
+        SelfHostedDbContext db,
         CancellationToken ct)
     {
         if (!AuthorizationHelpers.IsAuthenticatedKnowzUser(context))
             return AuthorizationHelpers.Forbidden();
+
+        if (await IsTenantInactiveAsync(db, ct))
+            return AuthorizationHelpers.Forbidden("Tenant is suspended or inactive.");
 
         if (!CloudShareMetadata.IsValidShortCode(shortCode))
             return Results.BadRequest(new { error = "Invalid share short code." });
@@ -405,12 +485,14 @@ public static class CloudShareEndpoints
         if (knowledge is null)
             return Results.NotFound(new { error = "Knowledge item not found." });
 
+        var entity = await db.KnowledgeItems.AsNoTracking().FirstOrDefaultAsync(k => k.Id == req.KnowledgeId, ct);
+        if (entity is null)
+            return Results.NotFound(new { error = "Knowledge item not found." });
+
         if (!await HasKnowledgeWriteAccessAsync(context, knowledgeService, vaultAccessService, req.KnowledgeId, ct))
             return AuthorizationHelpers.Forbidden("Access denied. Write permission required.");
 
-        if (knowledge.IsEncrypted
-            || !string.IsNullOrWhiteSpace(knowledge.PortableRecoveryState)
-            || await knowledgeService.IsSealedAsync(req.KnowledgeId, ct))
+        if (await RefusesPlaintextAsync(knowledgeService, db, entity, ct))
         {
             return Results.BadRequest(new
             {
@@ -418,24 +500,64 @@ public static class CloudShareEndpoints
             });
         }
 
+        // B4-R8-05: Strictly bind shortCode ownership to the authorized knowledge item before calling relay.
+        if (!CloudShareMetadata.ReadShortCodes(entity.PlatformData).Contains(shortCode))
+            return Results.NotFound(new { error = "Cloud share not found for this knowledge item." });
+
         var (credential, credError) = await ResolveOutboundCredentialAsync(connectionService, ct);
         if (credError is not null)
             return credError;
 
+        var collected = await CollectContributionsAsync(
+            req.KnowledgeId, shortCode, credential!.Value, commentService, relayClient, loggerFactory, ct);
+        return collected.Failure
+            ?? Results.Ok(new PullCloudShareContributionsResponse(collected.Imported, collected.Skipped, collected.FilesLeft));
+    }
+
+    private static async Task<bool> RefusesPlaintextAsync(
+        KnowledgeService knowledgeService, SelfHostedDbContext db, Knowz.Core.Entities.Knowledge entity, CancellationToken ct)
+    {
+        var knowledge = await knowledgeService.GetKnowledgeItemAsync(entity.Id, ct);
+        return knowledge is null
+            || knowledge.IsEncrypted
+            || knowledge.HasEncryptedFields
+            || knowledge.HasEncryptedAttachments
+            || !string.IsNullOrWhiteSpace(knowledge.PortableRecoveryState)
+            || !string.IsNullOrWhiteSpace(entity.EncryptedFieldsJson)
+            || !string.IsNullOrWhiteSpace(entity.PortableRecoveryState)
+            || await knowledgeService.IsSealedAsync(entity.Id, ct)
+            || await HasProtectedCustodyAsync(db, entity.Id, ct);
+    }
+
+    /// <param name="StillWaiting">Entries that are not stored here, so that they must stay on Knowz Cloud.</param>
+    private sealed record CloudCollection(IResult? Failure, int Imported = 0, int Skipped = 0, int FilesLeft = 0, int StillWaiting = 0);
+
+    /// <summary>Stores what visitors left on a share, and acknowledges only what is stored.</summary>
+    private static async Task<CloudCollection> CollectContributionsAsync(
+        Guid knowledgeId,
+        string shortCode,
+        (string Url, string ApiKey) credential,
+        ICommentService commentService,
+        ICloudShareRelayClient relayClient,
+        ILoggerFactory loggerFactory,
+        CancellationToken ct)
+    {
         List<CloudRelayContributionDto> contributions;
         try
         {
-            contributions = await relayClient.ListContributionsAsync(
-                credential!.Value.Url, credential.Value.ApiKey, shortCode, ct);
+            contributions = await relayClient.ListContributionsAsync(credential.Url, credential.ApiKey, shortCode, ct);
         }
         catch (CloudShareRelayException ex)
         {
-            return MapRelayError(ex);
+            return new CloudCollection(MapRelayError(ex));
         }
 
         var importedCount = 0;
         var skippedCount = 0;
+        var filesLeftOnRelay = 0;
+        var withdrawn = 0;
         var ackIds = new List<string>();
+        var storedFileIds = new List<string>();
 
         foreach (var item in contributions)
         {
@@ -449,6 +571,45 @@ public static class CloudShareEndpoints
                 || string.Equals(item.Status, "Deleted", StringComparison.OrdinalIgnoreCase))
             {
                 skippedCount++;
+                withdrawn++;
+                continue;
+            }
+
+            // Knowz Cloud already counts reactions on the page itself. Left waiting, they fill the inbox.
+            if (string.Equals(item.Kind, "reaction", StringComparison.OrdinalIgnoreCase))
+            {
+                skippedCount++;
+                ackIds.Add(item.Id);
+                continue;
+            }
+
+            if (string.Equals(item.Kind, "file", StringComparison.OrdinalIgnoreCase))
+            {
+                try
+                {
+                    var stored = await PullContributionFileAsync(
+                        item, knowledgeId, shortCode, credential, commentService, relayClient, ct);
+                    if (stored is null)
+                    {
+                        filesLeftOnRelay++;
+                        continue;
+                    }
+
+                    if (stored.Imported) importedCount++;
+                    else skippedCount++;
+                    ackIds.Add(item.Id);
+                    storedFileIds.Add(item.Id);
+                }
+                catch (Exception ex) when (ex is not SealedItemLockedException && !ct.IsCancellationRequested)
+                {
+                    loggerFactory.CreateLogger("Knowz.SelfHosted.CloudShare").LogWarning(
+                        ex, "Could not import a visitor file from Knowz Cloud; it stays there");
+                    filesLeftOnRelay++;
+                }
+                catch (SealedItemLockedException ex)
+                {
+                    return new CloudCollection(Results.BadRequest(new { error = ex.Message }));
+                }
                 continue;
             }
 
@@ -465,17 +626,18 @@ public static class CloudShareEndpoints
             try
             {
                 var importResult = await commentService.ImportCloudContributionAsync(
-                    req.KnowledgeId,
+                    knowledgeId,
                     item.Id,
                     shortCode,
                     item.Content,
                     item.AuthorName ?? "Visitor",
                     item.AuthorContact,
                     item.CreatedAt,
-                    ct);
+                    ct,
+                    relayStatus: item.Status);
 
                 if (importResult is null)
-                    return Results.NotFound(new { error = "Knowledge item not found." });
+                    return new CloudCollection(Results.NotFound(new { error = "Knowledge item not found." }));
 
                 if (importResult.Imported)
                 {
@@ -494,7 +656,7 @@ public static class CloudShareEndpoints
             }
             catch (SealedItemLockedException ex)
             {
-                return Results.BadRequest(new { error = ex.Message });
+                return new CloudCollection(Results.BadRequest(new { error = ex.Message }));
             }
         }
 
@@ -503,15 +665,47 @@ public static class CloudShareEndpoints
             try
             {
                 await relayClient.AckContributionsAsync(
-                    credential.Value.Url, credential.Value.ApiKey, shortCode, ackIds, ct);
+                    credential.Url, credential.ApiKey, shortCode, ackIds, storedFileIds, ct);
             }
             catch (CloudShareRelayException ex)
             {
-                return MapRelayError(ex);
+                return new CloudCollection(MapRelayError(ex));
             }
         }
 
-        return Results.Ok(new PullCloudShareContributionsResponse(importedCount, skippedCount));
+        return new CloudCollection(
+            null, importedCount, skippedCount, filesLeftOnRelay, contributions.Count - withdrawn - ackIds.Count);
+    }
+
+    /// <summary>Null when the file is not stored here, so that it must stay on Knowz Cloud.</summary>
+    private static async Task<CloudContributionImportResult?> PullContributionFileAsync(
+        CloudRelayContributionDto item,
+        Guid knowledgeId,
+        string shortCode,
+        (string Url, string ApiKey) credential,
+        ICommentService commentService,
+        ICloudShareRelayClient relayClient,
+        CancellationToken ct)
+    {
+        if (await commentService.IsCloudContributionImportedAsync(knowledgeId, item.Id, ct))
+            return new CloudContributionImportResult(Imported: false, AlreadyExists: true);
+
+        await using var content = await relayClient.DownloadContributionFileAsync(
+            credential.Url, credential.ApiKey, shortCode, item.Id, ct);
+        if (content is null)
+            return null;
+
+        return await commentService.ImportCloudContributionAsync(
+            knowledgeId,
+            item.Id,
+            shortCode,
+            string.IsNullOrWhiteSpace(item.Content) ? $"Uploaded {item.FileName ?? "a file"}" : item.Content,
+            item.AuthorName ?? "Visitor",
+            item.AuthorContact,
+            item.CreatedAt,
+            ct,
+            new CloudContributionFile(content, item.FileName, item.ContentType),
+            item.Status);
     }
 
     private static async Task<PlatformConnectionDto?> SelectCloudConnectionAsync(
@@ -566,6 +760,34 @@ public static class CloudShareEndpoints
         }
     }
 
+    private static Task<bool> IsTenantInactiveAsync(SelfHostedDbContext db, CancellationToken ct)
+    {
+        var tenantId = db.CurrentTenantId;
+        return db.Tenants.AsNoTracking().AnyAsync(t => t.Id == tenantId && !t.IsActive, ct);
+    }
+
+    private static async Task<bool> HasProtectedCustodyAsync(SelfHostedDbContext db, Guid knowledgeId, CancellationToken ct)
+    {
+        var tenantId = db.CurrentTenantId;
+
+        if (await db.ShPayloadKeyReferences.IgnoreQueryFilters().AsNoTracking()
+            .AnyAsync(r => r.TenantId == tenantId && !r.IsDeleted && r.OwnerKind == "knowledge" && r.OwnerId == knowledgeId, ct))
+        {
+            return true;
+        }
+
+        var protectedVaultIds = await SelfHostedInlineSyncPolicy.ProtectedVaultIds(db, tenantId)
+            .Distinct()
+            .ToListAsync(ct);
+        if (protectedVaultIds.Count > 0 && await db.KnowledgeVaults.AsNoTracking()
+            .AnyAsync(kv => kv.KnowledgeId == knowledgeId && protectedVaultIds.Contains(kv.VaultId), ct))
+        {
+            return true;
+        }
+
+        return (await KnowledgeService.ProtectedFileOwnersAsync(db, [knowledgeId], ct)).Count != 0;
+    }
+
     private static async Task<bool> HasKnowledgeReadAccessAsync(
         HttpContext context,
         KnowledgeService knowledgeService,
@@ -575,7 +797,7 @@ public static class CloudShareEndpoints
     {
         var vaultIds = await knowledgeService.GetKnowledgeVaultIdsAsync(knowledgeId, ct);
         if (vaultIds.Count == 0)
-            return true;
+            return !VaultEndpoints.GetSandboxVaultId(context).HasValue;
 
         var accessibleVaultIds = await VaultEndpoints.ResolveAccessibleVaultIdsAsync(context, vaultAccessService, ct);
         if (accessibleVaultIds is null)
@@ -592,16 +814,8 @@ public static class CloudShareEndpoints
         CancellationToken ct)
     {
         var vaultIds = await knowledgeService.GetKnowledgeVaultIdsAsync(knowledgeId, ct);
-        if (vaultIds.Count == 0)
-            return true;
-
-        foreach (var vaultId in vaultIds)
-        {
-            if (await VaultEndpoints.HasVaultAccessAsync(context, vaultAccessService, vaultId, requireWrite: true, ct: ct))
-                return true;
-        }
-
-        return false;
+        return await KnowledgeEndpoints.HasFullKnowledgeAccessAsync(
+            context, vaultAccessService, vaultIds, requireWrite: true, ct: ct);
     }
 
     private static async Task<Guid?> FindLocalKnowledgeIdByShortCodeAsync(

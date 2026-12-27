@@ -31,5 +31,10 @@ public interface ICommentService
         string authorName,
         string? authorContact,
         DateTime? createdAt,
-        CancellationToken ct);
+        CancellationToken ct,
+        CloudContributionFile? file = null,
+        string? relayStatus = null);
+
+    /// <summary>True once a contribution was imported, also when its comment was deleted here afterwards.</summary>
+    Task<bool> IsCloudContributionImportedAsync(Guid knowledgeId, string contributionId, CancellationToken ct);
 }

@@ -23,8 +23,6 @@ namespace Knowz.SelfHosted.Application.Services.GitCommitHistory;
 /// <see cref="CommitElaborationRequest"/> instead of a Service Bus message, but otherwise
 /// the behaviour is identical.
 ///
-/// WorkGroupID: kc-feat-git-commit-knowledge-sync-20260410
-/// NodeID: SelfHostedCommitHistoryParity (NODE-4)
 /// </summary>
 public sealed class CommitElaborationPromptBuilder : ICommitElaborationPromptBuilder
 {

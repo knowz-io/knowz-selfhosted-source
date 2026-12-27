@@ -12,8 +12,6 @@ namespace Knowz.SelfHosted.Application.Services.Shared;
 /// (previously private helpers) so additional services can reuse the exact same
 /// idempotent-upsert + orphan-merge semantics without duplicating the implementation.
 ///
-/// WorkGroupID: kc-feat-commit-knowledge-link-20260410-230500
-/// NodeID: SelfHostedCommitKnowledgeLinkage
 /// </summary>
 public static class KnowledgeRelationshipHelpers
 {
